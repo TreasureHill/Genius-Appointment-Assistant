@@ -164,41 +164,52 @@ Restart after an `.env` change (no pull, no build; ~20 s):
 powershell -ExecutionPolicy Bypass -File C:\apps\Genius-Appointment-Assistant\start-server.ps1 -ListenHost 127.0.0.1
 ```
 
-**Reboots and sign-outs**: a server started by `deploy.ps1` or `start-server.ps1` from your RDP session runs inside that logon session, so it dies when the machine restarts **and when you sign out** (disconnecting the session is fine). If §0 found no scheduled task for the app, register one so the server runs as SYSTEM and comes back after a restart (Caddy as a service already does; check `Get-Service caddy` shows `StartType Automatic`).
+**Reboots and sign-outs**: a server started by `deploy.ps1` or `start-server.ps1` from your RDP session runs inside that logon session, so it dies when the machine restarts **and when you sign out** (disconnecting the session is fine). If §0 found no scheduled task for the app, register one so the server runs as SYSTEM and comes back after a restart (Caddy as a service already does; check `Get-Service caddy` shows `StartType Automatic`). Both scripts need an elevated (Run as Administrator) PowerShell once the task exists: stopping, starting or reading a SYSTEM task and killing its node are refused from a normal prompt.
 
-The task runs as SYSTEM, which only sees the **machine** PATH, and `start-server.ps1` launches `npm.cmd` by name. This must print the folder holding `npm.cmd` (normally `C:\Program Files\nodejs\`, added by the official Node.js installer); if it prints nothing, reinstall Node with the MSI or put the full path to `npm.cmd` in `start-server.ps1`:
+The task runs as SYSTEM, which only sees the **machine** PATH, and `start-server.ps1` launches `npm.cmd` by name (falling back to `C:\Program Files\nodejs\npm.cmd`). This must print the folder holding `npm.cmd` (normally `C:\Program Files\nodejs\`, added by the official Node.js installer); if it prints nothing, reinstall Node with the MSI, or put the full path to `npm.cmd` into the task's copy `C:\genius-tools\start-server.ps1` (editing the repo's file changes nothing until it is copied again):
 
 ```powershell
 $machinePath = [Environment]::ExpandEnvironmentVariables([Environment]::GetEnvironmentVariable('Path', 'Machine'))
 $machinePath -split ';' | Where-Object { $_ -and (Test-Path -LiteralPath "$($_.TrimEnd('\'))\npm.cmd" -ErrorAction SilentlyContinue) }
 ```
 
-The task runs a **copy** of `start-server.ps1` kept outside the repo (`C:\genius-tools`), so a rollback to older code (§9) or a hard reset never removes the file the task points at:
+The task runs a **copy** of `start-server.ps1` kept outside the repo (`C:\genius-tools`, locked down to Administrators and SYSTEM like `C:\genius-secrets` in §7: a folder created directly under `C:\` inherits Modify for every authenticated user, and this file runs as SYSTEM at every boot), so a rollback to older code (§9) or a hard reset never removes the file the task points at. `$repo` must not end in a backslash:
 
 ```powershell
 $repo = "C:\apps\Genius-Appointment-Assistant"
 New-Item -ItemType Directory -Force -Path C:\genius-tools | Out-Null
 Copy-Item "$repo\start-server.ps1" C:\genius-tools\start-server.ps1 -Force
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File C:\genius-tools\start-server.ps1 -RepoDir `"$repo`" -ListenHost 127.0.0.1" -WorkingDirectory $repo
+icacls C:\genius-tools /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" | Out-Null
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File C:\genius-tools\start-server.ps1 -RepoDir `"$repo`" -ListenHost 127.0.0.1 -NoTask" -WorkingDirectory $repo
 $trigger = New-ScheduledTaskTrigger -AtStartup
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+$trigger.Delay = 'PT30S'   # let the MongoDB service come up first
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Priority 4
 Register-ScheduledTask -TaskName "Genius server" -Action $action -Trigger $trigger -Settings $settings -User "SYSTEM" -RunLevel Highest -Force
 Start-ScheduledTask -TaskName "Genius server"; Start-Sleep 25; Invoke-WebRequest -UseBasicParsing http://localhost:4000/api/health | Select-Object StatusCode
 ```
 
-Drop `-ListenHost 127.0.0.1` from the `$action` line if you did not use it in §3. Caddy does not need to change: only the Node process binds differently. `ExecutionTimeLimit` zero matters: with the default 3-day limit the Task Scheduler would kill node after three days.
+Notes on that block:
+
+- Drop `-ListenHost 127.0.0.1` from the `$action` line if you did not use it in §3. Caddy does not need to change: only the Node process binds differently.
+- `-NoTask` on the `$action` line makes the task's own run of `start-server.ps1` start node directly instead of "restarting through the task" (which would stop the very task it runs in). The script also recognises the SYSTEM account, but `-NoTask` keeps this safe if the task is ever changed to run as another account.
+- `ExecutionTimeLimit` zero matters: with the default 3-day limit the Task Scheduler would kill node after three days. `-Priority 4` runs node at normal process priority; the Task Scheduler default (7) is Below Normal, so under CPU contention with MongoDB, Caddy or Defender the API would be starved.
+- `RestartCount` / `RestartInterval` only retry a start that failed (the script exits 1 when `/api/health` does not answer, for example because MongoDB was still starting: the server gives up after 10 s and exits; the 30 s trigger delay avoids most of that). They do not restart a node that crashes later: the task then simply ends, and you restart with `start-server.ps1` by hand or at the next reboot.
+- The copy does not update itself: after any deploy that changes `start-server.ps1` in the repo, run the `Copy-Item` line again (the task uses the new file at its next start). `deploy.ps1` prints a NOTE when the two differ.
+- A run started by the Task Scheduler has no console: anything that fails before node starts (wrong `-RepoDir`, missing `.env` or `client\dist`, `npm.cmd` not found) is written to `C:\genius-tools\start-server.log`; once node runs, its output is in `logs\server.log` / `server.err.log` as usual.
 
 Once the task exists, **every restart goes through it**: this branch's `deploy.ps1` and `start-server.ps1` detect the task and restart through it automatically (the task's own `-ListenHost` applies then), so the `.env`-change restart above and the restarts in §6 and §7 keep the server under SYSTEM. If the server ever ends up in your own session anyway (an older `deploy.ps1` from `main`, or `start-server.ps1 -NoTask`), hand it back:
 
 ```powershell
 Stop-ScheduledTask -TaskName "Genius server" -ErrorAction SilentlyContinue
 Get-NetTCPConnection -LocalPort 4000 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
+1..15 | ForEach-Object { if ((Get-ScheduledTask -TaskName "Genius server").State -eq 'Running') { Start-Sleep 1 } }   # Start is ignored while the task still counts as running
 Start-ScheduledTask -TaskName "Genius server"; Start-Sleep 25
 Invoke-WebRequest -UseBasicParsing http://localhost:4000/api/health | Select-Object StatusCode
+Get-ScheduledTask -TaskName "Genius server" | Select-Object State
 Get-ScheduledTaskInfo -TaskName "Genius server" | Select-Object LastRunTime, LastTaskResult
 ```
 
-`Stop-ScheduledTask` comes first because the task counts as running for as long as its `node` lives and `Start-ScheduledTask` does nothing for a running task. `LastTaskResult` 0 means `start-server.ps1` saw the health check pass; anything else: read `logs\server.err.log`.
+`Stop-ScheduledTask` comes first because the task counts as running for as long as its `node` lives, and `Start-ScheduledTask` does nothing for a running task (the default "do not start a new instance" policy). For the same reason a healthy server shows `State Running` and `LastTaskResult 267009` (0x41301, "the task is currently running"): that is the good case. `LastTaskResult` only turns into the script's exit code once nothing from the task is left: `0` = the health check passed earlier and node has since exited or been stopped; `1` = `start-server.ps1` gave up (wrong `-RepoDir`, missing `.env` or `client\dist`, or no answer on `/api/health` within 20 s), read `C:\genius-tools\start-server.log` and `logs\server.err.log`; any other value = `powershell.exe` itself failed, usually because the `-File` path in the task's action does not exist.
 
 ## 5. First-time configuration in the browser
 
@@ -257,9 +268,9 @@ Get-ScheduledTaskInfo -TaskName "Genius server" | Select-Object LastRunTime, Las
 **Code.** `deploy.ps1` always deploys a branch from GitHub, so rolling back means deploying what was live before:
 
 - **Option B** (you deployed the branch directly): `main` is untouched, so plain `deploy.ps1` (no `-Branch`) puts it back.
-- **Option A** (the branch was merged into `main`): on GitHub open the merged pull request and click **Revert** (merge the revert PR), then run `deploy.ps1` again. Without GitHub: `git checkout <commit from §0>` in the repo folder, `npm run build`, then `C:\genius-tools\start-server.ps1 -RepoDir C:\apps\Genius-Appointment-Assistant` — and remember that the next `deploy.ps1` resets to `origin/main` again.
+- **Option A** (the branch was merged into `main`): on GitHub open the merged pull request and click **Revert** (merge the revert PR), then run `deploy.ps1` again. Without GitHub: `git checkout <commit from §0>` in the repo folder, `npm run build`, then `powershell -ExecutionPolicy Bypass -File C:\genius-tools\start-server.ps1 -RepoDir C:\apps\Genius-Appointment-Assistant` (with the task registered this hands the restart to the task) — and remember that the next `deploy.ps1` resets to `origin/main` again.
 
-The rolled-back code has no `start-server.ps1`, and its `deploy.ps1` has no `-ListenHost` and no task hand-off: it starts the server in your session. The §4 task keeps working because it runs the copy in `C:\genius-tools`; after an old-style `deploy.ps1` run, hand the server back to the task with the Stop/Start block at the end of §4.
+The rolled-back code has no `start-server.ps1`, and its `deploy.ps1` has no `-ListenHost` and no task hand-off: it starts the server in your session. The §4 task keeps working because it runs the copy in `C:\genius-tools`; after an old-style `deploy.ps1` run, hand the server back to the task with the Stop/Start block at the end of §4. The rolled-back server also ignores `HOST`, so while it runs `:4000` listens on every interface again even though the task passes `-ListenHost 127.0.0.1`; the task's health check (`localhost:4000`) still passes. Anything that fails before node starts under the task is in `C:\genius-tools\start-server.log`.
 
 **Database.** Normally leave it alone. The older code ignores the new collections (`documenttemplates`, `alarmsecrets`, `brandassets`, the `code_sheet` / `welcome_packet` rows in `contractdocuments`) and the new `Setting` / contract fields, so nothing has to be dropped and whatever was recorded while v2 ran stays. Restore the §1 dump **only if data was actually corrupted**, knowing that it discards everything written since the dump in the collections it restores (stop the server first, start it after):
 

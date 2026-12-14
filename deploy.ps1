@@ -5,7 +5,9 @@
 #   2. Installs deps (npm install at workspace root)
 #   3. Builds the client (npm run build)
 #   4. Stops any node.exe that's serving the old build
-#   5. Starts the production server detached, logs to .\logs\server.log
+#   5. Starts the production server: through the "Genius server" scheduled task
+#      when it exists (runs as SYSTEM, survives sign-out), else detached from
+#      this session; logs to .\logs\server.log
 #   6. Makes sure Caddy is running (starts it if not)
 #
 # Usage (PowerShell as Administrator, from anywhere):
@@ -46,14 +48,30 @@ function Require-Admin {
     $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
     $p  = New-Object System.Security.Principal.WindowsPrincipal($id)
     if (-not $p.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        Fail "Run this PowerShell as Administrator (needed to start Caddy service)."
+        Fail "Run this PowerShell as Administrator (needed for the Caddy service and for the 'Genius server' scheduled task)."
     }
 }
 
-# We need admin only if Caddy is installed as a service. Check soft and warn
-# rather than hard-fail if the user is running caddy manually.
-$caddySvc = Get-Service caddy -ErrorAction SilentlyContinue
-if ($caddySvc) { Require-Admin }
+# We need admin if Caddy is installed as a service (Start-Service, caddy reload)
+# or if the "Genius server" startup task exists: Stop-/Start-ScheduledTask on a
+# SYSTEM task and Stop-Process on its node both need an elevated session.
+$caddySvc    = Get-Service caddy -ErrorAction SilentlyContinue
+$startupTask = Get-ScheduledTask -TaskName "Genius server" -ErrorAction SilentlyContinue
+if ($caddySvc -or $startupTask) { Require-Admin }
+
+# Check the task BEFORE anything is pulled or killed: a Disabled task, or a task
+# whose script path is gone, would otherwise surface only after step 4 has taken
+# the old server down.
+$taskScript = ""
+if ($startupTask) {
+    if ($startupTask.State -eq 'Disabled') {
+        Fail "the 'Genius server' task exists but is Disabled - run Enable-ScheduledTask -TaskName 'Genius server' (or Unregister-ScheduledTask) and re-run"
+    }
+    $taskScript = [regex]::Match([string]$startupTask.Actions[0].Arguments, '-File\s+"?([^"]+?\.ps1)"?').Groups[1].Value
+    if ($taskScript -and -not (Test-Path -LiteralPath $taskScript)) {
+        Fail "the 'Genius server' task runs $taskScript, which does not exist - fix the task (runbook section 4) and re-run"
+    }
+}
 
 if (-not (Test-Path $RepoDir)) { Fail "Repo dir not found: $RepoDir" }
 Set-Location $RepoDir
@@ -87,6 +105,13 @@ Section "Building client (npm run build)"
 npm run build
 if ($LASTEXITCODE -ne 0) { Fail "client build failed" }
 
+# The task runs its own copy of start-server.ps1 (outside the repo); it does not
+# update itself, so say when the repo's version differs.
+$repoScript = Join-Path $RepoDir "start-server.ps1"
+if ($taskScript -and (Test-Path -LiteralPath $taskScript) -and (Test-Path $repoScript) -and ((Get-FileHash -LiteralPath $taskScript).Hash -ne (Get-FileHash $repoScript).Hash)) {
+    Write-Host "   NOTE: $taskScript differs from the repo's start-server.ps1 - re-copy it (runbook section 4) unless you edited the copy on purpose" -ForegroundColor Yellow
+}
+
 # 4. Stop the old node server --------------------------------------------------
 Section "Stopping any running node server on port $Port"
 $existing = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
@@ -111,15 +136,24 @@ $HealthHost = if ($ListenHost) { $ListenHost } else { "localhost" }
 # the "Genius server" startup task exists (docs/vps-deploy-runbook.md, section 4) the
 # server is started THROUGH it instead, so node runs as SYSTEM and survives
 # sign-outs and reboots; the task's own -ListenHost applies then.
-$startupTask = Get-ScheduledTask -TaskName "Genius server" -ErrorAction SilentlyContinue
 if ($startupTask) {
     Section "Starting server through the scheduled task 'Genius server' (runs as SYSTEM)"
+    if ($ListenHost) { Write-Host "   note: -ListenHost is ignored; the task's own arguments apply: $($startupTask.Actions[0].Arguments)" -ForegroundColor Yellow }
     Stop-ScheduledTask -TaskName "Genius server" -ErrorAction SilentlyContinue
+    # Start-ScheduledTask is silently ignored while the task still counts as
+    # Running (default "do not start a new instance"): wait for it to settle.
+    for ($i = 0; $i -lt 15 -and (Get-ScheduledTask -TaskName "Genius server").State -eq 'Running'; $i++) { Start-Sleep -Seconds 1 }
+    if ((Get-ScheduledTask -TaskName "Genius server").State -eq 'Running') { Fail "task 'Genius server' is still Running after 15 s - end it in Task Scheduler and re-run" }
     Start-ScheduledTask -TaskName "Genius server"
-    $HealthHost = "localhost"
+    Start-Sleep -Seconds 2
+    $state = (Get-ScheduledTask -TaskName "Genius server").State
+    if ($state -notin @('Running', 'Queued')) { Fail "task 'Genius server' did not start (State: $state, LastTaskResult: $((Get-ScheduledTaskInfo -TaskName 'Genius server').LastTaskResult)) - read start-server.log next to $taskScript" }
+    $HealthHost  = "localhost"
+    $healthTries = 30
     Write-Host "   task started; logs: $ServerLog"
 } else {
     Section "Starting server in production mode (detached, this session)"
+    $healthTries = 15
     $env:NODE_ENV = "production"
     $env:PORT     = "$Port"
     $env:HOST     = "$ListenHost"
@@ -142,7 +176,7 @@ if ($startupTask) {
 # Wait a few seconds and confirm it's actually listening
 Section "Health check on http://${HealthHost}:$Port/api/health"
 $ok = $false
-for ($i = 0; $i -lt 15; $i++) {
+for ($i = 0; $i -lt $healthTries; $i++) {
     Start-Sleep -Seconds 1
     try {
         $r = Invoke-WebRequest -UseBasicParsing -Uri "http://${HealthHost}:$Port/api/health" -TimeoutSec 2
@@ -150,7 +184,7 @@ for ($i = 0; $i -lt 15; $i++) {
     } catch {}
 }
 if (-not $ok) {
-    Write-Host "   server didn't answer on :$Port within 15s - check $ServerErr" -ForegroundColor Yellow
+    Write-Host "   server didn't answer on :$Port within $healthTries s - check $ServerErr (and start-server.log next to the task's script when the task is used)" -ForegroundColor Yellow
 } else {
     Write-Host "   OK - server is up" -ForegroundColor Green
 }
