@@ -34,11 +34,10 @@ npm start         # Express serves the SPA + API on $PORT
 | Area | Where |
 | --- | --- |
 | Login (single admin, env-seeded) | `server/src/routes/auth.js`, `client/src/pages/Login.jsx` |
-| Projects + pacing + reminder config | `server/src/models/Project.js`, `client/src/pages/ProjectDetail.jsx` |
+| Projects (marketing name, default templates, per-project reminder pause) | `server/src/models/Project.js`, `client/src/pages/ProjectDetail.jsx` |
 | Lots + up to 3 buyers + status | `server/src/models/Lot.js`, `client/src/pages/LotDetail.jsx` |
-| Reps (no login, just tracking) | `server/src/models/Rep.js`, `client/src/pages/Reps.jsx` |
 | HTML email + SMS editors | `client/src/components/EmailEditor.jsx`, `SmsEditor.jsx` |
-| Sheet import (diff: add new only) / export | `server/src/services/sheetParser.js`, `sheetExporter.js` |
+| Sheet import (preview, add-only or update mode, revert) / export | `server/src/services/sheetParser.js`, `sheetExporter.js`, `client/src/pages/SheetImport.jsx` |
 | Paced sender (random jitter) | `server/src/workers/senderWorker.js` + `Outbox` collection |
 | Send windows + timezone | `server/src/services/sendWindow.js`, `server/src/services/outboxPlanner.js` |
 | **Queue tab (every queued email / SMS / call)** | `server/src/routes/queue.js`, `client/src/pages/Queue.jsx` |
@@ -48,6 +47,7 @@ npm start         # Express serves the SPA + API on $PORT
 | Dashboard + activity log | `server/src/routes/dashboard.js`, `server/src/routes/activity.js`, `client/src/pages/Dashboard.jsx`, `Activity.jsx` |
 | **Reviews tab (Google reviews → reps, weekly deck)** | `server/src/routes/reviews.js`, `server/src/services/reviews/`, `server/src/workers/reviewSyncWorker.js`, `client/src/pages/Reviews.jsx`, `client/src/components/reviews/` |
 | **Monitoring contracts (closing → DocuSign → Stripe subscription) + homeowner portal** | `server/src/routes/contracts.js`, `server/src/routes/portal.js`, `server/src/services/contracts/`, `server/src/workers/{docusignPoller,stripeReconciler,paymentReminderWorker,contractTailWorker}.js`, `client/src/pages/Contracts.jsx`, `ContractDetail.jsx`, `client/src/components/contracts/`, `client/src/portal/` |
+| **Monitoring v2: Apex branding, editable templates, panel codes + code sheet / welcome packet PDFs, pay link, Resend, configurable pricing & reminders, Clients and Revenue pages** | `server/src/services/contracts/{templates,documentPdf,codes,alarmAccount,contractDocuments,paylink,analytics,branding}.js`, `server/src/routes/{contractTemplates,contractsExtra,brand}.js`, `client/src/pages/{Clients,Revenue,MonitoringSettings}.jsx`, `docs/alarm-monitoring-v2-design.md` |
 
 ## How messages are paced (anti-junk)
 When you bulk send or the scheduler enqueues reminders, each message gets a
@@ -129,10 +129,14 @@ metrics/CSV. A new `contract*.test.js` file is picked up automatically.
 
 ## How the sheet diff works
 - **Key** = `(project, lotNumber)`.
-- On re-upload, existing lots are **skipped** by default (not overwritten).
+- On re-upload, existing lots are **skipped** by default; tick *Update existing
+  lots on commit* to overwrite their address / buyers / status instead (the
+  previous values are snapshotted so the import can be reverted).
 - New lots are inserted with their buyers.
-- Unknown project names get a new Project row with default pacing.
-- The UI shows a preview (`created / skipped / warnings`) before you commit.
+- Unknown project names create a new Project; the commit asks for a
+  **marketing name** for each new project first (Aria speaks it on calls).
+- The UI shows a preview (`created / skipped / warnings`) before you commit,
+  and every import can be reverted from the history table.
 
 ## Calendly
 Three ways to stay in sync:
@@ -183,9 +187,10 @@ call ends):
 2. **During** the call Aria calls two server tools:
    - `POST /api/aria/tools/availability` → real open slots from Calendly's
      `event_type_available_times`.
-   - `POST /api/aria/tools/book` → records the chosen slot, flips the lot to
-     **scheduled**, and texts/emails the homeowner the Calendly link for that
-     exact slot to confirm.
+   - `POST /api/aria/tools/book` → books the slot directly on Calendly
+     (Create Event Invitee), stores the event on the lot, flips it to
+     **scheduled** and cancels its queued messages. Calendly emails the
+     invite; the app sends nothing extra at booking time.
    Both are public (ElevenLabs calls them directly) and guarded by the
    `x-aria-secret` header (`ARIA_TOOL_SECRET`).
 3. **After** the call ElevenLabs POSTs `/api/webhooks/elevenlabs`
@@ -473,5 +478,50 @@ disabled.
 live in MongoDB (`contractdocuments`, `alarmcontracts`, `contractevents`).
 They are legal records: include the database in backups.
 
+### Monitoring v2 (Apex Surveillance branding, templates, codes, pay link, analytics)
+
+Design and integration contract: `docs/alarm-monitoring-v2-design.md`.
+Deployment on a Linux VPS: `docs/vps-deploy-runbook.md`.
+
+- **Branding** (Contracts → Settings → Branding): company name, logo (upload
+  or the bundled Apex Surveillance logo at `server/src/assets/apex-logo.png`),
+  phone, email, website, colours, monitoring-centre name, emergency number.
+  Every PDF, contract email and the homeowner portal use it.
+- **Templates** (Contracts → Settings → Document / Email templates): the
+  agreement text, the welcome packet, the code sheet and every contract
+  email are editable with Handlebars placeholders (`{{homeowner.name}}`,
+  `{{account.number}}`, `{{brand.phone}}`…) and, for PDFs, block tags that
+  position generated content (`[[account]]`, `[[codewords]]`, `[[usercodes]]`,
+  `[[calllist]]`, `[[system]]`, `[[whotocall]]`, `[[emergencybar]]`,
+  `[[signoff]]`, `[[kv]]`, `[[cover]]`). Live preview, send test, reset to
+  default, version history. Defaults are seeded at boot
+  (`services/contracts/templateDefaults.js`).
+- **Alarm account** (contract page → Alarm account card): monitoring account
+  number (`AK84501`, prefix + counter), system details, installation status,
+  PIN holders, emergency call list. **Codes** (passcode phrase, duress phrase,
+  one PIN per user, duress PIN) are generated randomly, stored encrypted with
+  `APP_ENCRYPTION_KEY` (`services/contracts/codes.js`), revealed only through
+  an audited admin action, and printed on the **code sheet** PDF. The
+  **welcome packet** PDF is generated from its template and emailed on
+  activation (switchable).
+- **Pay link**: the welcome email carries a signed "Set up your monthly
+  payment" link (`services/contracts/paylink.js`, `POST /api/portal/auth/paylink`)
+  that opens Stripe Checkout without a password; staff can resend it.
+- **Email provider**: SMTP or Resend (`RESEND_API_KEY`, `RESEND_FROM`),
+  chosen in Contracts → Settings → Email provider with a test button.
+- **Pricing**: packages, prices and the tax rate are editable; contracts keep
+  the price snapshot they signed with; *Sync prices to Stripe* updates the
+  Stripe catalog (`scripts/stripeBootstrap.js syncCatalog`).
+- **Reminders**: days before a charge, failed-payment reminder cadence and
+  cap, payment-setup nudges (first / repeat / max), welcome packet on
+  activation, pay link on signing, code sheet in portal, require-closed-lot.
+- **Clients** (`/contracts/clients`): every homeowner account with status,
+  package, next charge, installation, documents and codes.
+- **Revenue** (`/contracts/revenue`): MRR / ARR, collected by month,
+  outstanding, churn, activations, package mix, upcoming charges, aging,
+  payments CSV (`GET /api/contracts/analytics`, `/payments.csv`).
+
 ## Branch
-Work lives on `claude/mern-appointment-booking-app-sxX2C`.
+`main` is what `deploy.ps1` deploys. The alarm monitoring v2 work (this
+section, plus the Aria Calendly location fix and the Reviews full-read fixes)
+lives on `claude/relaxed-wright-y0ug2b` until it is merged.
