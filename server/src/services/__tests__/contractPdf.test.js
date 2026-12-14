@@ -301,4 +301,152 @@ t('renderAgreementForContract renders the default template without a DB (no Geni
   assert.strictEqual(plain.subarray(0, 4).toString(), '%PDF');
 });
 
+// ===========================================================================
+group('price table (frozen on the contract when the agreement is rendered)');
+
+const FROZEN_LOW = [
+  { package: 'basic', label: 'Basic Monitoring', desc: 'Monitoring, no app functionality', unitCents: 2199, taxBps: 1300, taxCents: 286, totalCents: 2485, taxLabel: 'HST', currency: 'cad' },
+  { package: 'smart', label: 'Smart Monitoring', desc: 'Monitoring + mobile app control & notifications', unitCents: 2999, taxBps: 1300, taxCents: 390, totalCents: 3389, taxLabel: 'HST', currency: 'cad' },
+];
+
+t('buildPriceTable: one row per quote with the tax per row; describeRow prints the package line; junk rows are dropped and derived fields completed', () => {
+  const rows = pdf.buildPriceTable();
+  assert.deepStrictEqual(
+    rows.map((r) => [r.package, r.label, r.desc, r.unitCents, r.taxBps, r.taxCents, r.totalCents, r.taxLabel, r.currency]),
+    [
+      ['basic', 'Basic Monitoring', 'Monitoring, no app functionality', 2499, 1300, 325, 2824, 'HST', 'cad'],
+      ['smart', 'Smart Monitoring', 'Monitoring + mobile app control & notifications', 3299, 1300, 429, 3728, 'HST', 'cad'],
+    ]
+  );
+  assert.strictEqual(pdf.describeRow(rows[1]), 'Smart Monitoring – $32.99/month + 13% HST ($4.29) = $37.28/month');
+  assert.deepStrictEqual(
+    pdf.buildPriceTable([{ package: 'x', label: 'X', unitCents: 1000, taxBps: 500 }, null, { package: 'nounit' }, { key: 'k', label: 'K', unitCents: 100, taxBps: 0 }]).map((r) => [r.package, r.taxCents, r.totalCents, r.taxLabel]),
+    [['x', 50, 1050, 'HST'], ['k', 0, 100, 'HST']]
+  );
+  assert.deepStrictEqual(pdf.buildPriceTable([]), []);
+});
+
+t("priceTableFor: a draft prints today's prices (fresh); a sent contract prints its frozen table; legacy without a table prints today's", () => {
+  const draft = pdf.priceTableFor({ ...contract(two), status: 'draft', priceTable: FROZEN_LOW });
+  assert.strictEqual(draft.fresh, true);
+  assert.strictEqual(draft.rows[0].unitCents, 2499, 'a draft ignores an older frozen table: the latest render wins');
+  const sent = pdf.priceTableFor({ ...contract(two), status: 'sent', priceTable: FROZEN_LOW });
+  assert.strictEqual(sent.fresh, false);
+  assert.deepStrictEqual(sent.rows.map((r) => r.unitCents), [2199, 2999]);
+  const legacy = pdf.priceTableFor({ ...contract(two), status: 'awaiting_payment', priceTable: [] });
+  assert.strictEqual(legacy.fresh, false);
+  assert.strictEqual(legacy.rows[0].unitCents, 2499);
+  // no status (unsaved / fixtures): draft rules; an envelope status counts as sent
+  assert.strictEqual(pdf.priceTableFor(contract(two)).fresh, true);
+  assert.strictEqual(pdf.priceTableFor({ ...contract(two), envelope: { status: 'sent' }, priceTable: FROZEN_LOW }).rows[0].unitCents, 2199);
+  // an explicit table always wins
+  assert.strictEqual(pdf.priceTableFor({ ...contract(two), status: 'draft' }, { priceTable: FROZEN_LOW }).rows[1].unitCents, 2999);
+  assert.strictEqual(pdf.storedPriceTable({ priceTable: [] }), null);
+  assert.strictEqual(pdf.storedPriceTable({}), null);
+  assert.strictEqual(pdf.storedPriceTable({ priceTable: FROZEN_LOW }).length, 2);
+});
+
+t('a sent contract renders its FROZEN prices after the configured prices change: package lines, built-in wording, template context and the PDF', async () => {
+  const pricing = require('../contracts/pricing');
+  const frozen = pdf.buildPriceTable(); // today: 2499 / 3299
+  const sent = { ...contract(two), status: 'sent', envelope: { status: 'sent' }, priceTable: frozen };
+  try {
+    pricing.configure({
+      packages: [
+        { key: 'basic', label: 'Basic Monitoring', desc: 'Monitoring, no app functionality', unitCents: 2999 },
+        { key: 'smart', label: 'Smart Monitoring', desc: 'Monitoring + mobile app control & notifications', unitCents: 3499 },
+      ],
+    });
+    const d = pdf.agreementData(sent, { termsVersion: '2026-11' });
+    assert.deepStrictEqual(d.packages.map((p) => p.unitCents), [2499, 3299], 'frozen, not the new 2999 / 3499');
+    assert.deepStrictEqual(d.priceTable, frozen);
+    assert.ok(d.sections[0].paragraphs[0].text.includes('$24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring'), d.sections[0].paragraphs[0].text);
+    assert.ok(!JSON.stringify(d).includes('$29.99'));
+    // the template context on its own quotes today; applyPriceTableToContext pins it to the table
+    const templates = require('../contracts/templates');
+    const ctx = templates.buildContext({ contract: sent, setting: {} });
+    assert.strictEqual(ctx.pricing.packagesLine, '$29.99/month for Basic Monitoring or $34.99/month for Smart Monitoring');
+    const fixed = pdf.applyPriceTableToContext(ctx, frozen);
+    assert.strictEqual(fixed.pricing.packagesLine, '$24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring');
+    assert.deepStrictEqual(fixed.packages.map((p) => [p.key, p.unit, p.total, p.line]), [
+      ['basic', '$24.99', '$28.24', 'Basic Monitoring – $24.99/month + 13% HST ($3.25) = $28.24/month'],
+      ['smart', '$32.99', '$37.28', 'Smart Monitoring – $32.99/month + 13% HST ($4.29) = $37.28/month'],
+    ]);
+    assert.strictEqual(fixed.pricing.taxRate, '13%');
+    assert.strictEqual(fixed.brand, ctx.brand, 'everything else untouched');
+    assert.strictEqual(pdf.applyPriceTableToContext(ctx, []), ctx);
+    // the default template text, rendered through agreementData, quotes the table
+    const dt = pdf.agreementData(sent, { template: require('../contracts/templateDefaults').DEFAULTS.agreement, ctx });
+    assert.ok(dt.sections[0].paragraphs[0].text.includes('$24.99/month for Basic Monitoring'), dt.sections[0].paragraphs[0].text);
+    assert.ok(!JSON.stringify(dt.sections).includes('$29.99'));
+    const buf = await pdf.buildAgreementPdf(dt, { compress: false });
+    const text = allText(textRuns(buf));
+    assert.ok(text.includes('Basic Monitoring – $24.99/month + 13% HST ($3.25) = $28.24/month'));
+    assert.ok(text.includes('Smart Monitoring – $32.99/month + 13% HST ($4.29) = $37.28/month'));
+    assert.ok(!text.includes('$29.99') && !text.includes('$34.99'));
+    // whereas a DRAFT rendered now prints (and will freeze) the new prices
+    const draft = pdf.agreementData({ ...contract(two), status: 'draft', priceTable: frozen });
+    assert.deepStrictEqual(draft.packages.map((p) => p.unitCents), [2999, 3499]);
+  } finally {
+    pricing.resetToDefaults();
+  }
+});
+
+t('renderAgreementForContract freezes the table on a DRAFT (compare-and-set on status draft), never on a sent contract, and skips without a database', async () => {
+  const writes = [];
+  const saved = { ...pdf._deps };
+  pdf._deps.dbReady = () => true;
+  pdf._deps.now = () => new Date('2026-12-14T15:00:00Z');
+  pdf._deps.AlarmContract = () => ({
+    updateOne: async (filter, update) => {
+      writes.push({ filter, update });
+      return { matchedCount: 1, modifiedCount: 1 };
+    },
+  });
+  try {
+    let seen = null;
+    const buf = await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: {}, onPriceTable: (rows) => (seen = rows) });
+    assert.strictEqual(buf.subarray(0, 4).toString(), '%PDF');
+    assert.strictEqual(writes.length, 1);
+    assert.deepStrictEqual(writes[0].filter, { _id: '6560a0000000000000000001', status: 'draft' });
+    assert.deepStrictEqual(writes[0].update.$set.priceTable.map((r) => [r.package, r.unitCents, r.totalCents]), [['basic', 2499, 2824], ['smart', 3299, 3728]]);
+    assert.strictEqual(writes[0].update.$set.priceTableAt.toISOString(), '2026-12-14T15:00:00.000Z');
+    assert.deepStrictEqual(seen, writes[0].update.$set.priceTable);
+    // sent: no write, the frozen table is what prints
+    writes.length = 0;
+    let rows = null;
+    await pdf.renderAgreementForContract({ ...contract(two), status: 'sent', envelope: { status: 'sent' }, priceTable: FROZEN_LOW }, { setting: {}, onPriceTable: (r) => (rows = r) });
+    assert.strictEqual(writes.length, 0);
+    assert.deepStrictEqual(rows.map((r) => r.unitCents), [2199, 2999]);
+    // freeze:false for callers that store the rows themselves
+    await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: {}, freeze: false });
+    assert.strictEqual(writes.length, 0);
+    // no database: no write, still a PDF
+    pdf._deps.dbReady = () => false;
+    assert.strictEqual((await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: {} })).subarray(0, 4).toString(), '%PDF');
+    assert.strictEqual(writes.length, 0);
+    // a failing write is a warning, never a failed render
+    pdf._deps.dbReady = () => true;
+    pdf._deps.AlarmContract = () => ({
+      updateOne: async () => {
+        throw new Error('db down');
+      },
+    });
+    const realWarn = console.warn;
+    let warned = '';
+    console.warn = (...a) => {
+      warned += a.join(' ');
+    };
+    try {
+      assert.strictEqual((await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: {} })).subarray(0, 4).toString(), '%PDF');
+    } finally {
+      console.warn = realWarn;
+    }
+    assert.match(warned, /freeze the agreement price table/);
+    assert.strictEqual(await pdf.freezePriceTable('x', []), false, 'nothing to freeze');
+  } finally {
+    Object.assign(pdf._deps, saved);
+  }
+});
+
 module.exports = done();

@@ -1,3 +1,6 @@
+import { useEffect, useState } from 'react';
+import { api } from '../../api';
+import { DEFAULT_PRICING, PACKAGE_LABEL, packageLabelFor, pricingFromAlarm, taxLabelFor } from './fmt.js';
 import './contracts.css';
 
 // Small pieces shared by every alarm-monitoring contract screen (lot card,
@@ -6,6 +9,9 @@ import './contracts.css';
 // computes tax itself.
 
 export { downloadFile } from '../../download.js';
+// The built-in package names live in fmt.js (pure, testable); re-exported so
+// the pages and the portal keep importing them from here.
+export { PACKAGE_LABEL };
 
 const cad = new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD' });
 
@@ -75,11 +81,6 @@ export const PAYMENT_META = {
   void: { label: 'Void', badge: 'completed' },
 };
 
-export const PACKAGE_LABEL = {
-  basic: 'Basic Monitoring',
-  smart: 'Smart Monitoring',
-};
-
 export const SIGNING_MODE_LABEL = {
   remote: 'Email to sign (DocuSign)',
   in_person: 'Sign now on this device',
@@ -118,10 +119,70 @@ export function PaymentBadge({ status }) {
   return <MetaBadge meta={PAYMENT_META} value={status} />;
 }
 
-// "Smart Monitoring — $32.99 + HST = $37.28/month" from a contract's pricing.
-export function packageLine(pkg, pricing) {
-  if (!pkg) return 'Package not chosen yet';
-  const label = PACKAGE_LABEL[pkg] || pkg;
+// ---------------------------------------------------------------------------
+// Configured packages + tax for the admin screens (design §1 F)
+// ---------------------------------------------------------------------------
+// One read of GET /api/settings (alarm.packages, alarm.tax) per page, shared
+// by every component that renders a package name or the tax label, so the
+// admin UI agrees with Clients, Revenue, the portal and the PDFs after the
+// owner edits Packages & pricing. Until the answer arrives (or when the read
+// fails: older server, network) the screens render DEFAULT_PRICING — only
+// words change when it lands, never amounts (those come from each contract's
+// snapshot). The Packages & pricing form calls invalidatePricingConfig()
+// after a save so the next screen re-reads; otherwise the copy is reused for
+// a few minutes. Admin only: the portal never calls this.
+const PRICING_TTL_MS = 5 * 60_000;
+const pricingStore = { config: null, at: 0, promise: null, listeners: new Set() };
+
+export function loadPricingConfig({ force = false } = {}) {
+  if (pricingStore.config && !force && Date.now() - pricingStore.at < PRICING_TTL_MS) return Promise.resolve(pricingStore.config);
+  if (!pricingStore.promise) {
+    pricingStore.promise = api
+      .get('/api/settings')
+      .then((s) => {
+        const cfg = pricingFromAlarm(s && s.alarm);
+        pricingStore.config = cfg;
+        pricingStore.at = Date.now();
+        for (const fn of pricingStore.listeners) fn(cfg);
+        return cfg;
+      })
+      .catch(() => pricingStore.config || DEFAULT_PRICING)
+      .finally(() => {
+        pricingStore.promise = null;
+      });
+  }
+  return pricingStore.promise;
+}
+
+// Packages & pricing saved: the next usePricingConfig() mount re-reads.
+export function invalidatePricingConfig() {
+  pricingStore.at = 0;
+}
+
+export function usePricingConfig() {
+  const [cfg, setCfg] = useState(() => pricingStore.config || DEFAULT_PRICING);
+  useEffect(() => {
+    pricingStore.listeners.add(setCfg);
+    loadPricingConfig().then((c) => {
+      if (pricingStore.listeners.has(setCfg)) setCfg(c);
+    });
+    return () => {
+      pricingStore.listeners.delete(setCfg);
+    };
+  }, []);
+  return cfg;
+}
+
+// "Smart Monitoring — $32.99 + HST = $37.28/month" for a contract (detail
+// payload, list row or the lot's summary: `package`, `pricing`, optional
+// `packageLabel`). The name and the tax label come from the contract's own
+// snapshot first, then the configured packages (`config` from
+// usePricingConfig), then the built-in names — see fmt.js packageLabelFor.
+export function packageLine(contract, config) {
+  const c = contract || {};
+  if (!c.package) return 'Package not chosen yet';
+  const label = packageLabelFor(c, config);
+  const pricing = c.pricing;
   if (!pricing || pricing.totalCents == null) return label;
-  return `${label} — ${fmtMoney(pricing.unitCents)} + HST = ${fmtMoney(pricing.totalCents)}/month`;
+  return `${label} — ${fmtMoney(pricing.unitCents)} + ${taxLabelFor(c, config)} = ${fmtMoney(pricing.totalCents)}/month`;
 }

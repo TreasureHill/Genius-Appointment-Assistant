@@ -25,6 +25,7 @@ const emails = require('../services/contracts/emails');
 const codes = require('../services/contracts/codes');
 const alarmAccount = require('../services/contracts/alarmAccount');
 const contractDocuments = require('../services/contracts/contractDocuments');
+const pricing = require('../services/contracts/pricing');
 
 // Admin API for alarm monitoring contracts, mounted at /api/contracts AFTER
 // the requireAuth wall (req.user = admin claims; req.user.username for logs).
@@ -349,6 +350,10 @@ async function detail(id) {
   const alarm = (setting && setting.alarm) || {};
   return {
     contract,
+    // Words from the pricing snapshot (what the homeowner signed; configured
+    // labels for legacy snapshots) so the page never hard-codes package names
+    // or "HST".
+    ...pricing.labelsFor(contract),
     events,
     payments,
     documents,
@@ -702,8 +707,13 @@ router.get(
   '/:id/agreement-preview.pdf',
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
-    // Rendered on the fly, nothing stored. Sent contracts download the stored
-    // copy instead (documents/unsigned) so what staff see is what was signed.
+    // Rendered on the fly, nothing stored — except the price table: a DRAFT
+    // render freezes today's prices on the contract (agreementPdf
+    // freezePriceTable), which is how a paper agreement printed from here
+    // gets its pricing snapshot at upload time (envelopeSync.completePaperSigning)
+    // even if Settings prices move in between. Sent contracts print their
+    // frozen table; staff download the stored copy (documents/unsigned) to
+    // see exactly what was signed.
     const pdf = await agreementPdf.renderAgreementForContract(c);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `inline; filename="${c.number}-preview.pdf"`);
@@ -1385,7 +1395,9 @@ router.get(
         meta: { documentId: String(doc._id) },
       });
     }
-    const data = Buffer.isBuffer(doc.data) ? doc.data : Buffer.from(doc.data.buffer || doc.data);
+    // Stored code sheets are encrypted at rest (ContractDocument.encrypted);
+    // openDocumentData decrypts those and passes every other row through.
+    const data = contractDocuments.openDocumentData(doc);
     const filename =
       doc.kind === 'other'
         ? (doc.filename || `${c.number}-document`).replace(/["\\\r\n]/g, '_')

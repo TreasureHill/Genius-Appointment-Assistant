@@ -8,6 +8,7 @@ const { contractError, sendError } = require('../services/contracts/errors');
 // into its GET /:id:
 //   GET  /analytics?months=12|24&project=…    revenue + analytics payload (§4.8)
 //   GET  /clients?…                            Clients dashboard rows (+ summary tiles)
+//   GET  /clients.csv?…                        the same rows, same filters, as CSV
 //   GET  /payments.csv?from&to&project         payments export
 //   GET  /webhooks?provider=&status=&limit=    WebhookEvent log (no payloads)
 //   POST /webhooks/:id/retry                   replay one failed / stale event
@@ -109,17 +110,42 @@ router.get(
 // Clients
 // ---------------------------------------------------------------------------
 
+// The validated Clients query (shared by the JSON list and its CSV).
+// String-only inputs; arrays from repeated keys are fine for status/project.
+function clientsQuery(req) {
+  const q = req.query || {};
+  for (const k of ['q', 'installation', 'account', 'docs', 'sort', 'page', 'limit', 'due', 'reminders', 'needsAttention', 'missed', 'current']) {
+    if (q[k] != null && typeof q[k] !== 'string') throw contractError('validation_failed', `${k} must be a single value`, { field: k });
+  }
+  if (q.q && q.q.length > 200) throw contractError('validation_failed', 'Search text is too long', { field: 'q' });
+  return q;
+}
+
 router.get(
   '/clients',
   handle(async (req, res) => {
-    const q = req.query || {};
-    // String-only inputs (arrays from repeated keys are fine for status/project).
-    for (const k of ['q', 'installation', 'account', 'docs', 'sort', 'page', 'limit', 'due', 'reminders', 'needsAttention', 'missed', 'current']) {
-      if (q[k] != null && typeof q[k] !== 'string') throw contractError('validation_failed', `${k} must be a single value`, { field: k });
-    }
-    if (q.q && q.q.length > 200) throw contractError('validation_failed', 'Search text is too long', { field: 'q' });
+    const q = clientsQuery(req);
     res.set('Cache-Control', 'private, no-store');
     res.json(await deps.analytics().clientsRows(q));
+  })
+);
+
+// UTF-8 byte-order mark: Excel then opens the CSVs as UTF-8 (accents in names).
+const BOM = '\uFEFF';
+
+// Same filters as GET /clients, every page, as a spreadsheet (the contracts
+// export at routes/contracts.js /export.csv has none of the alarm columns).
+// Rows come from analytics.toClientRow: bookkeeping only, never a code value.
+router.get(
+  '/clients.csv',
+  handle(async (req, res) => {
+    const q = clientsQuery(req);
+    const csv = await deps.analytics().clientsCsv(q);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="monitoring-clients-${new Date().toISOString().slice(0, 10)}.csv"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(`${BOM}${csv}`);
   })
 );
 
@@ -141,7 +167,7 @@ router.get(
     res.setHeader('Content-Disposition', `attachment; filename="monitoring-payments-${range || stamp}.csv"`);
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.send(`﻿${csv}`);
+    res.send(`${BOM}${csv}`);
   })
 );
 

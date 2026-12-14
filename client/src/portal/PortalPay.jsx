@@ -3,7 +3,7 @@ import { Link, Navigate, useLocation, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { fmtMoney } from '../components/contracts/bits.jsx';
 import PortalShell from './PortalShell.jsx';
-import { usePortalAuth, useBrand, usePortalTitle, errText, fmtDate, dayOrdinal, readHashToken, stripHash } from './portalAuth.jsx';
+import { usePortalAuth, useBrand, usePortalTitle, errText, fmtDate, dayOrdinal, readHashToken, stripHash, isPayScope, unlockAction, welcomePacketFollowsPayment } from './portalAuth.jsx';
 
 const POLL_EVERY_MS = 2000;
 const POLL_FOR_MS = 30000;
@@ -136,6 +136,9 @@ function PayPage({ viaPayLink, preferredId }) {
   const requested = params.get('contract') || preferredId;
   const checkoutResult = params.get('checkout'); // success | cancel | null
   const sessionId = params.get('session_id') || '';
+  // A magic-link session (GET /me scope 'pay'): the password note shows on
+  // every visit, not only right after the exchange.
+  const payScope = isPayScope(me);
   const summary =
     contracts.find((x) => x.id === requested) ||
     contracts.find((x) => x.id === preferredId) ||
@@ -179,7 +182,9 @@ function PayPage({ viaPayLink, preferredId }) {
   }
 
   if (checkoutResult === 'success') {
-    return <CheckoutConfirm id={id} sessionId={sessionId} tz={tz} contract={c} onSettled={refresh} />;
+    // packetFollows stays null until the contract payload is in, so the
+    // confirmation never promises an emailed packet that the setting turned off.
+    return <CheckoutConfirm id={id} sessionId={sessionId} tz={tz} contract={c} packetFollows={c ? welcomePacketFollowsPayment(c, me) : null} payScope={payScope} unlock={unlockAction(me)} onSettled={refresh} />;
   }
 
   async function startCheckout() {
@@ -211,16 +216,16 @@ function PayPage({ viaPayLink, preferredId }) {
         </Link>
       </div>
 
-      {viaPayLink && (
+      {(viaPayLink || payScope) && (
         <div className="portal-note" role="note">
           <div>
             <strong>You're in through your payment link.</strong>
             <div className="muted portal-fine" style={{ margin: 0 }}>
-              Create a password to come back later for receipts, your documents and your card details.
+              {unlockAction(me).verb} to come back later for receipts, your documents and your card details.
             </div>
           </div>
-          <Link to="/portal/forgot" className="btn-link">
-            Create a password
+          <Link to={unlockAction(me).to} className="btn-link">
+            {unlockAction(me).label}
           </Link>
         </div>
       )}
@@ -316,8 +321,13 @@ function PayPage({ viaPayLink, preferredId }) {
 
 // After Stripe redirects back: ask the server (checkout-status, which may
 // nudge a reconcile for a genuine session of this contract) until it says
-// the subscription is live, for up to 30 seconds.
-function CheckoutConfirm({ id, sessionId, tz, contract, onSettled }) {
+// the subscription is live, for up to 30 seconds. `packetFollows` says
+// whether the welcome packet is emailed on activation (the owner can switch
+// that off in Monitoring settings; then the company hands it over instead),
+// `payScope` that this is a magic-link session, which still needs a password
+// for receipts, documents and card settings.
+function CheckoutConfirm({ id, sessionId, tz, contract, packetFollows = true, payScope = false, unlock = null, onSettled }) {
+  const brand = useBrand();
   // polling | active | settled_other | timeout | error
   const [phase, setPhase] = useState('polling');
   const [status, setStatus] = useState(null);
@@ -390,12 +400,20 @@ function CheckoutConfirm({ id, sessionId, tz, contract, onSettled }) {
           <p className="muted">
             Thank you. Your monitoring is active
             {status && status.card ? ` and your card ending ${status.card.last4} is on file` : ''}.
-            {status && status.nextChargeAt ? ` Your next payment${total ? ` of ${total}` : ''} is on ${fmtDate(status.nextChargeAt, tz)}.` : ''} A
-            receipt is on its way by email, and your welcome packet follows.
+            {status && status.nextChargeAt ? ` Your next payment${total ? ` of ${total}` : ''} is on ${fmtDate(status.nextChargeAt, tz)}.` : ''}
+            {packetFollows === null ? ' A receipt is on its way by email.' : packetFollows ? ' A receipt is on its way by email, and your welcome packet follows.' : ` A receipt is on its way by email. ${brand.companyName} will provide your welcome packet.`}
           </p>
-          <Link to={home} className="btn-link portal-cta">
-            Go to my account
-          </Link>
+          {payScope && <p className="muted">{(unlock || unlockAction(null)).verb} to come back for receipts, your documents and your card settings.</p>}
+          <div className="portal-actions">
+            <Link to={home} className="btn-link portal-cta">
+              Go to my account
+            </Link>
+            {payScope && (
+              <Link to={(unlock || unlockAction(null)).to} className="btn-link">
+                {(unlock || unlockAction(null)).label}
+              </Link>
+            )}
+          </div>
         </div>
       )}
       {phase === 'settled_other' && (

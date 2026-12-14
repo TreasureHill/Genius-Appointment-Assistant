@@ -61,10 +61,54 @@ function sampleContract(extra = {}) {
         { name: 'Jordan Rivera', relationship: '', phone: '555-0100' },
         { name: 'Pat Rivera', relationship: 'Parent', phone: '555-0199' },
       ],
-      documents: { codeSheet: null, welcomePacket: null, codeSheetGeneratedAt: null, welcomePacketGeneratedAt: null, welcomePacketSentAt: null },
+      documents: {
+        codeSheet: null,
+        welcomePacket: null,
+        codeSheetGeneratedAt: null,
+        welcomePacketGeneratedAt: null,
+        welcomePacketClaimedAt: null,
+        welcomePacketSentAt: null,
+        welcomePacketAttempts: 0,
+        welcomePacketLastError: '',
+      },
     },
     ...extra,
   };
+}
+
+// Dotted-path $set / $inc onto a plain object (what the fake models below
+// do with an update), and a filter check for the welcome packet claim.
+const getPath = (o, p) => p.split('.').reduce((v, k) => (v == null ? undefined : v[k]), o);
+const setPath = (o, p, val) => {
+  const ks = p.split('.');
+  let cur = o;
+  for (const k of ks.slice(0, -1)) cur = cur[k] = cur[k] && typeof cur[k] === 'object' ? cur[k] : {};
+  cur[ks[ks.length - 1]] = val;
+};
+function applyUpdate(doc, update) {
+  for (const [k, v] of Object.entries((update && update.$set) || {})) setPath(doc, k, v);
+  for (const [k, v] of Object.entries((update && update.$inc) || {})) setPath(doc, k, (getPath(doc, k) || 0) + v);
+}
+const sameTime = (a, b) => (a instanceof Date ? a.getTime() : a) === (b instanceof Date ? b.getTime() : b);
+// Enough of Mongo's matching for the filters sendWelcomePacket writes.
+function matchesFilter(doc, filter) {
+  return Object.entries(filter || {}).every(([k, cond]) => {
+    if (k === '_id') return String(doc._id) === String(cond);
+    if (k === '$or') return cond.some((f) => matchesFilter(doc, f));
+    const val = getPath(doc, k);
+    if (cond === null) return val == null;
+    if (cond instanceof Date) return sameTime(val, cond);
+    if (cond && typeof cond === 'object') {
+      return Object.entries(cond).every(([op, arg]) => {
+        if (op === '$lt') return val != null && new Date(val).getTime() < new Date(arg).getTime();
+        if (op === '$gte') return val != null && Number(val) >= Number(arg);
+        if (op === '$not') return !matchesFilter({ v: val }, { v: arg });
+        if (op === '$in') return arg.some((x) => x === val);
+        throw new Error(`fake: unsupported operator ${op}`);
+      });
+    }
+    return val === cond;
+  });
 }
 const CODES = {
   passcode: 'Blue Kettle',
@@ -263,20 +307,19 @@ group('rendering through templates (stubbed) + stored copies');
 function renderDeps(rec, { contract = sampleContract(), templates, codesMod, docs = {} } = {}) {
   const AlarmContract = {
     findById: () => q(contract),
-    // A mongoose Query look-alike (sync, chainable .lean()), like the real model.
-    findOneAndUpdate: (filter, update) => {
+    // A mongoose Query look-alike (sync, chainable .lean()), like the real
+    // model: the one-document store honours the filter (the welcome packet
+    // claim is a compare-and-set) and applies $set / $inc.
+    findOneAndUpdate: (filter, update, opts = {}) => {
       rec.updates.push({ op: 'findOneAndUpdate', filter, update });
-      if (filter['alarm.documents.welcomePacketSentAt'] === null && contract.alarm.documents.welcomePacketSentAt) return q(null);
-      if (update.$set && 'alarm.documents.welcomePacketSentAt' in update.$set) contract.alarm.documents.welcomePacketSentAt = update.$set['alarm.documents.welcomePacketSentAt'];
-      return q({ _id: contract._id });
+      if (!matchesFilter(contract, filter)) return q(null);
+      applyUpdate(contract, update);
+      return q(opts.new ? JSON.parse(JSON.stringify(contract)) : { _id: contract._id });
     },
     updateOne: async (filter, update) => {
       rec.updates.push({ op: 'updateOne', filter, update });
-      if (update.$set && 'alarm.documents.welcomePacketSentAt' in update.$set) {
-        if (!filter['alarm.documents.welcomePacketSentAt'] || filter['alarm.documents.welcomePacketSentAt'] === contract.alarm.documents.welcomePacketSentAt) {
-          contract.alarm.documents.welcomePacketSentAt = update.$set['alarm.documents.welcomePacketSentAt'];
-        }
-      }
+      if (!matchesFilter(contract, filter)) return { matchedCount: 0, modifiedCount: 0 };
+      applyUpdate(contract, update);
       return { matchedCount: 1, modifiedCount: 1 };
     },
   };
@@ -455,6 +498,56 @@ t('generateDocument store:true → exactly one document_generated (stored:true);
   });
 });
 
+group('code sheet encrypted at rest (ContractDocument.encrypted)');
+const { secretBox } = require('../contracts/codes');
+t('a stored code sheet is a secretBox of the PDF: no PDF bytes in `data`, plaintext size + sha256, encrypted:true; the welcome packet stays plain', async () => {
+  const rec = makeRec();
+  await withDeps(contractDocuments, renderDeps(rec), async () => {
+    await contractDocuments.storeGeneratedDocument('c1', 'code_sheet', PDF, { actor: 'user', actorName: 'mariyam' });
+    const set = rec.docs[0].update.$set;
+    assert.strictEqual(set.encrypted, true);
+    assert.ok(Buffer.isBuffer(set.data));
+    assert.ok(!set.data.equals(PDF), 'ciphertext is not the PDF');
+    assert.ok(!set.data.toString('latin1').includes('%PDF'), 'no PDF magic in the stored bytes');
+    assert.ok(!set.data.toString('latin1').includes('fake welcome packet'), 'no plaintext in the stored bytes');
+    assert.match(set.data.toString('utf8'), /^v1:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/, 'secretBox v1 format');
+    assert.strictEqual(set.size, PDF.length, 'size is the plaintext size');
+    assert.strictEqual(set.sha256, crypto.createHash('sha256').update(PDF).digest('hex'), 'sha256 of the plaintext');
+    // the box opens back to the same PDF with the process key, and never with another
+    assert.ok(Buffer.from(secretBox.decrypt(set.data.toString('utf8')), 'base64').equals(PDF));
+    assert.throws(() => secretBox.decrypt(set.data.toString('utf8'), 'some-other-key'));
+    // event meta describes the plaintext too
+    assert.strictEqual(rec.events[0].meta.size, PDF.length);
+    // welcome packet: plain, explicitly marked so an upsert over an old row resets the flag
+    await contractDocuments.storeGeneratedDocument('c1', 'welcome_packet', PDF, { actor: 'user' });
+    assert.strictEqual(rec.docs[1].update.$set.encrypted, false);
+    assert.ok(rec.docs[1].update.$set.data.equals(PDF));
+  });
+});
+t('sealDocumentData / openDocumentData round-trip; plain rows pass through; a foreign key or a damaged box → not_available (503), never a crypto error', () => {
+  const sealed = contractDocuments.sealDocumentData('code_sheet', PDF);
+  assert.strictEqual(sealed.encrypted, true);
+  assert.ok(contractDocuments.openDocumentData({ data: sealed.data, encrypted: true }).equals(PDF));
+  // the way a lean row comes back from Mongo (Binary-ish object with .buffer)
+  assert.ok(contractDocuments.openDocumentData({ data: { buffer: sealed.data }, encrypted: true }).equals(PDF));
+  const plain = contractDocuments.sealDocumentData('welcome_packet', PDF);
+  assert.deepStrictEqual(plain, { data: PDF, encrypted: false });
+  assert.strictEqual(contractDocuments.openDocumentData({ data: PDF }), PDF, 'plain rows (and legacy rows without the flag) are returned as they are');
+  assert.strictEqual(contractDocuments.openDocumentData({ data: PDF, encrypted: false }), PDF);
+  assert.strictEqual(contractDocuments.openDocumentData(null), null);
+  assert.strictEqual(contractDocuments.openDocumentData({ data: null, encrypted: true }), null);
+  const other = Buffer.from(secretBox.encrypt(PDF.toString('base64'), 'another-key'), 'utf8');
+  assert.throws(() => contractDocuments.openDocumentData({ data: other, encrypted: true }), (e) => e.code === 'not_available' && e.status === 503 && /APP_ENCRYPTION_KEY/.test(e.message));
+  // flip a character in the middle of the ciphertext segment (the last char
+  // may only carry base64 padding bits, which decode to the same bytes)
+  const parts = sealed.data.toString('utf8').split(':');
+  const mid = Math.floor(parts[3].length / 2);
+  parts[3] = `${parts[3].slice(0, mid)}${parts[3][mid] === 'A' ? 'B' : 'A'}${parts[3].slice(mid + 1)}`;
+  const damaged = Buffer.from(parts.join(':'), 'utf8');
+  assert.throws(() => contractDocuments.openDocumentData({ data: damaged, encrypted: true }), (e) => e.code === 'not_available');
+  assert.throws(() => contractDocuments.openDocumentData({ data: Buffer.from('not a box'), encrypted: true }), (e) => e.code === 'not_available');
+});
+
 // ===========================================================================
 group('sendWelcomePacket (claim logic)');
 
@@ -467,16 +560,33 @@ function emailsStub(rec, result) {
   });
 }
 
-t('first send: claims welcomePacketSentAt, generates + stores the packet, emails it as an attachment', async () => {
+const NOW = new Date('2026-12-14T15:00:00Z');
+const D = 'alarm.documents';
+
+t('first send: claims welcomePacketClaimedAt (+1 attempt), generates + stores the packet, emails it, then confirms welcomePacketSentAt', async () => {
   const rec = makeRec();
   const contract = sampleContract();
   const deps = renderDeps(rec, { contract });
-  deps.emails = emailsStub(rec, { ok: true, messageId: 'm1' });
+  let duringSend = null;
+  deps.emails = emailsStub(rec, () => {
+    // While the email is going out: claimed, not yet confirmed as sent.
+    duringSend = { ...contract.alarm.documents };
+    return { ok: true, messageId: 'm1' };
+  });
   await withDeps(contractDocuments, deps, async () => {
     const r = await contractDocuments.sendWelcomePacket('c1', { actor: 'stripe', actorName: '' });
     assert.deepStrictEqual(r, { ok: true, messageId: 'm1' });
     const claim = rec.updates.find((u) => u.op === 'findOneAndUpdate');
-    assert.deepStrictEqual(claim.filter, { _id: 'c1', 'alarm.documents.welcomePacketSentAt': null });
+    assert.deepStrictEqual(claim.filter, {
+      _id: 'c1',
+      [`${D}.welcomePacketSentAt`]: null,
+      [`${D}.welcomePacketAttempts`]: { $not: { $gte: contractDocuments.MAX_WELCOME_PACKET_ATTEMPTS } },
+      $or: [{ [`${D}.welcomePacketClaimedAt`]: null }, { [`${D}.welcomePacketClaimedAt`]: { $lt: new Date(NOW.getTime() - contractDocuments.WELCOME_PACKET_CLAIM_STALE_MS) } }],
+    });
+    assert.deepStrictEqual(claim.update, { $set: { [`${D}.welcomePacketClaimedAt`]: NOW }, $inc: { [`${D}.welcomePacketAttempts`]: 1 } });
+    assert.strictEqual(duringSend.welcomePacketClaimedAt.toISOString(), NOW.toISOString(), 'claimed while sending');
+    assert.strictEqual(duringSend.welcomePacketSentAt, null, 'NOT marked sent before the email went out');
+    assert.strictEqual(duringSend.welcomePacketAttempts, 1);
     assert.strictEqual(rec.renders.length, 1, 'generated once');
     assert.strictEqual(rec.docs.length, 1, 'stored once');
     assert.strictEqual(rec.emails.length, 1);
@@ -485,8 +595,50 @@ t('first send: claims welcomePacketSentAt, generates + stores the packet, emails
     assert.strictEqual(sent.contract._id, 'c1');
     assert.strictEqual(sent.force, false);
     assert.deepStrictEqual(sent.attachments.map((a) => [a.filename, a.contentType, a.content]), [['GA-2026-00042-welcome-packet.pdf', 'application/pdf', PDF]]);
-    assert.ok(contract.alarm.documents.welcomePacketSentAt instanceof Date, 'claim kept');
+    // confirmed after the send: sentAt set, claim cleared, no error
+    assert.strictEqual(contract.alarm.documents.welcomePacketSentAt.toISOString(), NOW.toISOString());
+    assert.strictEqual(contract.alarm.documents.welcomePacketClaimedAt, null);
+    assert.strictEqual(contract.alarm.documents.welcomePacketLastError, '');
     noCodeValuesIn(sent.data);
+    // a replay (the activation webhook delivered twice) is refused
+    assert.deepStrictEqual(await contractDocuments.sendWelcomePacket('c1', {}), { ok: false, skipped: 'already_sent' });
+    assert.strictEqual(rec.emails.length, 1);
+  });
+});
+t('a crash mid-send leaves the claim (not sentAt): a second run inside 10 min is refused as claimed, after 10 min it retries', async () => {
+  const rec = makeRec();
+  const contract = sampleContract();
+  const deps = renderDeps(rec, { contract });
+  deps.emails = emailsStub(rec, { ok: true, messageId: 'm9' });
+  // Simulate the restart: the claim is written, the process dies before the send.
+  contract.alarm.documents.welcomePacketClaimedAt = new Date(NOW.getTime() - 2 * 60 * 1000);
+  contract.alarm.documents.welcomePacketAttempts = 1;
+  await withDeps(contractDocuments, deps, async () => {
+    assert.deepStrictEqual(await contractDocuments.sendWelcomePacket('c1', {}), { ok: false, skipped: 'claimed' });
+    assert.strictEqual(rec.emails.length, 0);
+    assert.strictEqual(contract.alarm.documents.welcomePacketSentAt, null, 'still not sent — the worker will retry');
+  });
+  deps.now = () => new Date(NOW.getTime() + 11 * 60 * 1000);
+  await withDeps(contractDocuments, deps, async () => {
+    const r = await contractDocuments.sendWelcomePacket('c1', { actor: 'system' });
+    assert.deepStrictEqual(r, { ok: true, messageId: 'm9' });
+    assert.strictEqual(contract.alarm.documents.welcomePacketAttempts, 2);
+    assert.ok(contract.alarm.documents.welcomePacketSentAt instanceof Date);
+  });
+});
+t('attempts are bounded: at the cap nothing is sent and the caller learns why', async () => {
+  const rec = makeRec();
+  const contract = sampleContract();
+  contract.alarm.documents.welcomePacketAttempts = contractDocuments.MAX_WELCOME_PACKET_ATTEMPTS;
+  const deps = renderDeps(rec, { contract });
+  deps.emails = emailsStub(rec, { ok: true });
+  await withDeps(contractDocuments, deps, async () => {
+    assert.deepStrictEqual(await contractDocuments.sendWelcomePacket('c1', {}), { ok: false, skipped: 'too_many_attempts', attempts: contractDocuments.MAX_WELCOME_PACKET_ATTEMPTS });
+    assert.strictEqual(rec.emails.length, 0);
+    // staff force-send still works and confirms
+    const r = await contractDocuments.sendWelcomePacket('c1', { actor: 'user', actorName: 'mariyam', force: true });
+    assert.strictEqual(r.ok, true);
+    assert.ok(contract.alarm.documents.welcomePacketSentAt instanceof Date);
   });
 });
 t('already sent → skipped already_sent and no email; force re-sends and refreshes the timestamp', async () => {
@@ -519,13 +671,13 @@ t('uses the stored packet when there is one (no re-render)', async () => {
     assert.strictEqual(rec.emails[0].attachments[0].content, stored);
   });
 });
-t('email failure or an unknown kind releases the claim; templates missing → skipped not_available', async () => {
-  for (const [result, expect] of [
-    [{ ok: false, error: 'unknown_email_kind:welcome_packet' }, { ok: false, skipped: 'not_available' }],
-    [{ ok: false, skipped: 'smtp_not_configured' }, { ok: false, skipped: 'smtp_not_configured' }],
-    [{ ok: false, skipped: 'no_recipient' }, { ok: false, skipped: 'no_recipient' }],
-    [{ ok: false, error: 'ECONNREFUSED' }, { ok: false, error: 'ECONNREFUSED' }],
-    [{ ok: false }, { ok: false, error: 'send_failed' }],
+t('email failure or an unknown kind releases the claim (sentAt stays null, the error is recorded); templates missing → skipped not_available', async () => {
+  for (const [result, expect, lastError] of [
+    [{ ok: false, error: 'unknown_email_kind:welcome_packet' }, { ok: false, skipped: 'not_available', attempts: 1 }, 'unknown_email_kind:welcome_packet'],
+    [{ ok: false, skipped: 'smtp_not_configured' }, { ok: false, skipped: 'smtp_not_configured', attempts: 1 }, 'smtp_not_configured'],
+    [{ ok: false, skipped: 'no_recipient' }, { ok: false, skipped: 'no_recipient', attempts: 1 }, 'no_recipient'],
+    [{ ok: false, error: 'ECONNREFUSED' }, { ok: false, error: 'ECONNREFUSED', attempts: 1 }, 'ECONNREFUSED'],
+    [{ ok: false }, { ok: false, error: 'send_failed', attempts: 1 }, 'send_failed'],
   ]) {
     const rec = makeRec();
     const contract = sampleContract();
@@ -533,10 +685,14 @@ t('email failure or an unknown kind releases the claim; templates missing → sk
     deps.emails = emailsStub(rec, result);
     await withDeps(contractDocuments, deps, async () => {
       assert.deepStrictEqual(await contractDocuments.sendWelcomePacket('c1', {}), expect);
-      assert.strictEqual(contract.alarm.documents.welcomePacketSentAt, null, `claim released for ${JSON.stringify(result)}`);
-      const release = rec.updates.find((u) => u.op === 'updateOne' && u.update.$set && u.update.$set['alarm.documents.welcomePacketSentAt'] === null);
+      assert.strictEqual(contract.alarm.documents.welcomePacketSentAt, null, `never marked sent for ${JSON.stringify(result)}`);
+      assert.strictEqual(contract.alarm.documents.welcomePacketClaimedAt, null, `claim released for ${JSON.stringify(result)}`);
+      assert.strictEqual(contract.alarm.documents.welcomePacketAttempts, 1);
+      assert.strictEqual(contract.alarm.documents.welcomePacketLastError, lastError);
+      const release = rec.updates.find((u) => u.op === 'updateOne' && u.update.$set && u.update.$set[`${D}.welcomePacketClaimedAt`] === null);
       assert.ok(release, 'release write');
-      assert.strictEqual(release.filter['alarm.documents.welcomePacketSentAt'].toISOString(), '2026-12-14T15:00:00.000Z', 'only our own claim is released');
+      assert.strictEqual(release.filter[`${D}.welcomePacketClaimedAt`].toISOString(), '2026-12-14T15:00:00.000Z', 'only our own claim is released');
+      assert.ok(!rec.updates.some((u) => u.update.$set && u.update.$set[`${D}.welcomePacketSentAt`]), 'sentAt never written');
     });
   }
   const rec = makeRec();
@@ -556,10 +712,111 @@ t('email failure or an unknown kind releases the claim; templates missing → sk
     assert.strictEqual(r.skipped, 'not_available');
     assert.strictEqual(rec.emails.length, 0);
     assert.strictEqual(contract.alarm.documents.welcomePacketSentAt, null);
+    assert.strictEqual(contract.alarm.documents.welcomePacketClaimedAt, null);
   });
   await withDeps(contractDocuments, { AlarmContract: () => ({ findById: () => q(null) }) }, async () => {
     assert.deepStrictEqual(await contractDocuments.sendWelcomePacket('nope', {}), { ok: false, error: 'not_found' });
   });
+});
+
+// ===========================================================================
+group('contract tail worker: welcome packet retries (workers/contractTailWorker step 3)');
+
+t('welcomePacketRetryFilter: current, billing live, activated in the last 7 days, never sent, under the cap, no fresh claim', () => {
+  const w = require('../../workers/contractTailWorker');
+  const now = new Date('2026-12-14T15:00:00Z');
+  const f = w.welcomePacketRetryFilter(now);
+  assert.strictEqual(f.isCurrent, true);
+  assert.deepStrictEqual(f.status, { $in: ['active', 'past_due', 'unpaid'] });
+  assert.strictEqual(f['billing.startedAt'].$gte.toISOString(), '2026-12-07T15:00:00.000Z');
+  assert.strictEqual(f[`${D}.welcomePacketSentAt`], null);
+  assert.deepStrictEqual(f[`${D}.welcomePacketAttempts`], { $not: { $gte: contractDocuments.MAX_WELCOME_PACKET_ATTEMPTS } });
+  assert.deepStrictEqual(f.$or, [{ [`${D}.welcomePacketClaimedAt`]: null }, { [`${D}.welcomePacketClaimedAt`]: { $lt: new Date('2026-12-14T14:50:00Z') } }]);
+  assert.strictEqual(w.WELCOME_PACKET_RETRY_WINDOW_MS, 7 * 24 * 60 * 60 * 1000);
+});
+
+t('runOnce step 3: resends unsent packets of recently activated contracts, honours the Settings switch, logs one alert when the cap is hit', async () => {
+  const w = require('../../workers/contractTailWorker');
+  const AlarmContract = require('../../models/AlarmContract');
+  const Setting = require('../../models/Setting');
+  const eventLogger = require('../contracts/eventLogger');
+  const saved = { find: AlarmContract.find, getSingleton: Setting.getSingleton, send: contractDocuments.sendWelcomePacket, log: eventLogger.logContractEvent };
+  const sends = [];
+  const events = [];
+  const queries = [];
+  let setting = { alarm: { sendWelcomePacketOnActivation: true } };
+  const unsent = [
+    { _id: 'c-new', number: 'GA-1', lot: 'l1', project: 'p1' },
+    { _id: 'c-cap', number: 'GA-2', lot: 'l1', project: 'p1' },
+  ];
+  // Steps 1 and 2 query other things (invites, paper tails): empty here.
+  AlarmContract.find = (filter) => {
+    queries.push(filter);
+    const rows = filter[`${D}.welcomePacketSentAt`] === null ? unsent : [];
+    return { select: () => ({ limit: () => ({ lean: async () => rows }) }) };
+  };
+  Setting.getSingleton = async () => setting;
+  contractDocuments.sendWelcomePacket = async (id, opts) => {
+    sends.push({ id: String(id), opts });
+    return String(id) === 'c-new' ? { ok: true, messageId: 'm' } : { ok: false, error: 'ECONNREFUSED', attempts: contractDocuments.MAX_WELCOME_PACKET_ATTEMPTS };
+  };
+  eventLogger.logContractEvent = async (ev) => {
+    events.push(ev);
+    return ev;
+  };
+  const realWarn = console.warn;
+  const realLog = console.log;
+  console.warn = () => {};
+  console.log = () => {};
+  try {
+    const now = new Date('2026-12-14T15:00:00Z');
+    const s = await w.runOnce({ now });
+    assert.strictEqual(s.packetsSent, 1);
+    assert.strictEqual(s.packetsFailed, 1);
+    assert.strictEqual(s.failed, 0);
+    assert.deepStrictEqual(sends.map((x) => [x.id, x.opts.actor, x.opts.force]), [['c-new', 'system', undefined], ['c-cap', 'system', undefined]]);
+    const q3 = queries.find((f) => f[`${D}.welcomePacketSentAt`] === null);
+    assert.deepStrictEqual(q3, w.welcomePacketRetryFilter(now), 'the retry filter is what runs');
+    assert.strictEqual(events.length, 1, 'one alert, for the contract that hit the cap');
+    assert.strictEqual(events[0].type, 'alert');
+    assert.strictEqual(events[0].contract._id, 'c-cap');
+    assert.deepStrictEqual(events[0].meta, { kind: 'welcome_packet_failed', attempts: contractDocuments.MAX_WELCOME_PACKET_ATTEMPTS, error: 'ECONNREFUSED' });
+    assert.match(events[0].message, /after 5 attempts/);
+    // switched off in Settings → the step does not run at all
+    sends.length = 0;
+    queries.length = 0;
+    setting = { alarm: { sendWelcomePacketOnActivation: false } };
+    const s2 = await w.runOnce({ now });
+    assert.strictEqual(s2.packetsSent + s2.packetsFailed, 0);
+    assert.strictEqual(sends.length, 0);
+    assert.ok(!queries.some((f) => f[`${D}.welcomePacketSentAt`] === null), 'no packet query when off');
+    // a failure below the cap is counted but logs no alert; claimed / already_sent are not failures
+    setting = { alarm: {} };
+    events.length = 0;
+    contractDocuments.sendWelcomePacket = async (id) => (String(id) === 'c-new' ? { ok: false, skipped: 'claimed' } : { ok: false, error: 'smtp down', attempts: 2 });
+    const s3 = await w.runOnce({ now });
+    assert.strictEqual(s3.packetsFailed, 1);
+    assert.strictEqual(events.length, 0);
+    // settings unreadable → assume on (the same reading as billing's activation hook)
+    Setting.getSingleton = async () => {
+      throw new Error('db down');
+    };
+    sends.length = 0;
+    contractDocuments.sendWelcomePacket = async (id, opts) => {
+      sends.push({ id: String(id), opts });
+      return { ok: true };
+    };
+    const s4 = await w.runOnce({ now });
+    assert.strictEqual(sends.length, 2);
+    assert.strictEqual(s4.packetsSent, 2);
+  } finally {
+    console.warn = realWarn;
+    console.log = realLog;
+    AlarmContract.find = saved.find;
+    Setting.getSingleton = saved.getSingleton;
+    contractDocuments.sendWelcomePacket = saved.send;
+    eventLogger.logContractEvent = saved.log;
+  }
 });
 
 // ===========================================================================

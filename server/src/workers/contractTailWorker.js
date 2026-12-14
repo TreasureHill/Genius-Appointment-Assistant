@@ -1,8 +1,12 @@
 const cron = require('node-cron');
 const AlarmContract = require('../models/AlarmContract');
+const Setting = require('../models/Setting');
 const { PACKAGES } = require('../services/contracts/pricing');
 const envelopeSync = require('../services/contracts/envelopeSync');
 const portalTokens = require('../services/contracts/portalTokens');
+const contractDocuments = require('../services/contracts/contractDocuments');
+// Module object, not destructured: the tests stub eventLogger.logContractEvent.
+const eventLogger = require('../services/contracts/eventLogger');
 
 // Signed-contract follow-through that must not depend on DocuSign or Stripe
 // being configured (every 15 min, at :07/:22/:37/:52):
@@ -18,6 +22,17 @@ const portalTokens = require('../services/contracts/portalTokens');
 //  2. Paper-contract completion tails that threw (a DB error while creating
 //     portal users …). The DocuSign poller retries envelope tails, but it is a
 //     no-op on a paper-only install, so paper tails are retried here.
+//  3. Welcome packets that never went out. billing's activation hook fires
+//     contractDocuments.sendWelcomePacket once, fire-and-forget, after the
+//     webhook answered: a restart during the PDF render or the email call
+//     leaves alarm.documents.welcomePacketSentAt null (the send is
+//     claim-then-confirm) and nothing else would ever resend it. This pass
+//     retries recently activated contracts (billing started within
+//     WELCOME_PACKET_RETRY_WINDOW_MS — never a backfill of every old account
+//     on the day this ships) while Setting.alarm.sendWelcomePacketOnActivation
+//     is on; sendWelcomePacket itself bounds the attempts
+//     (MAX_WELCOME_PACKET_ATTEMPTS) and the run that hits the cap logs one
+//     'alert' so staff see it on the contract page and the Clients list.
 //
 // Same worker pattern as docusignPoller: `running` re-entrancy flag, boot run
 // after 45 s, runOnce() returns a summary and logs only when it did work.
@@ -27,8 +42,34 @@ const FIRST_BACKOFF_MS = 15 * MS_MIN;
 const MAX_BACKOFF_MS = 6 * 60 * MS_MIN;
 const MAX_INVITE_FAILURES = 10;
 const BATCH_LIMIT = 50;
+const WELCOME_PACKET_RETRY_WINDOW_MS = 7 * 24 * 60 * MS_MIN;
 
 let running = false;
+
+/**
+ * Mongo filter for step 3 (pure): current, billing live, activated within the
+ * retry window, packet never sent, attempts under the cap, no fresh claim.
+ */
+function welcomePacketRetryFilter(now = new Date()) {
+  return {
+    isCurrent: true,
+    status: { $in: ['active', 'past_due', 'unpaid'] },
+    'billing.startedAt': { $gte: new Date(now.getTime() - WELCOME_PACKET_RETRY_WINDOW_MS) },
+    ...contractDocuments.welcomePacketClaimFilter(now),
+  };
+}
+
+// Only an explicit "off" disables the retry (same reading as billing's hook);
+// an unreadable Setting means the default, which is on.
+async function welcomePacketsEnabled() {
+  try {
+    const s = await Setting.getSingleton();
+    return !(s && s.alarm && s.alarm.sendWelcomePacketOnActivation === false);
+  } catch (err) {
+    console.warn('[contract-tail] settings unavailable, assuming welcome packets are on', err.message);
+    return true;
+  }
+}
 
 /** How long to wait after the n-th failed automatic invite (pure). */
 function inviteBackoffMs(failures) {
@@ -48,12 +89,13 @@ function inviteRetryDue(c, now = new Date()) {
 
 /**
  * @param {{now?: Date}} [opts]
- * @returns {Promise<{skipped?: 'running', invited: number, inviteFailed: number, tailsRetried: number, failed: number}>}
+ * @returns {Promise<{skipped?: 'running', invited: number, inviteFailed: number, tailsRetried: number,
+ *   packetsSent: number, packetsFailed: number, failed: number}>}
  */
 async function runOnce({ now = new Date() } = {}) {
   if (running) return { skipped: 'running' };
   running = true;
-  const summary = { invited: 0, inviteFailed: 0, tailsRetried: 0, failed: 0 };
+  const summary = { invited: 0, inviteFailed: 0, tailsRetried: 0, packetsSent: 0, packetsFailed: 0, failed: 0 };
   try {
     // ---- 1. Signed, package known, completion done, but nobody invited ------
     const pending = await AlarmContract.find({
@@ -106,9 +148,38 @@ async function runOnce({ now = new Date() } = {}) {
       }
     }
 
-    if (summary.invited || summary.inviteFailed || summary.tailsRetried || summary.failed) {
+    // ---- 3. Activated, but the welcome packet never went out ----------------
+    if (await welcomePacketsEnabled()) {
+      const unsent = await AlarmContract.find(welcomePacketRetryFilter(now)).select('_id number lot project alarm.documents').limit(BATCH_LIMIT).lean();
+      for (const c of unsent) {
+        try {
+          const r = await contractDocuments.sendWelcomePacket(c._id, { actor: 'system' });
+          if (r.ok) summary.packetsSent += 1;
+          else if (!['claimed', 'already_sent'].includes(r.skipped)) {
+            summary.packetsFailed += 1;
+            console.warn('[contract-tail] welcome packet retry failed', String(c._id), r.skipped || '', r.error || '', `attempt ${r.attempts || '?'}`);
+            // The try that used up the last attempt: one history line, then
+            // the claim filter leaves the contract alone (staff can force-send).
+            if (r.attempts >= contractDocuments.MAX_WELCOME_PACKET_ATTEMPTS) {
+              await eventLogger.logContractEvent({
+                contract: c,
+                type: 'alert',
+                actor: 'system',
+                message: `Welcome packet could not be emailed after ${r.attempts} attempts (${r.error || r.skipped || 'send failed'}); send it from the contract page`,
+                meta: { kind: 'welcome_packet_failed', attempts: r.attempts, error: String(r.error || r.skipped || '').slice(0, 200) },
+              });
+            }
+          }
+        } catch (err) {
+          summary.failed += 1;
+          console.warn('[contract-tail] welcome packet retry failed', String(c._id), err.code || '', err.message);
+        }
+      }
+    }
+
+    if (summary.invited || summary.inviteFailed || summary.tailsRetried || summary.packetsSent || summary.packetsFailed || summary.failed) {
       console.log(
-        `[contract-tail] welcome emails sent ${summary.invited}, still failing ${summary.inviteFailed}, paper tails finished ${summary.tailsRetried}, errors ${summary.failed}`
+        `[contract-tail] welcome emails sent ${summary.invited}, still failing ${summary.inviteFailed}, paper tails finished ${summary.tailsRetried}, welcome packets sent ${summary.packetsSent}, still failing ${summary.packetsFailed}, errors ${summary.failed}`
       );
     }
     return summary;
@@ -121,7 +192,15 @@ function start() {
   const tick = () => runOnce().catch((e) => console.error('[contract-tail]', e.message));
   cron.schedule('7,22,37,52 * * * *', tick);
   setTimeout(tick, 45_000).unref();
-  console.log('[contract-tail] worker started (every 15 min: welcome email retries, paper completion retries)');
+  console.log('[contract-tail] worker started (every 15 min: welcome email retries, paper completion retries, welcome packet retries)');
 }
 
-module.exports = { start, runOnce, inviteRetryDue, inviteBackoffMs, MAX_INVITE_FAILURES };
+module.exports = {
+  start,
+  runOnce,
+  inviteRetryDue,
+  inviteBackoffMs,
+  welcomePacketRetryFilter,
+  MAX_INVITE_FAILURES,
+  WELCOME_PACKET_RETRY_WINDOW_MS,
+};

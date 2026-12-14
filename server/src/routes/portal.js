@@ -7,21 +7,30 @@ const ContractPayment = require('../models/ContractPayment');
 const ContractDocument = require('../models/ContractDocument');
 const PortalUser = require('../models/PortalUser');
 const Setting = require('../models/Setting');
-const { requirePortalAuth, startPortalSession, clearPortalCookie } = require('../middleware/portalAuth');
+const { requirePortalAuth, requireFullPortalScope, startPortalSession, clearPortalCookie } = require('../middleware/portalAuth');
 const { resolveScheduleTimezone } = require('../services/sendWindow');
 const { httpErrorFor, contractError } = require('../services/contracts/errors');
-const { PACKAGES } = require('../services/contracts/pricing');
+const { labelsFor } = require('../services/contracts/pricing');
 const { canPerform, CONTRACT_STATUS_META } = require('../services/contracts/status');
 const portalTokens = require('../services/contracts/portalTokens');
 const paylink = require('../services/contracts/paylink');
 const emails = require('../services/contracts/emails');
 const billing = require('../services/contracts/billing');
+const contractDocuments = require('../services/contracts/contractDocuments');
 const { logContractEvent } = require('../services/contracts/eventLogger');
 
 // Homeowner portal API, mounted at /api/portal BEFORE the admin requireAuth
 // wall. Public auth routes (rate limited per IP and per email) and protected
 // routes behind middleware/portalAuth.requirePortalAuth (req.portalUser).
 // Every :id is scoped to req.portalUser.contracts — anything else is a 404.
+//
+// Session scope (req.portalScope): a password login / set-password / reset
+// starts a FULL session; the emailed pay link (POST /auth/paylink) starts a
+// PAY session that may only see the account and run checkout (GET /me, GET
+// /contracts/:id, POST checkout, GET checkout-status). The Billing Portal,
+// document downloads and the reminder switch sit behind
+// requireFullPortalScope → 403 password_required, so a forwarded or replayed
+// pay link cannot change the card on file or download the signed agreement.
 //
 // Owner: portal track. Endpoints (plan "Routes"): POST /auth/login,
 // /auth/set-password, /auth/forgot, /auth/reset, /auth/logout,
@@ -206,15 +215,27 @@ function publicBrand(setting) {
 function contractSummary(c) {
   const b = c.billing || {};
   const alarm = c.alarm || {};
+  // Words from the pricing snapshot (what they signed), configured labels for
+  // legacy snapshots: the page never hard-codes package names or "HST".
+  const labels = labelsFor(c);
   return {
     id: idStr(c),
     number: c.number,
     status: c.status,
     statusLabel: (CONTRACT_STATUS_META[c.status] || {}).label || c.status,
     package: c.package || null,
-    packageLabel: c.package && PACKAGES[c.package] ? PACKAGES[c.package].label : '',
+    packageLabel: c.package ? labels.packageLabel : '',
+    taxLabel: labels.taxLabel,
     pricing: c.pricing && c.pricing.totalCents != null
-      ? { unitCents: c.pricing.unitCents, taxBps: c.pricing.taxBps, taxCents: c.pricing.taxCents, totalCents: c.pricing.totalCents, currency: c.pricing.currency }
+      ? {
+          unitCents: c.pricing.unitCents,
+          taxBps: c.pricing.taxBps,
+          taxCents: c.pricing.taxCents,
+          totalCents: c.pricing.totalCents,
+          currency: c.pricing.currency,
+          label: labels.packageLabel,
+          taxLabel: labels.taxLabel,
+        }
       : null,
     property: {
       projectName: (c.property && c.property.projectName) || '',
@@ -259,9 +280,15 @@ function publicContract(c, { payments = [], documents = [], setting = null } = {
   const b = c.billing || {};
   const alarm = (setting && setting.alarm) || {};
   const system = (c.alarm && c.alarm.system) || {};
+  const packetDocs = (c.alarm && c.alarm.documents) || {};
   return {
     ...contractSummary(c),
     signingMode: c.signingMode,
+    // So the page can word "your welcome packet follows once payment is set
+    // up" only when Settings actually send one, and name the company.
+    companyName: publicBrand(setting).companyName,
+    welcomePacketOnActivation: alarm.sendWelcomePacketOnActivation !== false,
+    welcomePacketSentAt: packetDocs.welcomePacketSentAt || null,
     // Names and roles only: a co-buyer's contact details aren't this user's to see.
     purchasers: (c.purchasers || []).map((p) => ({ role: p.role, name: p.name })),
     billing: {
@@ -429,9 +456,10 @@ router.post('/auth/token-info', ...tokenLimits, async (req, res) => {
 });
 
 // The magic "set up your payment" link (paylink.js): the pay page posts the
-// token from its URL fragment here, gets a normal portal session back and
-// carries on to checkout. Expired / tampered / revoked links are a 401 with a
-// homeowner-readable message; the page then offers the login form.
+// token from its URL fragment here, gets a PAY-scoped portal session back
+// (checkout + its status only, see the header) and carries on to checkout.
+// Expired / tampered / revoked links are a 401 with a homeowner-readable
+// message; the page then offers the login form.
 router.post('/auth/paylink', ...tokenLimits, async (req, res) => {
   const token = req.body && req.body.token;
   if (typeof token !== 'string' || !token.trim()) {
@@ -451,8 +479,8 @@ router.post('/auth/paylink', ...tokenLimits, async (req, res) => {
         mirror: false,
       });
     }
-    startPortalSession(res, user);
-    return res.json({ ok: true, email: user.email, name: user.name || '', next: `/portal/pay?contract=${encodeURIComponent(contractId)}` });
+    startPortalSession(res, user, { scope: 'pay' });
+    return res.json({ ok: true, email: user.email, name: user.name || '', scope: 'pay', next: `/portal/pay?contract=${encodeURIComponent(contractId)}` });
   } catch (err) {
     if (err && err.code === 'invalid_token') {
       return res.status(401).json({
@@ -561,6 +589,11 @@ router.get('/me', async (req, res) => {
     return res.json({
       email: user.email,
       name: user.name,
+      // 'pay' = this session came from the emailed pay link: the UI shows a
+      // "create a password to unlock documents and card settings" note and
+      // expects 403 password_required from those routes.
+      scope: req.portalScope || 'full',
+      hasPassword: Boolean(user.passwordHash),
       timezone: resolveScheduleTimezone(setting),
       // Support contact = the monitoring brand, falling back to the owner.
       support: { name: brand.companyName, email: brand.email || owner.email || '', phone: brand.phone || owner.phone || '' },
@@ -602,7 +635,9 @@ router.post('/contracts/:id/checkout', async (req, res) => {
   }
 });
 
-router.post('/contracts/:id/billing-portal', async (req, res) => {
+// Card changes and invoice history: a password session only (a pay link was
+// never a mandate to change the card on file).
+router.post('/contracts/:id/billing-portal', requireFullPortalScope, async (req, res) => {
   try {
     const c = await loadOwnedContract(req, { lean: false });
     const r = await billing.createBillingPortalSession(c, { returnUrl: `${env.appUrl}/portal` });
@@ -656,7 +691,7 @@ router.get('/contracts/:id/checkout-status', async (req, res) => {
   }
 });
 
-router.get('/contracts/:id/documents/:kind', async (req, res) => {
+router.get('/contracts/:id/documents/:kind', requireFullPortalScope, async (req, res) => {
   try {
     const kind = String(req.params.kind || '');
     // Unknown kinds are refused before any query; gated kinds check Settings
@@ -694,7 +729,9 @@ router.get('/contracts/:id/documents/:kind', async (req, res) => {
         console.warn('[portal] code sheet view audit failed:', err.message);
       }
     }
-    const buf = Buffer.isBuffer(doc.data) ? doc.data : Buffer.from(doc.data.buffer || doc.data);
+    // The stored code sheet is encrypted at rest; openDocumentData decrypts
+    // it (and passes every other kind through).
+    const buf = contractDocuments.openDocumentData(doc);
     const filename = `${c.number}-${PORTAL_DOCUMENT_KINDS[kind].suffix}.pdf`.replace(/[^A-Za-z0-9._-]/g, '_');
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Length', buf.length);
@@ -708,8 +745,8 @@ router.get('/contracts/:id/documents/:kind', async (req, res) => {
 });
 
 // The homeowner's own switch for the upcoming-payment / card-expiry emails.
-// Receipts and failed-payment notices are not affected.
-router.patch('/contracts/:id/reminders', async (req, res) => {
+// Receipts and failed-payment notices are not affected. Password session only.
+router.patch('/contracts/:id/reminders', requireFullPortalScope, async (req, res) => {
   try {
     const enabled = req.body && req.body.enabled;
     if (typeof enabled !== 'boolean') throw contractError('validation_failed', 'enabled must be true or false', { field: 'enabled' });

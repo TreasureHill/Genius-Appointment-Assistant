@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api';
-import { PACKAGE_LABEL, SIGNING_MODE_LABEL, fmtMoney } from './bits.jsx';
-import { ROLE_LABEL, errText, openAfter, toDateInput, todayInput } from './fmt.js';
+import { SIGNING_MODE_LABEL, fmtMoney } from './bits.jsx';
+import { useDialogFocus } from './dialog.jsx';
+import { ROLE_LABEL, errText, openAfter, pricingFromAlarm, toDateInput, todayInput } from './fmt.js';
 import './ct-admin.css';
 
 // "Prepare agreement" / "Edit draft" dialog for one lot's monitoring
@@ -18,17 +19,20 @@ import './ct-admin.css';
 //   lot       — the lot (buyers, model, address, closing, project); for an
 //               existing draft only its id/project are needed
 //   contract  — the draft being edited (or null for a new one)
-//   alarm     — Settings `alarm` block (default signing mode, packages);
-//               fetched when not given
+//   alarm     — Settings `alarm` block (default signing mode, the configured
+//               packages and tax for the paper-signing dropdown); fetched
+//               when not given
 //   onSaved(detail, {close}) — after any save; the parent reloads
 //   onClose()
+// Dialog behaviour (focus on open, Tab trap, Escape, focus return) comes
+// from dialog.jsx useDialogFocus.
 const MODES = ['remote', 'in_person', 'paper'];
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_PURCHASERS = 3;
 const ROLES = ['buyer', 'coBuyer', 'thirdBuyer'];
 
 const MODE_HINT = {
-  remote: 'DocuSign emails each purchaser in turn. The first purchaser chooses Basic or Smart before signing.',
+  remote: 'DocuSign emails each purchaser in turn. The first purchaser chooses the package before signing.',
   in_person: 'Sign on this device at the closing. Each purchaser signs in turn on the DocuSign page; you come back here between signers.',
   paper: 'Already signed on paper or outside DocuSign. Upload the signed PDF and record the package; the homeowner then gets the portal invite.',
 };
@@ -101,17 +105,16 @@ export default function ContractSendModal({ lot, contract, alarm: alarmProp, onS
     if (mode == null && alarm) setMode(alarm.defaultSigningMode || 'remote');
   }, [alarm, mode]);
 
-  useEffect(() => {
-    function onKey(e) {
-      if (e.key === 'Escape' && !busy) onClose();
-    }
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [busy, onClose]);
+  // Focus the dialog on open, keep Tab inside, Escape closes (not while a
+  // request runs), focus goes back to the opener on close.
+  const cardRef = useRef(null);
+  useDialogFocus(cardRef, onClose, { closeDisabled: Boolean(busy) });
 
   const signingMode = mode || 'remote';
   const isPaper = signingMode === 'paper';
-  const packages = (alarm && alarm.packages) || [];
+  // The configured packages (labels, prices, tax label) for the paper-signing
+  // dropdown; the built-in names without prices until Settings has answered.
+  const pricing = useMemo(() => pricingFromAlarm(alarm), [alarm]);
   const lotId = (lot && lot._id) || (contract && (contract.lot?._id || contract.lot));
 
   // Inline validation. Couples sharing one inbox are fine (DocuSign accepts
@@ -245,7 +248,12 @@ export default function ContractSendModal({ lot, contract, alarm: alarmProp, onS
   return (
     <div className="modal-overlay" onClick={() => !busy && onClose()}>
       <form
-        className="card"
+        className="card ct-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ct-send-title"
+        tabIndex={-1}
+        ref={cardRef}
         onClick={(e) => e.stopPropagation()}
         onSubmit={(e) => {
           e.preventDefault();
@@ -253,10 +261,9 @@ export default function ContractSendModal({ lot, contract, alarm: alarmProp, onS
           else send();
         }}
         style={{ maxWidth: 760 }}
-        aria-label={title}
       >
         <div className="ct-head">
-          <h2>{title}</h2>
+          <h2 id="ct-send-title">{title}</h2>
           <div style={{ flex: 1 }} />
           <button type="button" className="secondary small" onClick={onClose} disabled={!!busy} aria-label="Close">
             Close
@@ -375,13 +382,14 @@ export default function ContractSendModal({ lot, contract, alarm: alarmProp, onS
                 <input type="date" value={paper.signedAt} max={todayInput()} onChange={(e) => setPaper({ ...paper, signedAt: e.target.value })} />
               </div>
             </div>
-            <label>Package signed for</label>
-            <select value={paper.package} onChange={(e) => setPaper({ ...paper, package: e.target.value })}>
+            <label htmlFor="ct-paper-package">Package signed for</label>
+            <select id="ct-paper-package" value={paper.package} onChange={(e) => setPaper({ ...paper, package: e.target.value })}>
               <option value="">Choose…</option>
-              {(packages.length ? packages : Object.keys(PACKAGE_LABEL).map((k) => ({ package: k }))).map((q) => (
-                <option key={q.package} value={q.package}>
-                  {PACKAGE_LABEL[q.package] || q.label || q.package}
-                  {q.totalCents != null ? ` — ${fmtMoney(q.unitCents)} + HST = ${fmtMoney(q.totalCents)}/month` : ''}
+              {pricing.packages.map((q) => (
+                <option key={q.key} value={q.key}>
+                  {q.label}
+                  {q.totalCents != null ? ` — ${fmtMoney(q.unitCents)} + ${pricing.taxLabel} = ${fmtMoney(q.totalCents)}/month` : ''}
+                  {q.enabled ? '' : ' (switched off)'}
                 </option>
               ))}
             </select>

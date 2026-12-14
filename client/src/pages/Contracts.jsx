@@ -7,17 +7,23 @@ import MultiSelect from '../components/MultiSelect.jsx';
 import ContractsChart from '../components/contracts/ContractsChart.jsx';
 import NewContractModal from '../components/contracts/NewContractModal.jsx';
 import MonitoringNav from '../components/contracts/MonitoringNav.jsx';
-import { ContractStatusBadge, PACKAGE_LABEL, downloadFile, fmtMoney } from '../components/contracts/bits.jsx';
-import { errText, fmtDay, fmtDayIn, plural } from '../components/contracts/fmt.js';
+import { ContractStatusBadge, downloadFile, fmtMoney } from '../components/contracts/bits.jsx';
+import { errText, fmtDay, fmtDayIn, packageLabelFor, plural, pricingFromAlarm } from '../components/contracts/fmt.js';
 import '../components/contracts/ct-admin.css';
 
 // Monitoring contracts: every alarm monitoring agreement Genius has sold —
 // signing pipeline, billing health (MRR, collected, missed payments) and a
 // server-paged table for follow-up and accounting. Same conventions as the
 // Reviews tab: filters live in the URL (useSearchParams), tiles apply a
-// filter, `refreshKey` reloads after an action.
+// filter, `refreshKey` reloads after an action. Package names, the tax label
+// and rate come from the settings this page reads anyway (alarm.packages,
+// alarm.tax via pricingFromAlarm) and from each row's own label, never from
+// the code defaults: the owner edits them in Monitoring settings.
 
 const PAGE_SIZE = 50;
+// Package-mix bars, in the configured display order (basic grey, smart
+// indigo as before; further packages take the next colours).
+const MIX_COLORS = ['#94a3b8', 'var(--primary)', '#f59e0b', '#10b981', '#8b5cf6', '#ec4899'];
 // Status chips in the toolbar, in lifecycle order. "Past due" covers unpaid
 // too (both need a call).
 const STATUS_CHIPS = [
@@ -209,13 +215,15 @@ export default function Contracts() {
   const docusign = settings.docusign || {};
   const alarm = settings.alarm || {};
   const testMode = s.testMode || stripe.mode === 'test';
+  const pricing = pricingFromAlarm(alarm);
+  const { taxLabel, taxRate } = pricing;
 
   // Setup strip: anything that stops agreements going out or payments coming in.
   const setup = [];
   if (!docusign.configured) setup.push('DocuSign is not configured, so agreements can only be recorded as paper uploads.');
   else if (docusign.health && docusign.health.checkedAt && !docusign.health.ok) setup.push(`DocuSign check failed: ${docusign.health.message}`);
   if (!stripe.configured) setup.push('Stripe is not configured, so homeowners cannot set up payment yet.');
-  else if (!stripe.billable) setup.push('Stripe has no HST tax rate set (STRIPE_TAX_RATE_ID), so checkout is blocked.');
+  else if (!stripe.billable) setup.push(`Stripe has no ${taxLabel} tax rate set (STRIPE_TAX_RATE_ID), so checkout is blocked.`);
   else if (stripe.health && stripe.health.checkedAt && !stripe.health.ok) setup.push(`Stripe check failed: ${stripe.health.message}`);
   if (stripe.configured && !stripe.webhookSecretSet) setup.push('The Stripe webhook secret is not set, so payments only sync on the nightly check.');
 
@@ -224,6 +232,12 @@ export default function Contracts() {
   const projectOptions = projects.map((p) => ({ value: p._id, label: p.name }));
   const selectedProjects = f.project ? f.project.split(',') : [];
   const mix = s.packageMix || {};
+  // One bar per configured package (plus any key the summary counts that is
+  // no longer configured); a switched-off package with no contracts is left out.
+  const mixKeys = [...pricing.packages.map((p) => p.key), ...Object.keys(mix).filter((k) => !pricing.labels[k])];
+  const mixRows = mixKeys
+    .filter((k) => (mix[k] || 0) > 0 || (pricing.packages.find((p) => p.key === k) || {}).enabled !== false)
+    .map((k, i) => ({ key: k, label: pricing.labels[k] || k, value: mix[k] || 0, hint: plural(mix[k] || 0, 'contract'), color: MIX_COLORS[i % MIX_COLORS.length] }));
 
   return (
     <div>
@@ -234,7 +248,7 @@ export default function Contracts() {
             Monitoring contracts {testMode && <span className="ct-test-mode" title="Stripe is using a test key: no real money moves">TEST MODE</span>}
           </h1>
           <div className="muted" style={{ fontSize: 13 }}>
-            Alarm monitoring agreements: signing, the monthly subscription and payments. Amounts include 13% HST unless marked pre-tax.
+            Alarm monitoring agreements: signing, the monthly subscription and payments. Amounts include {taxRate} {taxLabel} unless marked pre-tax.
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -282,8 +296,8 @@ export default function Contracts() {
 
       <div className="tiles">
         <Tile label="Active" value={counts.active || 0} accent={counts.active ? 'ok' : ''} active={f.status === 'active'} onClick={() => applyTile({ status: 'active' })} title="Show active subscriptions" />
-        <Tile label="MRR" value={fmtMoney(s.mrrCents) || '$0.00'} hint={`${fmtMoney(s.mrrInclTaxCents) || '$0.00'} incl. HST`} title="Monthly recurring revenue before HST: active, past due and unpaid" />
-        <Tile label="Collected" value={fmtMoney(s.collectedCents) || '$0.00'} hint={s.collectedTaxCents ? `${fmtMoney(s.collectedTaxCents)} of it HST` : 'all time'} />
+        <Tile label="MRR" value={fmtMoney(s.mrrCents) || '$0.00'} hint={`${fmtMoney(s.mrrInclTaxCents) || '$0.00'} incl. ${taxLabel}`} title={`Monthly recurring revenue before ${taxLabel}: active, past due and unpaid`} />
+        <Tile label="Collected" value={fmtMoney(s.collectedCents) || '$0.00'} hint={s.collectedTaxCents ? `${fmtMoney(s.collectedTaxCents)} of it ${taxLabel}` : 'all time'} />
         <Tile
           label="Missed payments"
           value={s.missed?.count || 0}
@@ -326,21 +340,13 @@ export default function Contracts() {
         <div className="card" style={{ marginBottom: 0 }}>
           <h3 style={{ margin: '0 0 2px' }}>Payments per month</h3>
           <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
-            Last 12 months, incl. HST. Failed = charges that did not go through.
+            Last 12 months, incl. {taxLabel}. Failed = charges that did not go through.
           </div>
           <ContractsChart chart={s.chart || []} />
         </div>
         <div className="card" style={{ marginBottom: 0 }}>
           <h3 style={{ margin: '0 0 6px' }}>Package mix</h3>
-          <Bars
-            rows={['basic', 'smart'].map((k) => ({
-              key: k,
-              label: PACKAGE_LABEL[k],
-              value: mix[k] || 0,
-              hint: plural(mix[k] || 0, 'contract'),
-              color: k === 'smart' ? 'var(--primary)' : '#94a3b8',
-            }))}
-          />
+          <Bars rows={mixRows} />
           <h3 style={{ margin: '14px 0 6px' }}>By project</h3>
           {(s.byProject || []).length === 0 ? (
             <div className="muted" style={{ fontSize: 13 }}>
@@ -414,7 +420,7 @@ export default function Contracts() {
               <th>Purchasers</th>
               <SortTh label="Project · Lot" k="lot" sort={f.sort} onSort={(v) => setParams({ sort: v })} />
               <SortTh label="Package" k="package" sort={f.sort} onSort={(v) => setParams({ sort: v })} />
-              <th>Monthly incl. HST</th>
+              <th>Monthly incl. {taxLabel}</th>
               <SortTh label="Status" k="status" sort={f.sort} onSort={(v) => setParams({ sort: v })} />
               <SortTh label="Signed" k="signedAt" sort={f.sort} onSort={(v) => setParams({ sort: v })} />
               <SortTh label="Started" k="startedAt" sort={f.sort} onSort={(v) => setParams({ sort: v })} />
@@ -452,7 +458,7 @@ export default function Contracts() {
                     '—'
                   )}
                 </td>
-                <td>{r.package ? PACKAGE_LABEL[r.package] : <span className="muted">—</span>}</td>
+                <td>{r.package ? packageLabelFor(r, pricing) : <span className="muted">—</span>}</td>
                 <td className="nowrap">{fmtMoney(r.totalCents) || <span className="muted">—</span>}</td>
                 <td>
                   <ContractStatusBadge status={r.status} />

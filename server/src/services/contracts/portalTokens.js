@@ -131,7 +131,10 @@ async function peekToken(raw, purpose) {
 }
 
 /**
- * Consume a token and set the password (atomic, single use).
+ * Consume a token and set the password (atomic, single use). Records HOW the
+ * password was set (passwordSetVia = the consumed token's purpose): paylink.
+ * verifyPayLink tolerates the tokenVersion bump of an 'invite' set only, so a
+ * "Forgot password" reset always revokes outstanding pay links.
  * @param {string} raw
  * @param {'invite'|'reset'|Array<'invite'|'reset'>} purpose
  * @param {string} password  ≥ MIN_PASSWORD_LENGTH
@@ -141,27 +144,37 @@ async function peekToken(raw, purpose) {
 async function consumeToken(raw, purpose, password) {
   const pw = assertPasswordOk(password);
   if (!plausibleToken(raw)) throw contractError('invalid_token', 'This link is invalid or has expired');
-  // Hash first: the single findOneAndUpdate below is what makes the token
+  // Hash first: the findOneAndUpdate below is what makes the token
   // single-use, so nothing slow may sit between "token valid" and "consumed".
   const passwordHash = await hashPassword(pw);
   const now = deps.now();
-  const user = await deps.PortalUser().findOneAndUpdate(
-    tokenFilter(raw, purpose, now),
-    {
-      $set: {
-        passwordHash,
-        passwordSetAt: now,
-        tokenHash: null,
-        tokenPurpose: null,
-        tokenExpiresAt: null,
-        // Proving control of the inbox clears a lockout too.
-        failedLogins: 0,
-        lockedUntil: null,
+  // One compare-and-set per accepted purpose (the filter pins the purpose, so
+  // the write that wins knows which link it consumed and can record it in
+  // the same atomic update). A token has exactly one purpose, so at most one
+  // of these matches; the usual case needs one query.
+  const purposes = (purpose == null ? PURPOSES : Array.isArray(purpose) ? purpose : [purpose]).filter((p) => PURPOSES.includes(p));
+  let user = null;
+  for (const p of purposes) {
+    user = await deps.PortalUser().findOneAndUpdate(
+      tokenFilter(raw, p, now),
+      {
+        $set: {
+          passwordHash,
+          passwordSetAt: now,
+          passwordSetVia: p,
+          tokenHash: null,
+          tokenPurpose: null,
+          tokenExpiresAt: null,
+          // Proving control of the inbox clears a lockout too.
+          failedLogins: 0,
+          lockedUntil: null,
+        },
+        $inc: { tokenVersion: 1 },
       },
-      $inc: { tokenVersion: 1 },
-    },
-    { new: true }
-  );
+      { new: true }
+    );
+    if (user) break;
+  }
   if (!user) throw contractError('invalid_token', 'This link is invalid or has expired');
   return user;
 }

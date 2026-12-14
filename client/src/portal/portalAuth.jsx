@@ -210,6 +210,39 @@ export function usePortalTitle(page) {
 }
 
 // ---------------------------------------------------------------------------
+// Session scope and welcome-packet wording (shared by the home and pay pages)
+// ---------------------------------------------------------------------------
+
+// GET /me carries `scope`: 'pay' for a session opened through the magic
+// "set up your payment" link (design §4.5), which covers payment setup only.
+// Document downloads, the card settings (billing portal) and reminders
+// answer 403 password_required until the homeowner creates a password, so
+// the pages hide those controls and point at "Create a password" instead.
+// An older server sends no scope: that is a full session.
+export function isPayScope(me) {
+  return Boolean(me && me.scope === 'pay');
+}
+
+// What unlocks the rest of the account for a pay-link session: a homeowner
+// who already has a password logs in with it; anyone else creates one
+// (the forgot/reset flow doubles as "create a password").
+export function unlockAction(me) {
+  if (me && me.hasPassword) return { to: '/portal/login', label: 'Log in with your password', verb: 'Log in with your password' };
+  return { to: '/portal/forgot', label: 'Create a password', verb: 'Create a password' };
+}
+
+// Whether the welcome packet is emailed when the first payment lands
+// (Setting.alarm.sendWelcomePacketOnActivation, exposed to the portal as
+// `welcomePacketOnActivation` on the contract payload; /me is read as a
+// fallback). Only an explicit false switches the promise off: an older
+// server sends no flag, and the setting defaults to on.
+export function welcomePacketFollowsPayment(contract, me) {
+  if (contract && typeof contract.welcomePacketOnActivation === 'boolean') return contract.welcomePacketOnActivation;
+  if (me && typeof me.welcomePacketOnActivation === 'boolean') return me.welcomePacketOnActivation;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Small display helpers shared by the portal pages
 // ---------------------------------------------------------------------------
 
@@ -248,6 +281,7 @@ const FRIENDLY = {
   not_found: 'We could not find that agreement on your account.',
   unauthenticated: 'Your session has ended. Please log in again.',
   session_expired: 'Your session has ended. Please log in again.',
+  password_required: 'Create a password to open this part of your account: use the "Create a password" link on this page.',
   'Failed to fetch': 'Could not reach the server. Check your connection and try again.',
 };
 

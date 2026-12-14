@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../../api';
-import { fmtMoney } from '../bits.jsx';
+import { fmtMoney, invalidatePricingConfig } from '../bits.jsx';
 import { ShieldIcon } from '../LotContractCard.jsx';
 import { Dot, Field, Help, Problems, SaveBar, Switch, centsToDollars, dollarsToCents, errDetail as errText, fmtWhen, useReportDirty } from './shared.jsx';
 
@@ -10,8 +10,30 @@ import { Dot, Field, Help, Problems, SaveBar, Switch, centsToDollars, dollarsToC
 // packages; POST /api/settings/alarm/packages/sync-stripe. Prices are
 // snapshotted onto each contract when its package is chosen, so edits here
 // never change what an existing homeowner pays.
+//
+// What the agreement's signing form can offer limits this form (GET
+// /api/settings → alarm.signing { customPackages, signableKeys }): while
+// customPackages is false the DocuSign radio group and the PDF anchors only
+// know the signable keys (basic, smart), so the server refuses a new package
+// and refuses switching a signable one off (pricing.packageSigningProblems).
+// The form therefore hides "Add package" (a note says why) and locks the
+// On/Off switch of those keys instead of letting the owner find out from the
+// error after Save; alarm.warnings (live problems with the stored list) are
+// shown at the top. A server that reports customPackages: true gets the full
+// form back. An older server that sends no `signing` block is treated as the
+// locked case (that is what it enforces).
 
 const BUILTIN = ['basic', 'smart'];
+const COUNT_WORDS = ['no', 'one', 'two', 'three', 'four', 'five', 'six'];
+
+// { custom, locked } from alarm.signing: `locked` = the keys that must stay
+// in the list and enabled (none when custom packages are allowed).
+function signingOf(alarm) {
+  const s = alarm && alarm.signing && typeof alarm.signing === 'object' ? alarm.signing : null;
+  const custom = Boolean(s && s.customPackages === true);
+  const keys = s && Array.isArray(s.signableKeys) ? s.signableKeys.map((k) => String(k).toLowerCase()).filter(Boolean) : [];
+  return { custom, locked: custom ? [] : keys.length ? keys : BUILTIN };
+}
 // Mirrors pricing.LIMITS.keyPattern on the server.
 const SLUG_RE = /^[a-z][a-z0-9_]{1,23}$/;
 const DEFAULT_LIMITS = { maxPackages: 12, unitMin: 100, unitMax: 100000, labelMax: 60, descMax: 200, featuresMax: 10, taxBpsMax: 5000 };
@@ -180,6 +202,9 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
   const L = { ...DEFAULT_LIMITS, ...(alarm.pricingLimits || {}) };
   const taxBps = Math.round(Number(form.taxRate || 0) * 100);
   const taxOk = Number.isFinite(taxBps) && taxBps >= 0 && taxBps <= L.taxBpsMax;
+  const { custom, locked } = useMemo(() => signingOf(alarm), [alarm]);
+  const lockedList = locked.join(', ');
+  const warnings = Array.isArray(alarm.warnings) ? alarm.warnings.map((w) => (typeof w === 'string' ? w : (w && w.message) || '')).filter(Boolean) : [];
 
   const problems = useMemo(() => {
     const out = [];
@@ -201,8 +226,21 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
     }
     if (form.packages.length && !form.packages.some((p) => p.enabled)) out.push('At least one package must be enabled.');
     if (!form.packages.length) out.push('Add at least one package.');
+    // Mirror of pricing.packageSigningProblems, so the message is instant and
+    // Save stays off (the switches below are locked; this catches a stored
+    // list from an older build and anything the form did not draw).
+    for (const key of locked) {
+      const row = form.packages.find((p) => p.key === key);
+      if (!row) out.push(`The “${key}” package must stay in the list and enabled: the agreement’s signing form always offers it.`);
+      else if (!row.enabled) out.push(`“${row.label.trim() || key}” must stay enabled: the agreement’s signing form always offers it.`);
+    }
+    if (!custom) {
+      for (const p of form.packages) {
+        if (p.enabled && !locked.includes(p.key)) out.push(`“${p.label.trim() || p.key}” cannot be offered yet: the agreement’s signing form only offers ${lockedList}. Keep it disabled until custom packages are supported.`);
+      }
+    }
     return out;
-  }, [form, taxOk, L.taxBpsMax, L.maxPackages, L.labelMax, L.descMax, L.unitMin, L.unitMax, L.featuresMax]);
+  }, [form, taxOk, L.taxBpsMax, L.maxPackages, L.labelMax, L.descMax, L.unitMin, L.unitMax, L.featuresMax, custom, locked, lockedList]);
 
   const updateRow = (i, patch) => setForm((f) => ({ ...f, packages: f.packages.map((p, j) => (j === i ? { ...p, ...patch } : p)) }));
   const removeRow = (i) => setForm((f) => ({ ...f, packages: f.packages.filter((_, j) => j !== i) }));
@@ -253,6 +291,9 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
         taxLabel: form.taxLabel.trim(),
       });
       justSaved.current = true;
+      // The other admin screens cache the configured names / tax label
+      // (bits.jsx usePricingConfig): make them re-read.
+      invalidatePricingConfig();
       setMsg('Saved. New contracts use these prices; existing contracts keep theirs. Run “Sync prices to Stripe” so checkout matches.');
       onSaved && onSaved();
     } catch (e) {
@@ -299,6 +340,16 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
         <strong>Existing contracts keep their price.</strong> A package’s price is copied onto each agreement when the homeowner chooses it. Changing
         it here only affects agreements signed from now on; Stripe subscriptions already running are not touched.
       </div>
+      {warnings.length > 0 && (
+        <div className="cts-note warn" role="alert">
+          <strong>The saved package list has a problem the agreement cannot work around:</strong>
+          <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+            {warnings.map((w) => (
+              <li key={w}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <div className="cts-grid" style={{ maxWidth: 520 }}>
         <Field label="Tax rate (%)" htmlFor="pk-tax" help="Ontario HST is 13. Used for every new quote and the Stripe tax rate check.">
@@ -379,7 +430,17 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
                     )}
                   </td>
                   <td>
-                    <Switch checked={p.enabled} onChange={(v) => updateRow(i, { enabled: v })} label={<span className="muted" style={{ fontSize: 11 }}>{p.enabled ? 'on' : 'off'}</span>} id={`pk-on-${p.key}`} />
+                    {/* A signable key cannot be switched off (the agreement always offers it); a
+                        stored one that is off (older build) can still be switched back on. */}
+                    <span title={locked.includes(p.key) ? `Always offered by the agreement’s signing form, so it cannot be switched off` : undefined} style={{ display: 'inline-block' }}>
+                      <Switch
+                        checked={p.enabled}
+                        onChange={(v) => updateRow(i, { enabled: v })}
+                        disabled={locked.includes(p.key) && p.enabled}
+                        label={<span className="muted" style={{ fontSize: 11 }}>{p.enabled ? (locked.includes(p.key) ? 'always on' : 'on') : 'off'}</span>}
+                        id={`pk-on-${p.key}`}
+                      />
+                    </span>
                   </td>
                   <td className="cts-pkg-actions">
                     <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
@@ -402,7 +463,7 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
             {form.packages.length === 0 && (
               <tr>
                 <td colSpan={10} className="muted" style={{ textAlign: 'center', padding: 18 }}>
-                  No packages configured. Add one below.
+                  {custom ? 'No packages configured. Add one below.' : 'No packages configured. Discard the changes to get the built-in packages back.'}
                 </td>
               </tr>
             )}
@@ -410,31 +471,39 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
         </table>
       </div>
       <Help>
-        Built-in packages (basic, smart) can be renamed, re-priced or switched off but not removed: DocuSign’s package choice on the agreement maps to
-        them. Switched-off packages stay on existing contracts.
+        {custom
+          ? 'Built-in packages (basic, smart) can be renamed, re-priced or switched off but not removed: the agreement’s package choice maps to them. Switched-off packages stay on existing contracts.'
+          : `Built-in packages (${lockedList}) can be renamed and re-priced but not removed or switched off: the agreement’s signing form always offers exactly these. A package that is switched off stays on the contracts that already use it.`}
       </Help>
 
-      <form className="cts-pkg-add" onSubmit={addPackage}>
-        <div>
-          <label htmlFor="pk-add-label">New package label</label>
-          <input id="pk-add-label" value={add.label} onChange={(e) => setAdd((a) => ({ ...a, label: e.target.value, key: a.key && a.key !== slugify(a.label) ? a.key : slugify(e.target.value) }))} placeholder="Premium Monitoring" />
-        </div>
-        <div style={{ flex: '0 1 160px' }}>
-          <label htmlFor="pk-add-key">Key (slug)</label>
-          <input id="pk-add-key" value={add.key} onChange={(e) => setAdd((a) => ({ ...a, key: slugify(e.target.value) }))} placeholder="premium" className="ct-mono" />
-        </div>
-        <div style={{ flex: '0 1 140px' }}>
-          <label htmlFor="pk-add-price">Monthly ($)</label>
-          <div className="cts-money">
-            <input id="pk-add-price" value={add.price} onChange={(e) => setAdd((a) => ({ ...a, price: e.target.value }))} placeholder="39.99" inputMode="decimal" />
+      {custom ? (
+        <form className="cts-pkg-add" onSubmit={addPackage}>
+          <div>
+            <label htmlFor="pk-add-label">New package label</label>
+            <input id="pk-add-label" value={add.label} onChange={(e) => setAdd((a) => ({ ...a, label: e.target.value, key: a.key && a.key !== slugify(a.label) ? a.key : slugify(e.target.value) }))} placeholder="Premium Monitoring" />
           </div>
+          <div style={{ flex: '0 1 160px' }}>
+            <label htmlFor="pk-add-key">Key (slug)</label>
+            <input id="pk-add-key" value={add.key} onChange={(e) => setAdd((a) => ({ ...a, key: slugify(e.target.value) }))} placeholder="premium" className="ct-mono" />
+          </div>
+          <div style={{ flex: '0 1 140px' }}>
+            <label htmlFor="pk-add-price">Monthly ($)</label>
+            <div className="cts-money">
+              <input id="pk-add-price" value={add.price} onChange={(e) => setAdd((a) => ({ ...a, price: e.target.value }))} placeholder="39.99" inputMode="decimal" />
+            </div>
+          </div>
+          <div style={{ flex: '0 0 auto' }}>
+            <button type="submit" className="secondary">
+              Add package
+            </button>
+          </div>
+        </form>
+      ) : (
+        <div className="muted cts-pkg-locked" role="note" style={{ fontSize: 13, marginTop: 10 }}>
+          Custom packages need the signing-form update; the {COUNT_WORDS[locked.length] || locked.length} built-in packages ({lockedList}) can be renamed and
+          re-priced.
         </div>
-        <div style={{ flex: '0 0 auto' }}>
-          <button type="submit" className="secondary">
-            Add package
-          </button>
-        </div>
-      </form>
+      )}
 
       <Problems list={problems} dirty={dirty} />
       <SaveBar busy={busy === 'save'} dirty={dirty} msg={msg} onSave={save} saveLabel="Save packages" disabled={problems.length > 0}>

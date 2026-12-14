@@ -8,19 +8,20 @@ import ContractSendModal from '../components/contracts/ContractSendModal.jsx';
 import AlarmAccountCard, { downloadDocument } from '../components/contracts/AlarmAccountCard.jsx';
 import MonitoringNav from '../components/contracts/MonitoringNav.jsx';
 import { EventList, ShieldIcon } from '../components/contracts/LotContractCard.jsx';
+import { ActionDialog, useDialogFocus } from '../components/contracts/dialog.jsx';
 import {
   BillingBadge,
   ContractStatusBadge,
   DOCUMENT_KIND_LABEL,
   EnvelopeBadge,
-  PACKAGE_LABEL,
   PaymentBadge,
   SIGNING_MODE_LABEL,
   SignerBadge,
   fmtMoney,
   packageLine,
+  usePricingConfig,
 } from '../components/contracts/bits.jsx';
-import { ROLE_LABEL, copyText, errText, fmtBytes, fmtDay, fmtDayIn, openAfter, plural, waitText } from '../components/contracts/fmt.js';
+import { ROLE_LABEL, copyText, errText, fmtBytes, fmtDay, fmtDayIn, openAfter, packageOptions, plural, taxLabelFor, waitText } from '../components/contracts/fmt.js';
 import '../components/contracts/ct-admin.css';
 
 // One monitoring contract, everything about it: property and purchasers,
@@ -28,6 +29,13 @@ import '../components/contracts/ct-admin.css';
 // subscription mirror, every payment, portal access, history and notes.
 // Every action endpoint answers with the same payload as GET /:id, so the
 // page simply replaces its state with the answer.
+//
+// Package names and the tax label come from the contract's pricing snapshot
+// (pricing.label / taxLabel, packageLabel), then the configured packages
+// (usePricingConfig), never from the code defaults alone — the owner can
+// rename and re-price them in Monitoring settings. Confirmations and the
+// small prompts (void, delete, update contact, send reminder, re-send a
+// receipt) are ActionDialog instances, not window.confirm / prompt (design §5).
 
 const POLL_MS = 10_000;
 const POLL_FOR_MS = 180_000;
@@ -53,10 +61,20 @@ function CancelModal({ contract, busy, onCancel, onClose }) {
   const [reason, setReason] = useState('');
   const [confirmText, setConfirmText] = useState('');
   const end = contract.billing && contract.billing.currentPeriodEnd;
+  // Focus the dialog on open, keep Tab inside, Escape closes (not while the
+  // request runs), focus returns to the Cancel button afterwards.
+  const cardRef = useRef(null);
+  useDialogFocus(cardRef, onClose, { closeDisabled: busy });
   return (
     <div className="modal-overlay" onClick={() => !busy && onClose()}>
       <form
-        className="card"
+        className="card ct-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ct-cancel-title"
+        aria-describedby="ct-cancel-desc"
+        tabIndex={-1}
+        ref={cardRef}
         onClick={(e) => e.stopPropagation()}
         onSubmit={(e) => {
           e.preventDefault();
@@ -64,15 +82,19 @@ function CancelModal({ contract, busy, onCancel, onClose }) {
         }}
       >
         <div className="ct-head">
-          <h2>{unpaidYet ? 'Close out agreement' : 'Cancel monitoring'}</h2>
+          <h2 id="ct-cancel-title">{unpaidYet ? 'Close out agreement' : 'Cancel monitoring'}</h2>
+          <div style={{ flex: 1 }} />
+          <button type="button" className="secondary small" onClick={onClose} disabled={busy} aria-label="Close">
+            Close
+          </button>
         </div>
         {unpaidYet ? (
-          <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+          <p id="ct-cancel-desc" className="muted" style={{ marginTop: 0, fontSize: 13 }}>
             Closes out {contract.number}: it was signed, but payment was never set up. Any open payment page is expired and nothing is
             charged. No email goes to the homeowner. You can prepare a new agreement for the lot afterwards.
           </p>
         ) : (
-          <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+          <p id="ct-cancel-desc" className="muted" style={{ marginTop: 0, fontSize: 13 }}>
             Stops the Stripe subscription for {contract.number}. The homeowner gets a cancellation email. This cannot be undone from here.
           </p>
         )}
@@ -98,12 +120,12 @@ function CancelModal({ contract, busy, onCancel, onClose }) {
             </label>
           </div>
         )}
-        <label>Reason</label>
-        <textarea value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. homeowner moved; requested by phone on Nov 3" rows={3} />
-        <label>
+        <label htmlFor="ct-cancel-reason">Reason</label>
+        <textarea id="ct-cancel-reason" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. homeowner moved; requested by phone on Nov 3" rows={3} disabled={busy} />
+        <label htmlFor="ct-cancel-confirm">
           Type <span className="kbd">CANCEL</span> to confirm
         </label>
-        <input value={confirmText} onChange={(e) => setConfirmText(e.target.value)} autoComplete="off" />
+        <input id="ct-cancel-confirm" value={confirmText} onChange={(e) => setConfirmText(e.target.value)} autoComplete="off" disabled={busy} />
         <div className="ct-actions" style={{ marginTop: 12 }}>
           <button type="submit" className="danger" disabled={busy || confirmText.trim() !== 'CANCEL' || !reason.trim()}>
             {busy ? 'Cancelling…' : unpaidYet ? 'Close out agreement' : 'Cancel monitoring'}
@@ -129,7 +151,11 @@ export default function ContractDetail() {
   const [payLink, setPayLink] = useState('');
   const [editOpen, setEditOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
+  // The confirm / prompt dialog that is open: { kind: 'void' | 'delete' |
+  // 'reminder' | 'contact' | 'payment', ...what the action needs }.
+  const [dialog, setDialog] = useState(null);
   const [notes, setNotes] = useState('');
+  const pricingCfg = usePricingConfig();
   const [notesDirty, setNotesDirty] = useState(false);
   const [pkg, setPkg] = useState({ package: '', note: '' });
   const [upload, setUpload] = useState({ file: null, note: '' });
@@ -223,6 +249,9 @@ export default function ContractDetail() {
   const cfg = d.config || {};
   const billingLive = ['active', 'past_due', 'unpaid'].includes(c.status);
   const signed = ['awaiting_payment', 'active', 'past_due', 'unpaid', 'canceled'].includes(c.status);
+  // The tax this contract is charged (its snapshot), else the configured label.
+  const taxLabel = taxLabelFor(c, pricingCfg);
+  const pkgOptions = packageOptions(pricingCfg, c.package);
 
   // --- actions -------------------------------------------------------------
   const send = () => act('send', () => post('send'), 'Sent for signature.').then((r) => r && startPolling());
@@ -234,24 +263,40 @@ export default function ContractDetail() {
       if (env && env.throttled) return `DocuSign was checked a moment ago; next check allowed in ${waitText(env.retryAfter)}.${warn}`;
       return `Refreshed.${warn}`;
     });
-  function voidIt() {
-    const reason = prompt('Reason for voiding (the purchasers see this in DocuSign):');
-    if (reason == null) return;
-    if (!reason.trim()) return setMsg('Error: A reason is required to void.');
-    act('void', () => post('void', { reason: reason.trim() }), 'Envelope voided.');
-  }
+  // Void / delete / send reminder / update contact / re-send a receipt open an
+  // ActionDialog (below); confirmDialog runs the same request the old
+  // window.prompt / confirm flow did and closes it. A failure closes it too:
+  // the page-level message shows the server's sentence, as before.
+  const voidIt = () => setDialog({ kind: 'void' });
   const regenerate = () =>
     act('regenerate', () => post('regenerate'), null).then((r) => {
       if (r && r.contract) navigate(`/contracts/${r.contract._id}`);
     });
-  function del() {
-    if (!confirm(`Delete draft ${c.number}? This cannot be undone.`)) return;
-    act('delete', () => api.del(`/api/contracts/${id}`), null).then((r) => {
-      if (!r) return;
-      if (r.restored) navigate(`/contracts/${r.restored}`);
-      else if (lot) navigate(`/lots/${lot._id}`);
-      else navigate('/contracts');
-    });
+  const del = () => setDialog({ kind: 'delete' });
+  async function confirmDialog(values) {
+    const dlg = dialog;
+    if (!dlg) return;
+    if (dlg.kind === 'void') {
+      if (!values.reason) return setMsg('Error: A reason is required to void.');
+      await act('void', () => post('void', { reason: values.reason }), 'Envelope voided.');
+    } else if (dlg.kind === 'delete') {
+      const r = await act('delete', () => api.del(`/api/contracts/${id}`), null);
+      if (r) {
+        if (r.restored) navigate(`/contracts/${r.restored}`);
+        else if (lot) navigate(`/lots/${lot._id}`);
+        else navigate('/contracts');
+      }
+    } else if (dlg.kind === 'reminder') {
+      await act('reminder', () => post('send-reminder'), 'Reminder sent.');
+    } else if (dlg.kind === 'contact') {
+      await act('contact', () => post(`purchasers/${dlg.index}/contact`, { email: values.email, phone: values.phone }), (r) => {
+        const n = r && r.invite ? r.invite.sent : 0;
+        return n ? `Contact updated; welcome email sent to ${plural(n, 'purchaser')}.` : 'Contact updated.';
+      });
+    } else if (dlg.kind === 'payment') {
+      await act(`pay-${dlg.payId}`, () => post(`payments/${dlg.payId}/email`, { kind: dlg.emailKind }), dlg.emailKind === 'receipt' ? 'Receipt emailed.' : 'Notice emailed.');
+    }
+    setDialog(null);
   }
   const signNow = (recipientId) =>
     act('sign', () => post('signing-view', { recipientId }), null).then((r) => {
@@ -260,7 +305,7 @@ export default function ContractDetail() {
   const preview = () => openAfter(async () => `/api/contracts/${id}/agreement-preview.pdf`).catch((err) => setMsg(`Error: ${errText(err)}`));
   function setPackage(ev) {
     ev.preventDefault();
-    if (!pkg.package) return setMsg('Error: Choose Basic or Smart.');
+    if (!pkg.package) return setMsg('Error: Choose a package.');
     if (!pkg.note.trim()) return setMsg('Error: Add a note saying how the package was confirmed.');
     act('package', () => post('set-package', { package: pkg.package, note: pkg.note.trim() }), 'Package set. The welcome email goes out now.').then(
       (r) => r && setPkg({ package: '', note: '' })
@@ -279,10 +324,7 @@ export default function ContractDetail() {
     setMsg(ok ? 'Payment link copied. It opens the portal payment page (the homeowner logs in first).' : 'Copy the payment link below.');
   }
   const toggle = (field, enabled) => act(field, () => api.patch(`/api/contracts/${id}`, { [field]: { enabled } }), null);
-  function sendReminder() {
-    if (!confirm('Email the purchasers their upcoming payment reminder now?')) return;
-    act('reminder', () => post('send-reminder'), 'Reminder sent.');
-  }
+  const sendReminder = () => setDialog({ kind: 'reminder' });
   const syncStripe = () =>
     act('sync', () => post('sync-stripe'), (r) => {
       const fixes = r && r.sync && Array.isArray(r.sync.fixes) ? r.sync.fixes.length : 0;
@@ -297,21 +339,43 @@ export default function ContractDetail() {
   }
   // Fix a purchaser's email / phone after signing. A new email gets its own
   // portal account and welcome email; the old address loses access.
-  function updateContact(i) {
-    const pu = c.purchasers[i];
-    const email = prompt(`Email for ${pu.name || 'this purchaser'} (gets the portal login):`, pu.email || '');
-    if (email == null) return;
-    const phone = prompt(`Phone for ${pu.name || 'this purchaser'} (optional):`, pu.phone || '');
-    if (phone == null) return;
-    act('contact', () => post(`purchasers/${i}/contact`, { email: email.trim(), phone: phone.trim() }), (r) => {
-      const n = r && r.invite ? r.invite.sent : 0;
-      return n ? `Contact updated; welcome email sent to ${plural(n, 'purchaser')}.` : 'Contact updated.';
-    });
-  }
-  function emailPayment(pay) {
-    const kind = pay.status === 'paid' ? 'receipt' : 'failure';
-    if (!confirm(kind === 'receipt' ? `Email the receipt for ${pay.number || 'this payment'} again?` : 'Email the failed-payment notice again?')) return;
-    act(`pay-${pay._id}`, () => post(`payments/${pay._id}/email`, { kind }), kind === 'receipt' ? 'Receipt emailed.' : 'Notice emailed.');
+  const updateContact = (i) => setDialog({ kind: 'contact', index: i, purchaser: c.purchasers[i] || {} });
+  const emailPayment = (pay) => setDialog({ kind: 'payment', payId: pay._id, number: pay.number || '', emailKind: pay.status === 'paid' ? 'receipt' : 'failure' });
+  // The open ActionDialog's copy and fields, by kind (same wording the
+  // window.prompt / confirm versions used).
+  function dialogProps(dlg) {
+    if (dlg.kind === 'void') {
+      return {
+        title: 'Void the envelope',
+        intro: 'DocuSign cancels the signing; the purchasers can no longer sign this agreement.',
+        fields: [{ key: 'reason', label: 'Reason for voiding (the purchasers see this in DocuSign)', type: 'textarea', required: true, placeholder: 'e.g. wrong purchaser names; a corrected agreement follows' }],
+        confirmLabel: 'Void envelope',
+        busyLabel: 'Voiding…',
+        danger: true,
+      };
+    }
+    if (dlg.kind === 'delete') return { title: `Delete draft ${c.number}?`, intro: 'This cannot be undone.', confirmLabel: 'Delete draft', busyLabel: 'Deleting…', danger: true };
+    if (dlg.kind === 'reminder') return { title: 'Send the payment reminder now?', intro: 'Email the purchasers their upcoming payment reminder now?', confirmLabel: 'Send reminder', busyLabel: 'Sending…' };
+    if (dlg.kind === 'contact') {
+      const pu = dlg.purchaser || {};
+      const who = pu.name || 'this purchaser';
+      return {
+        title: `${pu.email ? 'Update contact' : 'Add email'} for ${who}`,
+        intro: 'A new email gets its own portal account and welcome email; the old address loses access.',
+        fields: [
+          { key: 'email', label: `Email for ${who} (gets the portal login)`, type: 'email', initial: pu.email || '', required: true, placeholder: 'name@example.com' },
+          { key: 'phone', label: `Phone for ${who}`, type: 'tel', initial: pu.phone || '', required: false },
+        ],
+        confirmLabel: 'Save contact',
+        busyLabel: 'Saving…',
+      };
+    }
+    return {
+      title: dlg.emailKind === 'receipt' ? `Email the receipt for ${dlg.number || 'this payment'} again?` : 'Email the failed-payment notice again?',
+      intro: dlg.emailKind === 'receipt' ? 'The homeowner gets the receipt email for this payment again.' : 'The homeowner gets the failed-payment notice for this charge again.',
+      confirmLabel: dlg.emailKind === 'receipt' ? 'Email receipt' : 'Email notice',
+      busyLabel: 'Sending…',
+    };
   }
   // downloadDocument keeps the server's sentence on the error (a stale code
   // sheet is refused with a reason), where download.js keeps only the code.
@@ -409,16 +473,16 @@ export default function ContractDetail() {
 
       {c.needsAttention === 'package_missing' && (
         <form className="card alert alert-err" onSubmit={setPackage}>
-          <strong>Signed without a monitoring package.</strong> DocuSign returned no Basic / Smart choice, so payment is on hold. Confirm
-          the package with the homeowner, then set it here; the welcome email goes out right after.
+          <strong>Signed without a monitoring package.</strong> DocuSign returned no package choice, so payment is on hold. Confirm the
+          package with the homeowner, then set it here; the welcome email goes out right after.
           <div className="row" style={{ marginTop: 8, alignItems: 'flex-end' }}>
             <div style={{ maxWidth: 240 }}>
-              <label>Package</label>
-              <select value={pkg.package} onChange={(ev) => setPkg({ ...pkg, package: ev.target.value })}>
+              <label htmlFor="ct-set-package">Package</label>
+              <select id="ct-set-package" value={pkg.package} onChange={(ev) => setPkg({ ...pkg, package: ev.target.value })}>
                 <option value="">Choose…</option>
-                {Object.entries(PACKAGE_LABEL).map(([k, label]) => (
-                  <option key={k} value={k}>
-                    {label}
+                {pkgOptions.map((o) => (
+                  <option key={o.key} value={o.key}>
+                    {o.label}
                   </option>
                 ))}
               </select>
@@ -440,7 +504,7 @@ export default function ContractDetail() {
       <div className="card">
         <h2 style={{ marginTop: 0 }}>Summary</h2>
         <div className="ct-kv">
-          <Field label="Package">{c.package ? packageLine(c.package, c.pricing) : <span className="muted">not chosen yet</span>}</Field>
+          <Field label="Package">{c.package ? packageLine(c, pricingCfg) : <span className="muted">not chosen yet</span>}</Field>
           <Field label="Model">{p.model}</Field>
           <Field label="Closing">{fmtDay(p.closingDate)}</Field>
           <Field label="Signing">{SIGNING_MODE_LABEL[c.signingMode] || c.signingMode}</Field>
@@ -684,7 +748,7 @@ export default function ContractDetail() {
               value={b.cancelAtPeriodEnd ? 'None' : d.nextChargeAt ? fmtDayIn(d.nextChargeAt, tz) : '—'}
               hint={!b.cancelAtPeriodEnd && c.pricing ? fmtMoney(c.pricing.totalCents) : undefined}
             />
-            <Tile label="Paid" value={fmtMoney(b.totalPaidCents) || '$0.00'} hint={`${plural(b.paidCount || 0, 'payment')}${b.totalTaxCents ? ` · ${fmtMoney(b.totalTaxCents)} HST` : ''}`} accent={b.paidCount ? 'ok' : ''} />
+            <Tile label="Paid" value={fmtMoney(b.totalPaidCents) || '$0.00'} hint={`${plural(b.paidCount || 0, 'payment')}${b.totalTaxCents ? ` · ${fmtMoney(b.totalTaxCents)} ${taxLabel}` : ''}`} accent={b.paidCount ? 'ok' : ''} />
             <Tile
               label="Missed"
               value={b.missedCount || 0}
@@ -721,7 +785,7 @@ export default function ContractDetail() {
               )}
               {g.paymentRemindersEnabled === false && (
                 <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
-                  (global reminders are off in <Link to="/settings#monitoring-billing">Settings</Link>)
+                  (global reminders are off in <Link to="/contracts/settings?tab=reminders">Monitoring settings › Reminders &amp; emails</Link>)
                 </span>
               )}
             </label>
@@ -730,7 +794,7 @@ export default function ContractDetail() {
               Email a receipt after each payment
               {g.autoSendInvoices === false && (
                 <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
-                  (automatic invoices are off in <Link to="/settings#monitoring-billing">Settings</Link>)
+                  (automatic receipts are off in <Link to="/contracts/settings?tab=reminders">Monitoring settings › Reminders &amp; emails</Link>)
                 </span>
               )}
             </label>
@@ -778,7 +842,7 @@ export default function ContractDetail() {
                     <th>Invoice</th>
                     <th>Period</th>
                     <th>Subtotal</th>
-                    <th>HST</th>
+                    <th>{taxLabel}</th>
                     <th>Total</th>
                     <th>Status</th>
                     <th>Attempts</th>
@@ -983,6 +1047,7 @@ export default function ContractDetail() {
         />
       )}
       {cancelOpen && <CancelModal contract={c} busy={busy === 'cancel'} onCancel={cancel} onClose={() => setCancelOpen(false)} />}
+      {dialog && <ActionDialog key={`${dialog.kind}-${dialog.index ?? ''}-${dialog.payId ?? ''}`} {...dialogProps(dialog)} busy={!!busy} onConfirm={confirmDialog} onClose={() => !busy && setDialog(null)} />}
     </div>
   );
 }

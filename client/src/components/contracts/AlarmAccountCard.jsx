@@ -23,7 +23,12 @@ import './ct-account.css';
 // The four editable sections (installation, system, PIN holders, call list)
 // each keep their own draft and save on their own (PATCH /:id/alarm with only
 // that section's fields). When another action reloads the contract, only the
-// sections that are NOT being edited are refreshed from the server.
+// sections that are NOT being edited are refreshed from the server. A section
+// that was just saved is no longer "being edited": its draft is reset from
+// the server's answer, which may hold more than was sent (the installer name
+// filled from the Settings default when the status becomes Installed), so it
+// reads clean, shows the server's values and a second Save has nothing to
+// send.
 //
 // detail.actions carries the server's guards for the alarm actions
 // (assign_account, generate_codes, send_welcome_packet, payment_link): false
@@ -560,25 +565,25 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
   const [sentLinks, setSentLinks] = useState(null); // { urls: [{ email, url }], revealed, sent, count } shown once
 
   const say = (place, text) => setMsgs((m) => (m[place] === text ? m : { ...m, [place]: text }));
-  const patch = (p) => setForm((f) => ({ ...f, ...p }));
+  // An edit updates the draft; "Saved." goes away as soon as the section is
+  // edited again (errors stay until the next save or discard). Done here, on
+  // the edit itself, rather than by watching `dirty`: a reload that lands
+  // between a save and the draft reset must not wipe the fresh "Saved.".
+  const patch = (p) => {
+    setForm((f) => ({ ...f, ...p }));
+    const touched = Object.keys(SECTION_KEYS).filter((s) => SECTION_KEYS[s].some((k) => k in p));
+    setMsgs((m) => {
+      let next = m;
+      for (const s of touched) {
+        if (m[s] && !m[s].startsWith('Error')) next = { ...next, [s]: '' };
+      }
+      return next;
+    });
+  };
   const discard = (section) => {
     setForm((f) => ({ ...f, ...pick(base, SECTION_KEYS[section]) }));
     say(section, '');
   };
-  // "Saved." goes away as soon as the section is edited again.
-  useEffect(() => {
-    setMsgs((m) => {
-      const next = { ...m };
-      let changed = false;
-      for (const k of Object.keys(m)) {
-        if (m[k] && !m[k].startsWith('Error') && dirty[k]) {
-          next[k] = '';
-          changed = true;
-        }
-      }
-      return changed ? next : m;
-    });
-  }, [dirty]);
 
   async function run(kind, fn, okMsg, place = 'card') {
     setBusy(kind);
@@ -608,10 +613,17 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
   }
 
   // --- sections ------------------------------------------------------------
-  function saveSection(section) {
+  async function saveSection(section) {
     const problem = problemFor(section, form);
     if (problem) return say(section, `Error: ${problem}`);
-    return run(`save-${section}`, () => api.patch(`/api/contracts/${id}/alarm`, bodyFor(section, form, base)), 'Saved.', section);
+    const r = await run(`save-${section}`, () => api.patch(`/api/contracts/${id}/alarm`, bodyFor(section, form, base)), 'Saved.', section);
+    // The answer is the truth for this section now (see the header comment):
+    // reset its draft from it, whatever the base-refresh effect decides for
+    // the sections still being edited. Server-filled fields (installedBy from
+    // the install default) show up, the section reads clean and a second
+    // Save has nothing to send.
+    if (r && r.contract) setForm((f) => ({ ...f, ...pick(formFrom(r.contract.alarm || {}), SECTION_KEYS[section]) }));
+    return r;
   }
   function setInstallStatus(status) {
     // Marking installed without a date = today (the server would stamp it too).

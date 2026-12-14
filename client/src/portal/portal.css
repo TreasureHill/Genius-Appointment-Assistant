@@ -554,6 +554,10 @@
   flex-wrap: wrap;
   margin-top: 4px;
 }
+/* "Create a password to …" in place of a control a pay-link session cannot use. */
+.portal-locked a {
+  font-weight: 600;
+}
 .portal-center {
   min-height: 60vh;
 }

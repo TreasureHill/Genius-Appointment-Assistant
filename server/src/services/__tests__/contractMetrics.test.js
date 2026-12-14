@@ -215,6 +215,28 @@ t('toRow flattens a populated contract', () => {
   assert.strictEqual(r.invoiceEmailsEnabled, true);
   assert.strictEqual(r.nextChargeAt.getTime(), days(2).getTime());
 });
+t('toRow / contractSummary carry packageLabel + taxLabel from the pricing snapshot (configured labels for legacy snapshots, blank without a package)', () => {
+  const r = m.toRow(contract({ package: 'smart', pricing: { ...smart, label: 'Smart Monitoring (2026 plan)', taxLabel: 'HST' } }), NOW);
+  assert.strictEqual(r.packageLabel, 'Smart Monitoring (2026 plan)');
+  assert.strictEqual(r.taxLabel, 'HST');
+  const legacy = m.toRow(contract({ package: 'smart', pricing: smart }), NOW);
+  assert.strictEqual(legacy.packageLabel, 'Smart Monitoring');
+  assert.strictEqual(legacy.taxLabel, 'HST');
+  assert.strictEqual(m.toRow(contract({ package: null }), NOW).packageLabel, '');
+  assert.strictEqual(m.toRow(contract({ package: 'gone', pricing: {} }), NOW).packageLabel, 'gone', 'an unconfigured key still shows something');
+  const s = m.contractSummary(contract({ status: 'active', package: 'basic', pricing: { ...basic, label: 'Basic', taxLabel: 'GST' } }), { now: NOW });
+  assert.strictEqual(s.packageLabel, 'Basic');
+  assert.strictEqual(s.taxLabel, 'GST');
+  assert.strictEqual(s.pricing.label, 'Basic');
+  assert.strictEqual(s.pricing.taxLabel, 'GST');
+  const s2 = m.contractSummary(contract({ status: 'active', package: 'basic', pricing: basic }), { now: NOW });
+  assert.strictEqual(s2.pricing.label, 'Basic Monitoring');
+  assert.strictEqual(s2.pricing.taxLabel, 'HST');
+  assert.strictEqual(s2.pricing.totalCents, 2824, 'the snapshot numbers are untouched');
+  const draft = m.contractSummary(contract({ status: 'draft' }), { now: NOW });
+  assert.strictEqual(draft.packageLabel, '');
+  assert.deepStrictEqual(draft.pricing, {}, 'no package: the empty snapshot as stored, no labels invented');
+});
 t('toRow falls back to the property snapshot when not populated', () => {
   const r = m.toRow(contract({ project: P1, lot: 'l1' }), NOW);
   assert.strictEqual(r.project.name, 'Sereno');

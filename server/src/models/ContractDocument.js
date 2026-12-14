@@ -22,7 +22,16 @@ const ContractDocumentSchema = new mongoose.Schema(
     source: { type: String, enum: ['generated', 'docusign', 'upload'], default: 'generated' },
     filename: { type: String, default: '' },
     contentType: { type: String, default: 'application/pdf' },
+    // The file bytes — or, when `encrypted` is true, the codes.secretBox
+    // ciphertext ('v1:<iv>:<tag>:<ct>' as UTF-8 bytes) of the base64 PDF.
+    // The code sheet is stored this way (it carries every panel PIN and the
+    // code phrases, so a Mongo dump must be as useless as the AlarmSecret box
+    // without APP_ENCRYPTION_KEY); every other kind is plain. Readers go
+    // through contractDocuments.openDocumentData(doc), never doc.data directly.
     data: { type: Buffer, required: true },
+    encrypted: { type: Boolean, default: false },
+    // size / sha256 always describe the PLAINTEXT PDF (what a download gets),
+    // also for an encrypted row.
     size: { type: Number, required: true, max: MAX_DOCUMENT_BYTES },
     sha256: { type: String, required: true },
     note: { type: String, default: '' },

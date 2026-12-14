@@ -3,7 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { downloadFile } from '../download.js';
 import { fmtMoney, PACKAGE_LABEL, CONTRACT_STATUS_META, PAYMENT_META } from '../components/contracts/bits.jsx';
-import { usePortalAuth, useBrand, usePortalTitle, errText, fmtDate, fmtShortDate } from './portalAuth.jsx';
+import { usePortalAuth, useBrand, usePortalTitle, errText, fmtDate, fmtShortDate, isPayScope, unlockAction, welcomePacketFollowsPayment } from './portalAuth.jsx';
 
 // Labels a homeowner reads. The admin wording ("Awaiting payment setup",
 // "Unpaid") is staff-facing; these say the same thing in plain terms.
@@ -73,7 +73,20 @@ async function openBillingPortal(id, setErr, setBusy) {
   }
 }
 
-function StatusBanner({ c, tz, brand, onManageCard, cardBusy }) {
+// Shown in place of a control a pay-link session cannot use yet (the server
+// answers 403 password_required): the way forward is a password.
+function LockedHint({ what }) {
+  const { me } = usePortalAuth();
+  const unlock = unlockAction(me);
+  return (
+    <p className="muted portal-fine portal-locked">
+      <Link to={unlock.to}>{unlock.verb}</Link> to {what}.
+    </p>
+  );
+}
+
+// `locked`: a pay-link session, which may not open the billing portal.
+function StatusBanner({ c, tz, brand, onManageCard, cardBusy, locked = false }) {
   const payLink = `/portal/pay?contract=${c.id}`;
   const taxLabel = c.taxLabel || 'HST';
   if (c.status === 'awaiting_payment') {
@@ -116,11 +129,12 @@ function StatusBanner({ c, tz, brand, onManageCard, cardBusy }) {
           {c.billing.missedOpenCents > 0 ? `${fmtMoney(c.billing.missedOpenCents)} is outstanding. ` : ''}
           Update your card and we'll retry the payment automatically.
         </p>
-        {c.actions.manageCard && (
+        {c.actions.manageCard && !locked && (
           <button onClick={onManageCard} disabled={cardBusy}>
             {cardBusy ? 'Opening…' : 'Update card'}
           </button>
         )}
+        {c.actions.manageCard && locked && <LockedHint what="update your card" />}
       </div>
     );
   }
@@ -168,6 +182,9 @@ export default function PortalHome() {
   const tz = me && me.timezone;
   const requested = params.get('contract');
   const selectedId = (contracts.find((c) => c.id === requested) || contracts[0] || {}).id || '';
+  // Magic-link session: payment setup only until a password exists (see
+  // isPayScope); the locked controls below become "Create a password" hints.
+  const payScope = isPayScope(me);
 
   const [c, setC] = useState(null);
   const [loadErr, setLoadErr] = useState('');
@@ -265,6 +282,20 @@ export default function PortalHome() {
         )}
       </div>
 
+      {payScope && (
+        <div className="portal-note" role="note">
+          <div>
+            <strong>{unlockAction(me).verb} to unlock your documents, receipts and card settings.</strong>
+            <div className="muted portal-fine" style={{ margin: 0 }}>
+              You're in through your payment link, which covers setting up payment only.
+            </div>
+          </div>
+          <Link to={unlockAction(me).to} className="btn-link">
+            {unlockAction(me).label}
+          </Link>
+        </div>
+      )}
+
       {loadErr && (
         <div className="card alert alert-err">
           <p style={{ margin: 0 }}>{loadErr}</p>
@@ -282,7 +313,7 @@ export default function PortalHome() {
             {c.property && c.property.model ? ` · ${c.property.model}` : ''} · Agreement {c.number}
           </div>
 
-          <StatusBanner c={c} tz={tz} brand={brand} onManageCard={manageCard} cardBusy={cardBusy} />
+          <StatusBanner c={c} tz={tz} brand={brand} onManageCard={manageCard} cardBusy={cardBusy} locked={payScope} />
           {actionErr && (
             <div className="error" role="alert">
               {actionErr}
@@ -394,12 +425,13 @@ export default function PortalHome() {
                     <div className="muted">No card on file.</div>
                   )}
                 </div>
-                {c.actions.manageCard && (
+                {c.actions.manageCard && !payScope && (
                   <button className="secondary" onClick={manageCard} disabled={cardBusy}>
                     {cardBusy ? 'Opening…' : 'Manage card'}
                   </button>
                 )}
               </div>
+              {c.actions.manageCard && payScope && <LockedHint what="manage your card" />}
               <p className="muted portal-fine">Card details are handled securely by Stripe; {brand.companyName} never sees your full card number.</p>
             </section>
           )}
@@ -469,7 +501,9 @@ export default function PortalHome() {
             {documents.length === 0 ? (
               <p className="muted" style={{ margin: 0 }}>
                 {['awaiting_payment', 'active', 'past_due', 'unpaid'].includes(c.status)
-                  ? 'Your signed agreement appears here once it is stored; your welcome packet follows your first payment.'
+                  ? `Your signed agreement appears here once it is stored; ${
+                      welcomePacketFollowsPayment(c, me) ? 'your welcome packet is emailed to you after your first payment' : `${brand.companyName} will provide your welcome packet`
+                    }.`
                   : 'Your signed agreement will appear here once everyone has signed.'}
               </p>
             ) : (
@@ -484,24 +518,28 @@ export default function PortalHome() {
                         {d.createdAt ? ` · ${fmtShortDate(d.createdAt, tz)}` : ''}
                       </div>
                     </div>
-                    <button className="secondary small" onClick={() => download(d.kind)} disabled={docBusy === d.kind}>
-                      {docBusy === d.kind ? 'Downloading…' : 'Download'}
-                    </button>
+                    {!payScope && (
+                      <button className="secondary small" onClick={() => download(d.kind)} disabled={docBusy === d.kind}>
+                        {docBusy === d.kind ? 'Downloading…' : 'Download'}
+                      </button>
+                    )}
                   </li>
                 ))}
               </ul>
             )}
+            {payScope && documents.length > 0 && <LockedHint what="download your documents" />}
           </section>
 
           {['awaiting_payment', 'active', 'past_due', 'unpaid'].includes(c.status) && (
             <section className="card">
               <h3 className="portal-card-title">Email preferences</h3>
               <label className="portal-check">
-                <input type="checkbox" checked={c.reminders.enabled} disabled={remBusy} onChange={(e) => toggleReminders(e.target.checked)} />
+                <input type="checkbox" checked={c.reminders.enabled} disabled={remBusy || payScope} onChange={(e) => toggleReminders(e.target.checked)} />
                 <span>
                   Email me {c.reminders.daysBefore} {c.reminders.daysBefore === 1 ? 'day' : 'days'} before each payment
                 </span>
               </label>
+              {payScope && <LockedHint what="change this" />}
               {!c.reminders.globalEnabled && <p className="muted portal-fine">Payment reminder emails are currently paused for all customers.</p>}
               <p className="muted portal-fine">
                 Receipts and notices about failed payments are always sent.

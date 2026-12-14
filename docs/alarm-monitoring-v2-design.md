@@ -185,6 +185,8 @@ GET    /clients?status&project&q&installation=pending|scheduled|installed&accoun
                                        documents {signed, certificate, codeSheet, welcomePacket: {id, createdAt}|null} + payLink + codesVersion
 GET    /analytics?months=12&project=   (S3) see §4.8
 GET    /payments.csv?from=&to=&project= (S3)
+GET    /clients.csv?status&project&q&installation&account&docs&sort   (S3 contractsExtra) the Clients list as CSV: account, installation,
+                                       documents, codes version, pay link columns; never a code value (see §4.10)
 GET    /webhooks?status=&limit=        (S3) WebhookEvent rows (no payloads)
 POST   /webhooks/:id/retry             (S3)
 ```
@@ -318,3 +320,16 @@ paymentsCsv(filter) → Promise<string>
 // S3  billing.js hook
 afterBillingWrite(...) → when the 'activated' milestone is logged: require('./contractDocuments').sendWelcomePacket(id, { actor }) if Setting.alarm.sendWelcomePacketOnActivation (never throws; lazy require, catch + console.warn)
 ```
+
+### 4.10 Changes from the final review pass (what the shipped code does beyond §3–§4.9)
+
+- **Price table frozen at render time** — `AlarmContract.priceTable[]` ({ package, label, desc, unitCents, taxBps, taxCents, totalCents, taxLabel, currency }) + `priceTableAt` are written whenever the agreement PDF is rendered for a *draft* contract (DocuSign send, in-person send, `GET /:id/agreement-preview.pdf` for paper); the latest draft render wins (CAS on status `draft`). Completion (`envelopeSync.completeEnvelope`, paper `manual-signed`, `setPackageManually`) snapshots `pricing` from the stored table row via `pricing.snapshotFor(pkg, { priceTable })`; contracts without a table fall back to the configured price. The snapshot carries `label` and `taxLabel`; rows, detail and the portal expose `packageLabel` / `taxLabel` (`pricing.labelsFor`).
+- **Checkout charges the snapshot** — `billing.createCheckoutForContract` compares `c.pricing` with the configured package/tax (`checkoutPriceMode`): equal → catalog price id; unit price differs → Checkout `price_data` on the catalog product at the snapshot amount (one `note` event, `metadata.pricedFrom = 'snapshot'`); tax rate differs → 409 `invalid_state` + one `alert` event + admin email, nothing created at Stripe.
+- **Code sheet encrypted at rest** — `ContractDocument` rows of kind `code_sheet` store `data` as a `codes.secretBox` box (`encrypted: true`; `size` / `sha256` describe the plaintext PDF); the admin and portal downloads decrypt (`contractDocuments.openDocumentData`).
+- **Pay-scoped portal sessions** — `POST /api/portal/auth/paylink` starts a session with `scope: 'pay'` (`middleware/portalAuth.js`); such a session may read `/me`, `GET /contracts/:id`, start checkout and poll `checkout-status`; billing-portal, reminders and document downloads answer 403 `password_required`. Setting a password (invite or reset) issues a full session. `/me` carries `scope` and `hasPassword`.
+- **Pay-link tolerance only for the invite path** — `PortalUser.passwordSetVia` ('invite' | 'reset', written by `portalTokens.consumeToken`); `paylink.verifyPayLink` tolerates the single tokenVersion bump only when it came from the invite; a "forgot password" reset revokes outstanding pay links.
+- **Welcome packet send is claim-then-confirm** — `alarm.documents.welcomePacketClaimedAt` (stale after 10 min), `welcomePacketAttempts`, `welcomePacketLastError`; `welcomePacketSentAt` is set only after a successful send; `contractTailWorker` retries activated contracts (billing started within 7 days, `sendWelcomePacketOnActivation` on, attempts < 5) and logs one alert at the cap.
+- **Portal payload** — `publicContract` adds `companyName`, `welcomePacketOnActivation`, `welcomePacketSentAt`, `taxLabel`, `pricing.label/taxLabel`.
+- **Account counter self-healing** — `seedBoot.migrateAlarmDefaults` arms `alarm.accountSeq 84500 / accountPrefix 'AK' / accountDigits 5` on every boot where no counter exists (never overwrites a stored one), so the first completion on an existing database numbers from AK84501.
+- **Clients CSV** — `GET /api/contracts/clients.csv` (same filters as `GET /clients`: status, project, q, installation, account, docs, sort) → text/csv (BOM, nosniff, dated attachment): Homeowner(s), Emails, Contract, Status, Project, Lot, Address, Account, Installation, Installed on, Package, Monthly (pre-tax), Monthly incl. <tax label>, Next charge, Signed, Code sheet, Welcome packet, Codes version, Pay link sent, Last pay link; never any code value (`analytics.clientsCsv`).
+- **Client** — package names, prices and the tax label come from the contract snapshot, then the configured packages (`GET /api/settings`), then the built-in defaults (`fmt.js` helpers, `bits.jsx usePricingConfig`); the Packages form honours `alarm.signing` (custom packages hidden until the signing form supports them); dialogs share `components/contracts/dialog.jsx` (`useDialogFocus`, `ActionDialog`); the Clients list renders stacked cards below 700 px.

@@ -156,19 +156,20 @@ t('a database error is rethrown (5xx), only a malformed id reads as an invalid l
     paylink._deps.loadPortalUser = realLoad;
   }
 });
-t('tokenVersion: a reset revokes the link; the first password set does not', async () => {
+t('tokenVersion: a reset revokes the link; the password set with the INVITE link does not', async () => {
   reset();
   // Issued before any password existed (the welcome email case).
   const beforePassword = paylink.payNowUrl({ _id: CONTRACT_ID }, user());
   const t0 = decodeURIComponent(beforePassword.split('#t=')[1]);
   assert.strictEqual(decode(t0).pw, 0);
-  // Homeowner clicks "create your password" first: consumeToken bumps tokenVersion.
+  // Homeowner clicks "create your password" first: consumeToken bumps
+  // tokenVersion and records that the INVITE link did it.
   clock = new Date(clock.getTime() + 60 * 60 * 1000);
-  Object.assign(user(), { tokenVersion: 1, passwordHash: '$2a$12$hash', passwordSetAt: clock });
+  Object.assign(user(), { tokenVersion: 1, passwordHash: '$2a$12$hash', passwordSetAt: clock, passwordSetVia: 'invite' });
   const r = await paylink.verifyPayLink(t0);
-  assert.strictEqual(r.tokenVersion, 1, 'survives the first password set');
+  assert.strictEqual(r.tokenVersion, 1, 'survives the invite-link password set');
   // A password reset (second bump) kills it.
-  Object.assign(user(), { tokenVersion: 2, passwordSetAt: new Date(clock.getTime() + 1000) });
+  Object.assign(user(), { tokenVersion: 2, passwordSetAt: new Date(clock.getTime() + 1000), passwordSetVia: 'reset' });
   await assert.rejects(() => paylink.verifyPayLink(t0), (e) => e.code === 'invalid_token' && /replaced/.test(e.message));
   // A link issued to a user who already had a password is tied to that exact version.
   const afterPassword = paylink.payNowUrl({ _id: CONTRACT_ID }, user());
@@ -183,6 +184,23 @@ t('tokenVersion: a reset revokes the link; the first password set does not', asy
   const t3 = paylink.signPayLink({ userId: USER_ID, contractId: CONTRACT_ID, tokenVersion: 0 });
   user().tokenVersion = 1;
   await assert.rejects(() => paylink.verifyPayLink(t3), (e) => e.code === 'invalid_token');
+});
+t('a "Forgot password" reset by a no-password user (one bump, passwordSetVia reset) REVOKES an outstanding link; legacy users without the field are revoked too', async () => {
+  reset();
+  const url = paylink.payNowUrl({ _id: CONTRACT_ID }, user());
+  const t0 = decodeURIComponent(url.split('#t=')[1]);
+  clock = new Date(clock.getTime() + 60 * 60 * 1000);
+  // Same bump, same password fields as the invite case — only the way it was set differs.
+  Object.assign(user(), { tokenVersion: 1, passwordHash: '$2a$12$hash', passwordSetAt: clock, passwordSetVia: 'reset' });
+  await assert.rejects(() => paylink.verifyPayLink(t0), (e) => e.code === 'invalid_token' && /replaced/.test(e.message));
+  // Not recorded at all (password set before the field existed): fail closed.
+  Object.assign(user(), { passwordSetVia: '' });
+  await assert.rejects(() => paylink.verifyPayLink(t0), (e) => e.code === 'invalid_token');
+  delete user().passwordSetVia;
+  await assert.rejects(() => paylink.verifyPayLink(t0), (e) => e.code === 'invalid_token');
+  // And the exact same state with 'invite' is the one tolerated case.
+  Object.assign(user(), { passwordSetVia: 'invite' });
+  assert.strictEqual((await paylink.verifyPayLink(t0)).tokenVersion, 1);
 });
 
 group('issuePayLinksForContract');
@@ -549,23 +567,29 @@ t('POST /auth/paylink: missing token 400, bad token 401 with a way forward', asy
   assert.match(r.json.message, /expired/);
   reset();
 });
-t('POST /auth/paylink: a valid link starts a portal session and points at the pay page', async () => {
+t('POST /auth/paylink: a valid link starts a PAY-scoped portal session and points at the pay page', async () => {
   reset();
   events.length = 0;
   const url = paylink.payNowUrl({ _id: CONTRACT_ID }, user());
   const token = decodeURIComponent(url.split('#t=')[1]);
   const r = await call('POST', '/auth/paylink', { token });
   assert.strictEqual(r.status, 200, JSON.stringify(r.json));
-  assert.deepStrictEqual(r.json, { ok: true, email: 'jane@example.com', name: 'Jane', next: `/portal/pay?contract=${CONTRACT_ID}` });
+  assert.deepStrictEqual(r.json, { ok: true, email: 'jane@example.com', name: 'Jane', scope: 'pay', next: `/portal/pay?contract=${CONTRACT_ID}` });
   assert.match(r.headers.get('set-cookie') || '', /psid=[^;]+;.*Path=\/api\/portal/);
   assert.match(r.headers.get('set-cookie') || '', /HttpOnly/);
   const login = events.filter((e) => e.type === 'portal_login');
   assert.strictEqual(login.length, 1, 'first login: one event, not two');
   assert.strictEqual(login[0].meta.via, 'paylink');
   assert.ok(!JSON.stringify(events).includes(token.slice(0, 40)), 'the token is never logged');
-  // The session cookie is a normal portal session (aud portal), not the pay link itself.
+  // The session cookie is a portal session (aud portal) with the pay scope,
+  // not the pay link itself; a password login's session carries no scope claim.
   const cookieToken = /psid=([^;]+)/.exec(r.headers.get('set-cookie'))[1];
-  assert.strictEqual(verifyPortalToken(cookieToken).sub, USER_ID);
+  const claims = verifyPortalToken(cookieToken);
+  assert.strictEqual(claims.sub, USER_ID);
+  assert.strictEqual(claims.scope, 'pay');
+  assert.strictEqual(jwt.decode(cookieToken).scope, 'pay');
+  assert.strictEqual(verifyPortalToken(signPortalToken(user())).scope, 'full');
+  assert.strictEqual(jwt.decode(signPortalToken(user())).scope, undefined);
   assert.notStrictEqual(cookieToken, token);
 });
 t('stop test server + restore models', async () => {

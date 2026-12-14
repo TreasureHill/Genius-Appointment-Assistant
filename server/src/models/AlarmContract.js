@@ -93,13 +93,47 @@ const AlarmContractSchema = new mongoose.Schema(
     },
     packageChosenAt: { type: Date, default: null },
     packageSource: { type: String, enum: ['', 'docusign', 'admin', 'paper'], default: '' },
+    // The SNAPSHOT the homeowner agreed to (pricing.pricingFor, or the matching
+    // priceTable row once the agreement was rendered): every receipt, portal
+    // page and the Stripe checkout charge read it, never the live catalog.
+    // label / taxLabel were added with the price table; blank on older rows
+    // (readers fall back to the configured package / tax labels).
     pricing: {
       unitCents: { type: Number, default: null },
       taxBps: { type: Number, default: 1300 },
       taxCents: { type: Number, default: null },
       totalCents: { type: Number, default: null },
       currency: { type: String, default: 'cad' },
+      label: { type: String, default: '' },
+      taxLabel: { type: String, default: '' },
     },
+    // The package price table exactly as printed on the agreement PDF, frozen
+    // when the agreement is rendered for a DRAFT (DocuSign / in-person send,
+    // the paper preview); the latest draft render wins and a non-draft never
+    // changes it. Completion takes `pricing` from the row of the chosen
+    // package, so the signed document, the snapshot and the charge agree even
+    // when Settings prices moved between send and signature. Empty on legacy
+    // contracts (completion then falls back to pricing.pricingFor).
+    priceTable: {
+      type: [
+        new mongoose.Schema(
+          {
+            package: { type: String, default: '' },
+            label: { type: String, default: '' },
+            desc: { type: String, default: '' },
+            unitCents: { type: Number, default: null },
+            taxBps: { type: Number, default: 1300 },
+            taxCents: { type: Number, default: null },
+            totalCents: { type: Number, default: null },
+            taxLabel: { type: String, default: '' },
+            currency: { type: String, default: 'cad' },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
+    },
+    priceTableAt: { type: Date, default: null },
     // A signed contract that needs a human before it can move on. Blocks
     // checkout and shows a red alert.
     needsAttention: { type: String, enum: ['', 'package_missing'], default: '' },
@@ -267,7 +301,16 @@ const AlarmContractSchema = new mongoose.Schema(
         welcomePacket: { type: ObjectId, ref: 'ContractDocument', default: null },
         codeSheetGeneratedAt: { type: Date, default: null },
         welcomePacketGeneratedAt: { type: Date, default: null },
+        // Welcome packet email: claim-then-confirm (contractDocuments.
+        // sendWelcomePacket). ClaimedAt is taken before the render + send and
+        // is stale after 10 min (same rule as envelope.completionClaimedAt);
+        // SentAt is written only once the email really went out, so a crash
+        // mid-send leaves it null and workers/contractTailWorker retries
+        // (Attempts is bounded, LastError says why the last try failed).
+        welcomePacketClaimedAt: { type: Date, default: null },
         welcomePacketSentAt: { type: Date, default: null },
+        welcomePacketAttempts: { type: Number, default: 0 },
+        welcomePacketLastError: { type: String, default: '' },
       },
     },
 

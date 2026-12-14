@@ -194,6 +194,54 @@ t('customer (never customer_email), client_reference_id, metadata, expiry, porta
   assert.strictEqual(p.cancel_url, `${env.appUrl}/portal/pay?contract=abc123&checkout=cancel`);
 });
 
+t('checkoutPriceMode: snapshot = catalog → catalog; unit differs → snapshot; tax differs → invalid_state; no snapshot or no catalog → catalog', () => {
+  const c = { pricing: { unitCents: 2499, taxBps: 1300 } };
+  assert.strictEqual(billing.checkoutPriceMode(c, { unitCents: 2499, taxBps: 1300 }), 'catalog');
+  assert.strictEqual(billing.checkoutPriceMode(c, { unitCents: 2999, taxBps: 1300 }), 'snapshot');
+  assert.strictEqual(billing.checkoutPriceMode(c, { unitCents: 1999, taxBps: 1300 }), 'snapshot', 'a price cut too');
+  assert.throws(
+    () => billing.checkoutPriceMode(c, { unitCents: 2499, taxBps: 1500 }),
+    (e) => e.code === 'invalid_state' && e.status === 409 && /13% → 15%/.test(e.message) && /update the agreement or the tax setting/.test(e.message) && e.taxChanged.from === 1300 && e.taxChanged.to === 1500
+  );
+  assert.strictEqual(billing.checkoutPriceMode({ pricing: {} }, { unitCents: 2999, taxBps: 1300 }), 'catalog', 'no snapshot: legacy');
+  assert.strictEqual(billing.checkoutPriceMode({ pricing: { unitCents: 2499 } }, { unitCents: 2499, taxBps: 1500 }), 'catalog', 'snapshot without a tax rate is not a tax change');
+  assert.strictEqual(billing.checkoutPriceMode(c, null), 'catalog');
+  assert.strictEqual(billing.checkoutPriceMode(c), 'catalog');
+});
+t('buildCheckoutSessionParams: a snapshot that differs from the catalog → inline price_data at the SIGNED amount on the catalog product; tax changed → 409; no product → catalog mismatch', () => {
+  const nowMs = Date.UTC(2026, 9, 28, 12, 0, 30);
+  const contract = { _id: 'abc123', number: 'GA-2026-00042', package: 'basic', pricing: { unitCents: 2499, taxBps: 1300, taxCents: 325, totalCents: 2824, currency: 'cad', label: 'Basic Monitoring' } };
+  const base = { contract, customerId: 'cus_1', priceId: 'price_basic', taxRateId: 'txr_hst', nowMs };
+  // same price: the catalog price id, exactly as before
+  const same = billing.buildCheckoutSessionParams({ ...base, catalog: { unitCents: 2499, taxBps: 1300, productId: 'prod_basic', currency: 'cad' } });
+  assert.deepStrictEqual(same.line_items, [{ price: 'price_basic', quantity: 1, tax_rates: ['txr_hst'] }]);
+  assert.ok(!('pricedFrom' in same.metadata));
+  assert.strictEqual(same.subscription_data.description, 'Genius Alarm Monitoring – Basic Monitoring – GA-2026-00042');
+  // price edited in Settings (and synced) after signing: charge what was signed
+  const snap = billing.buildCheckoutSessionParams({ ...base, catalog: { unitCents: 2999, taxBps: 1300, productId: 'prod_basic', currency: 'cad' } });
+  assert.deepStrictEqual(snap.line_items, [
+    { price_data: { currency: 'cad', product: 'prod_basic', unit_amount: 2499, recurring: { interval: 'month' }, tax_behavior: 'exclusive' }, quantity: 1, tax_rates: ['txr_hst'] },
+  ]);
+  assert.strictEqual(snap.metadata.pricedFrom, 'snapshot');
+  assert.strictEqual(snap.metadata.signedUnitCents, '2499');
+  assert.strictEqual(snap.subscription_data.metadata.pricedFrom, 'snapshot');
+  assert.strictEqual(snap.mode, 'subscription');
+  assert.strictEqual(snap.customer, 'cus_1');
+  assert.strictEqual(snap.client_reference_id, 'abc123');
+  assert.strictEqual(snap.expires_at, same.expires_at);
+  // a price cut is honoured the same way (never over-bills either)
+  assert.strictEqual(billing.buildCheckoutSessionParams({ ...base, catalog: { unitCents: 1999, taxBps: 1300, productId: 'prod_basic' } }).line_items[0].price_data.unit_amount, 2499);
+  // the tax rate changed: refuse
+  assert.throws(() => billing.buildCheckoutSessionParams({ ...base, catalog: { unitCents: 2499, taxBps: 1500, productId: 'prod_basic' } }), (e) => e.code === 'invalid_state' && /tax rate changed/.test(e.message));
+  // snapshot needed but no product to hang it on: 503, never a price-less line item
+  assert.throws(() => billing.buildCheckoutSessionParams({ ...base, catalog: { unitCents: 2999, taxBps: 1300, productId: '' } }), (e) => e.code === 'stripe_catalog_mismatch' && e.problems.length === 1);
+  // no catalog (legacy call): unchanged
+  assert.deepStrictEqual(billing.buildCheckoutSessionParams(base).line_items, [{ price: 'price_basic', quantity: 1, tax_rates: ['txr_hst'] }]);
+  // catalogFor reads the configured package + tax
+  assert.deepStrictEqual(billing.catalogFor('smart'), { unitCents: 3299, taxBps: 1300, taxLabel: 'HST', currency: 'cad', productId: '' });
+  assert.strictEqual(billing.catalogFor('nope').unitCents, undefined);
+});
+
 group('catalog gate (critique #9)');
 const goodPrice = (key, extra = {}) => ({
   id: `price_${key}`,
@@ -528,6 +576,82 @@ t('checkout: creates the customer idempotently, opens a session, reuses it', asy
   assert.strictEqual(again.reused, true);
   assert.strictEqual(called('customers.create').length, 1);
   assert.strictEqual(called('sessions.create').length, 1);
+});
+
+t('checkout: a contract signed at an older price is charged the SIGNED amount (price_data on the catalog product), with one history note', async () => {
+  calls.length = 0;
+  const pricing = require('../contracts/pricing');
+  // Staff raised Smart to 3499 in Settings and synced; Stripe's catalog matches the NEW price.
+  pricing.configure({ packages: [{ key: 'basic', label: 'Basic Monitoring', unitCents: 2499 }, { key: 'smart', label: 'Smart Monitoring', unitCents: 3499 }] });
+  stripeClient.invalidateCatalogCache();
+  try {
+    stripeClient._setClientForTests(
+      fakeStripe({
+        'prices.list': async () => ({ data: [goodPrice('basic'), goodPrice('smart', { unit_amount: 3499 })] }),
+        'taxRates.retrieve': async () => goodRate(),
+        'prices.retrieve': async (id) => ({ ...goodPrice('smart', { unit_amount: 3499 }), id, product: 'prod_smart' }),
+        'customers.create': async () => ({ id: 'cus_snap' }),
+        'sessions.create': async (params) => ({ id: 'cs_snap', url: 'https://checkout.stripe.com/c/pay/cs_snap', expires_at: params.expires_at, status: 'open' }),
+      })
+    );
+    const c = makeContract(); // snapshot 3299 / 3728: signed before the edit
+    const user = { email: 'ann@example.com', contracts: [c._id] };
+    const r = await billing.createCheckoutForContract(c, user);
+    assert.strictEqual(r.sessionId, 'cs_snap');
+    const [params] = called('sessions.create')[0].args;
+    assert.deepStrictEqual(params.line_items, [
+      { price_data: { currency: 'cad', product: 'prod_smart', unit_amount: 3299, recurring: { interval: 'month' }, tax_behavior: 'exclusive' }, quantity: 1, tax_rates: ['txr_hst'] },
+    ]);
+    assert.strictEqual(params.metadata.pricedFrom, 'snapshot');
+    assert.strictEqual(called('prices.retrieve').length, 1, 'one extra call, for the product id');
+    assert.strictEqual(called('prices.retrieve')[0].args[0], 'price_smart');
+    const notes = db.events.filter((e) => e.type === 'note' && String(e.contract) === String(c._id));
+    assert.strictEqual(notes.length, 1);
+    assert.match(notes[0].message, /signed \$32\.99\/month.*\$34\.99\/month in Settings today/);
+    assert.deepStrictEqual(notes[0].meta, { kind: 'snapshot_price', signedUnitCents: 3299, catalogUnitCents: 3499 });
+    assert.ok(db.events.some((e) => e.type === 'checkout_started' && String(e.contract) === String(c._id) && e.meta.pricedFrom === 'snapshot'));
+    // the invoice Stripe then raises matches the snapshot: no amountMismatch alert
+    assert.strictEqual(billing.isAmountMismatch({ billingReason: 'subscription_create', totalCents: 3728 }, contractNow(c)), false);
+    // a contract signed at the CURRENT price keeps the catalog price id (and no note)
+    calls.length = 0;
+    const fresh = makeContract({ pricing: { unitCents: 3499, taxBps: 1300, taxCents: 455, totalCents: 3954, currency: 'cad', label: 'Smart Monitoring', taxLabel: 'HST' } });
+    await billing.createCheckoutForContract(fresh, { email: 'ann@example.com', contracts: [fresh._id] });
+    assert.deepStrictEqual(called('sessions.create')[0].args[0].line_items, [{ price: 'price_smart', quantity: 1, tax_rates: ['txr_hst'] }]);
+    assert.strictEqual(called('prices.retrieve').length, 0);
+    assert.strictEqual(db.events.filter((e) => e.type === 'note' && String(e.contract) === String(fresh._id)).length, 0);
+  } finally {
+    pricing.resetToDefaults();
+    stripeClient.invalidateCatalogCache();
+  }
+});
+
+t('checkout: the tax rate changed since signing → 409 invalid_state, one alert event + one admin email, nothing created at Stripe', async () => {
+  calls.length = 0;
+  alerts.length = 0;
+  const pricing = require('../contracts/pricing');
+  pricing.configure({ taxBps: 1500, taxLabel: 'HST' });
+  stripeClient.invalidateCatalogCache();
+  try {
+    stripeClient._setClientForTests(fakeStripe({ ...catalogHandlers, 'taxRates.retrieve': async () => goodRate({ percentage: 15 }) }));
+    const c = makeContract(); // snapshot says 13%
+    const user = { email: 'ann@example.com', contracts: [c._id] };
+    await assert.rejects(billing.createCheckoutForContract(c, user), (e) => e.code === 'invalid_state' && e.status === 409 && /13% → 15%/.test(e.message));
+    await assert.rejects(billing.createCheckoutForContract(c, user), { code: 'invalid_state' });
+    assert.strictEqual(called('customers.create').length, 0);
+    assert.strictEqual(called('sessions.create').length, 0);
+    assert.strictEqual(called('prices.retrieve').length, 0);
+    const alertEvents = db.events.filter((e) => e.type === 'alert' && String(e.contract) === String(c._id) && e.meta && e.meta.kind === 'tax_changed');
+    assert.strictEqual(alertEvents.length, 1, 'logged once, not per click');
+    assert.deepStrictEqual(alertEvents[0].meta, { kind: 'tax_changed', fromTaxBps: 1300, toTaxBps: 1500 });
+    assert.match(alertEvents[0].message, /13% HST.*15% HST/);
+    assert.strictEqual(alerts.length, 1);
+    assert.strictEqual(alerts[0].alertKind, 'tax_changed');
+    assert.strictEqual(String(alerts[0].contract._id), String(c._id));
+    assert.strictEqual(contractNow(c).billing.status, 'none', 'nothing opened');
+  } finally {
+    pricing.resetToDefaults();
+    stripeClient.invalidateCatalogCache();
+  }
 });
 
 t('checkout.session.completed links the subscription, mirrors it, records + receipts the first invoice once', async () => {

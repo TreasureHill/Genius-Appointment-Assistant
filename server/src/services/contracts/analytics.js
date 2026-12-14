@@ -10,7 +10,8 @@ const { contractError } = require('./errors');
 const { monthsBetween } = require('./schedule');
 
 // Revenue analytics (GET /api/contracts/analytics), the Clients dashboard rows
-// (GET /api/contracts/clients) and the payments CSV (GET /api/contracts/payments.csv).
+// (GET /api/contracts/clients) and their CSV (GET /api/contracts/clients.csv),
+// and the payments CSV (GET /api/contracts/payments.csv).
 // Design §4.8 / §4.7; owner S3 (tests: contractAnalytics.test.js).
 //
 // Definitions (money in cents, months in UTC 'YYYY-MM'):
@@ -46,6 +47,9 @@ const MAX_MONTHS = 36;
 const DEFAULT_MONTHS = 12;
 const UPCOMING_DAYS = 30;
 const CSV_LIMIT = 50000;
+// Clients export cap: the same ceiling as the summary tiles (every row in the
+// filter); far above any realistic number of homeowner accounts.
+const CLIENTS_CSV_LIMIT = 20000;
 
 // Statuses the Clients page shows by default (signed homeowners, incl. cancelled).
 const DEFAULT_CLIENT_STATUSES = ['awaiting_payment', 'active', 'past_due', 'unpaid', 'canceled'];
@@ -657,6 +661,58 @@ function paymentsToCsv(payments = [], contractsById = new Map()) {
   return `${lines.join('\r\n')}\r\n`;
 }
 
+// ---- Clients CSV --------------------------------------------------------------
+
+// The Clients page's rows as a spreadsheet (GET /api/contracts/clients.csv):
+// the homeowner, the contract and the ALARM bookkeeping the contracts export
+// (metrics.CSV_COLUMNS) knows nothing about — account number, installation,
+// stored documents, codes version, pay link. Getters read the toClientRow
+// shape. Never a code value: toClientRow carries none (PINs live in
+// AlarmSecret, which no list ever selects); "Codes version" is a counter.
+// The tax column header carries the configured tax label (Setting.alarm.taxLabel
+// via pricing.getTax), not a hard-coded "HST".
+const storedAt = (doc) => (doc && doc.createdAt ? toDate(doc.createdAt) : '');
+function clientCsvColumns(taxLabel) {
+  return [
+    ['Homeowner(s)', (r) => r.homeowner || ''],
+    ['Emails', (r) => (r.purchasers || []).map((p) => p.email).filter(Boolean).join('; ')],
+    ['Contract', (r) => r.number || ''],
+    ['Status', (r) => r.status || ''],
+    ['Project', (r) => (r.project && r.project.name) || ''],
+    ['Lot', (r) => (r.lot && r.lot.lotNumber) || ''],
+    ['Address', (r) => r.address || ''],
+    ['Account', (r) => (r.alarm && r.alarm.accountNumber) || ''],
+    ['Installation', (r) => (r.alarm && r.alarm.installationStatus) || 'pending'],
+    ['Installed on', (r) => toDate(r.alarm && r.alarm.installedOn)],
+    ['Package', (r) => r.packageLabel || r.package || ''],
+    ['Monthly (pre-tax)', (r) => dollars(r.unitCents)],
+    [`Monthly incl. ${taxLabel}`, (r) => dollars(r.totalCents)],
+    ['Next charge', (r) => toDate(r.nextChargeAt)],
+    ['Signed', (r) => toDate(r.signedAt)],
+    ['Code sheet', (r) => storedAt(r.documents && r.documents.codeSheet)],
+    ['Welcome packet', (r) => storedAt(r.documents && r.documents.welcomePacket)],
+    ['Codes version', (r) => num(r.codesVersion)],
+    ['Pay link sent', (r) => num(r.payLink && r.payLink.sentCount)],
+    ['Last pay link', (r) => toDate(r.payLink && r.payLink.lastSentAt)],
+  ];
+}
+
+/**
+ * Clients rows (toClientRow shape) → CSV text (pure). Header first, CRLF,
+ * cells through metrics.csvCell (quoting + formula defusing), dates as
+ * YYYY-MM-DD, money in dollars. `taxLabel` defaults to the configured one.
+ * @param {object[]} rows
+ * @param {{taxLabel?: string}} [o]
+ * @returns {string}
+ */
+function clientsToCsv(rows = [], { taxLabel } = {}) {
+  const label = String(taxLabel || pricing.getTax().taxLabel || 'tax').trim() || 'tax';
+  const columns = clientCsvColumns(label);
+  const lines = [columns.map(([h]) => metrics.csvCell(h)).join(',')];
+  for (const r of rows) lines.push(columns.map(([, get]) => metrics.csvCell(get(r))).join(','));
+  return `${lines.join('\r\n')}\r\n`;
+}
+
 /** from/to query values → { from: Date|null, toExclusive: Date|null }; throws validation_failed. */
 function parseRange(f = {}) {
   const from = metrics.parseDateOnly(f.from);
@@ -699,6 +755,17 @@ async function analytics({ projectIds, months = DEFAULT_MONTHS, now = new Date()
   return buildAnalyticsPayload({ contracts, payments, projectNames, now, months, projectIds: validProjectIds(projectIds) });
 }
 
+// Newest stored document per contract and kind for these contracts
+// (groupDocuments shape; never ContractDocument.data).
+async function documentsFor(ids = []) {
+  if (!ids.length) return new Map();
+  const rows = await ContractDocument.find({ contract: { $in: ids }, kind: { $in: CLIENT_DOCUMENT_KINDS } })
+    .select('contract kind createdAt _id')
+    .sort({ createdAt: -1 })
+    .lean();
+  return groupDocuments(rows);
+}
+
 /**
  * Server-paged Clients rows: metrics.listRows' filters + installation /
  * account / docs, each row extended with the alarm account, document
@@ -720,16 +787,9 @@ async function clientsRows(f = {}) {
       .populate('lot', 'lotNumber')
       .lean(),
     AlarmContract.countDocuments(filter),
-    AlarmContract.find(filter).select(CLIENT_TILE_FIELDS).limit(20000).lean(),
+    AlarmContract.find(filter).select(CLIENT_TILE_FIELDS).limit(CLIENTS_CSV_LIMIT).lean(),
   ]);
-  const ids = docs.map((c) => c._id);
-  const docRows = ids.length
-    ? await ContractDocument.find({ contract: { $in: ids }, kind: { $in: CLIENT_DOCUMENT_KINDS } })
-        .select('contract kind createdAt _id')
-        .sort({ createdAt: -1 })
-        .lean()
-    : [];
-  const grouped = groupDocuments(docRows);
+  const grouped = await documentsFor(docs.map((c) => c._id));
   return {
     items: docs.map((c) => toClientRow(c, { now, documents: grouped.get(String(c._id)) || EMPTY_DOCS })),
     total,
@@ -738,6 +798,29 @@ async function clientsRows(f = {}) {
     limit,
     summary: clientsSummary(tileRows),
   };
+}
+
+/**
+ * The Clients rows as CSV: the same filters and sort as clientsRows (status,
+ * project, q, installation, account, docs, sort …), every page, header row
+ * first. Column set: clientCsvColumns.
+ * @param {object} [f] query values (as GET /clients takes them)
+ * @returns {Promise<string>}
+ */
+async function clientsCsv(f = {}) {
+  const now = new Date();
+  const docs = await AlarmContract.find(clientsFilter(f, now))
+    .select(CLIENT_FIELDS)
+    .sort(clientsSortSpec(f.sort))
+    .limit(CLIENTS_CSV_LIMIT)
+    .populate('project', 'name')
+    .populate('lot', 'lotNumber')
+    .lean();
+  const grouped = await documentsFor(docs.map((c) => c._id));
+  return clientsToCsv(
+    docs.map((c) => toClientRow(c, { now, documents: grouped.get(String(c._id)) || EMPTY_DOCS })),
+    { taxLabel: pricing.getTax().taxLabel }
+  );
 }
 
 /**
@@ -775,8 +858,11 @@ async function paymentsCsv(f = {}) {
 module.exports = {
   analytics,
   clientsRows,
+  clientsCsv,
   paymentsCsv,
   // pure helpers (routes + tests)
+  clientCsvColumns,
+  clientsToCsv,
   mergeFields,
   projectionCollisions,
   FIELD_LISTS,

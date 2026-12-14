@@ -336,8 +336,10 @@ log did with "Edited 5 days ago" reviews.
 
 Genius sells the alarm system on the APS addendum ($980, billed there) plus
 **monthly monitoring**: *Basic* $24.99 or *Smart* $32.99, with 13% HST added
-on top ($28.24 / $37.28 a month). This feature tracks each lot's monitoring
-contract from the home closing to the monthly payments.
+on top ($28.24 / $37.28 a month) — those are the defaults; packages, prices
+and the tax rate are editable in Contracts → Settings → Packages & pricing.
+This feature tracks each lot's monitoring contract from the home closing to
+the monthly payments.
 
 ### How it works
 1. **Close the lot.** On the lot page, *Alarm monitoring → Mark closed*
@@ -346,9 +348,12 @@ contract from the home closing to the monthly payments.
    contract can't be reopened or deleted.
 2. **Prepare and send the agreement.** *Prepare agreement* prefills the
    purchasers from the lot's buyers. The app generates the agreement PDF
-   itself (pdfkit, `services/contracts/agreementPdf.js`; the terms text is the
-   placeholder `TERMS` constant + `termsVersion`, pending legal) and places
-   DocuSign tabs on it with white anchor strings. Signing modes:
+   itself (pdfkit, `services/contracts/agreementPdf.js`; the terms text comes
+   from the editable `agreement` document template — Contracts → Settings →
+   Document templates — with the built-in default as the fallback, and
+   `termsVersion` is stamped on each contract; have legal approve the text
+   before the first real signature) and places DocuSign tabs on it with white
+   anchor strings. Signing modes:
    - **Remote** (default): DocuSign emails the purchasers in order. The
      primary purchaser (recipient 1) must pick *Basic* or *Smart* in a
      required radio group before signing; co-buyers sign after.
@@ -377,7 +382,8 @@ contract from the home closing to the monthly payments.
    (plus `declined` / `voided`, which can be regenerated as a new draft).
    Homeowners can't cancel; staff cancel from the contract page (end of
    period by default).
-6. **Emails** (our own, via SMTP, never the Outbox): welcome, payment-setup
+6. **Emails** (our own, via SMTP or Resend — Contracts → Settings → Email
+   provider — never the Outbox): welcome, payment-setup
    nudge (3 days unpaid), upcoming payment (N days before the charge), receipt,
    payment failed, card expiring, password reset, cancelled, and internal
    alerts to *Contracts CC email*. To = primary purchaser, CC = co-buyers,
@@ -410,8 +416,11 @@ that an email has an account. Portal POSTs accept JSON only (login CSRF).
 | `STRIPE_WEBHOOK_SECRET` | `whsec_…` for `/api/webhooks/stripe` (required in production) |
 | `STRIPE_TAX_RATE_ID` | The 13% exclusive HST rate; printed by `npm run stripe:bootstrap -w server`. Checkout is off until it is set |
 | `STRIPE_PRICE_BASIC`, `STRIPE_PRICE_SMART` | Optional price id overrides (default: lookup keys `genius_monitoring_basic_monthly` / `genius_monitoring_smart_monthly`) |
-| `STRIPE_API_VERSION` | Pinned API version; must match the webhook endpoint's version (default: the SDK's, `2025-08-27.basil`) |
+| `STRIPE_API_VERSION` | Pinned API version; blank = the SDK's (`2025-08-27.basil`). Create the Stripe webhook endpoint on that same version — the app re-fetches every object from Stripe, so a mismatch is tolerated but not recommended |
 | `STRIPE_TEST_CLOCKS` | Dev only: attach new customers to a test clock |
+| `RESEND_API_KEY` | Optional: send app email through Resend; with *Email provider* on Auto it is used whenever the key is set, else SMTP |
+| `RESEND_FROM` | Verified sender on the Resend domain (blank = `SMTP_FROM`) |
+| `APP_ENCRYPTION_KEY` | Encrypts the homeowners' panel codes at rest (≥ 32 random chars; blank = derived from `JWT_SECRET`). Set it explicitly in production and back it up: changing it makes every stored code unreadable |
 | `DOCUSIGN_ENV` | `demo` or `prod` |
 | `DOCUSIGN_INTEGRATION_KEY`, `DOCUSIGN_USER_ID`, `DOCUSIGN_ACCOUNT_ID` | The app, the user it acts as, and the account |
 | `DOCUSIGN_PRIVATE_KEY` / `DOCUSIGN_PRIVATE_KEY_PATH` | RSA key for the JWT grant (keep the file outside the repo folder; `deploy.ps1` resets it) |
@@ -446,13 +455,15 @@ disabled.
    ids/keys to the production account, and grant consent again.
 
 **Stripe**
-1. Set `STRIPE_SECRET_KEY` (test key first) and run
-   `npm run stripe:bootstrap -w server`. It finds or creates the two
-   products, the two monthly CAD prices (by lookup key) and the 13% Ontario
-   HST tax rate (exclusive), and prints the ids. Put the tax rate id in
+1. Set `STRIPE_SECRET_KEY` (test key first) and click *Sync prices to Stripe*
+   in Contracts → Settings → Packages & pricing (CLI alternative:
+   `npm run stripe:bootstrap -w server`). It finds or creates one product and
+   monthly CAD price per configured package (by lookup key) and the HST tax
+   rate (exclusive), and shows the ids. Put the tax rate id in
    `STRIPE_TAX_RATE_ID` (price overrides are optional). It is safe to re-run.
-2. Add a webhook endpoint `${APP_URL}/api/webhooks/stripe` with the same API
-   version as `STRIPE_API_VERSION`, for: `checkout.session.completed`,
+2. Add a webhook endpoint `${APP_URL}/api/webhooks/stripe` on the API version
+   the app uses (`STRIPE_API_VERSION`, or the SDK's `2025-08-27.basil` when
+   blank), for: `checkout.session.completed`,
    `checkout.session.expired`, `customer.subscription.created`,
    `customer.subscription.updated`, `customer.subscription.deleted`,
    `customer.subscription.paused`, `customer.subscription.resumed`,
@@ -472,7 +483,9 @@ disabled.
    `HST_REGISTRATION_NUMBER`.
 7. *Settings → Payments (Stripe) → Test connection* checks the key and the catalog. Checkout is
    blocked (and the boot log warns) whenever Stripe's prices or tax rate
-   differ from `server/src/services/contracts/pricing.js`.
+   differ from the packages and tax rate configured in Contracts → Settings →
+   Packages & pricing (`server/src/services/contracts/pricing.js` holds only
+   the defaults); *Sync prices to Stripe* brings the catalog back in line.
 
 **Backups.** Signed agreements, certificates and the contract history now
 live in MongoDB (`contractdocuments`, `alarmcontracts`, `contractevents`).
@@ -516,7 +529,9 @@ Deployment on a Linux VPS: `docs/vps-deploy-runbook.md`.
   cap, payment-setup nudges (first / repeat / max), welcome packet on
   activation, pay link on signing, code sheet in portal, require-closed-lot.
 - **Clients** (`/contracts/clients`): every homeowner account with status,
-  package, next charge, installation, documents and codes.
+  package, next charge, installation, documents and codes; *Export CSV* is
+  `GET /api/contracts/clients.csv` (same filters as the page: account number,
+  installation, stored documents, codes version, pay link — never a code).
 - **Revenue** (`/contracts/revenue`): MRR / ARR, collected by month,
   outstanding, churn, activations, package mix, upcoming charges, aging,
   payments CSV (`GET /api/contracts/analytics`, `/payments.csv`).

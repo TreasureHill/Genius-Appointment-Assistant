@@ -4,8 +4,10 @@ const express = require('express');
 const cookieParser = require('cookie-parser');
 const mongoose = require('mongoose');
 const { t, group, done } = require('./contractHarness')(__filename);
-const { signPortalToken, PORTAL_COOKIE } = require('../../middleware/portalAuth');
+const { signPortalToken, verifyPortalToken, PORTAL_COOKIE, PASSWORD_REQUIRED, normalizeScope, hasFullScope } = require('../../middleware/portalAuth');
 const PortalUser = require('../../models/PortalUser');
+const AlarmContract = require('../../models/AlarmContract');
+const Setting = require('../../models/Setting');
 const portalRouter = require('../../routes/portal');
 
 // Homeowner portal scoping: the pure helpers behind routes/portal.js, and the
@@ -77,6 +79,38 @@ t('publicContract leaks no provider ids, staff notes or co-buyer contacts', () =
   assert.strictEqual(out.reminders.daysBefore, 5);
   assert.strictEqual(out.nextChargeAt.toISOString(), '2026-12-03T15:00:00.000Z');
   assert.strictEqual(out.packageLabel, 'Smart Monitoring');
+  // words from the snapshot (what they signed), with the configured fallbacks
+  assert.strictEqual(out.taxLabel, 'HST');
+  assert.strictEqual(out.pricing.label, 'Smart Monitoring');
+  assert.strictEqual(out.pricing.taxLabel, 'HST');
+  const renamed = h.publicContract({ ...c, pricing: { ...c.pricing, label: 'Smart (2026 plan)', taxLabel: 'GST' } }, {});
+  assert.strictEqual(renamed.packageLabel, 'Smart (2026 plan)');
+  assert.strictEqual(renamed.taxLabel, 'GST');
+  assert.strictEqual(renamed.pricing.taxLabel, 'GST');
+  // the welcome packet wording switch + the company name (finding 19 of the client review)
+  assert.strictEqual(out.welcomePacketOnActivation, true);
+  assert.strictEqual(out.welcomePacketSentAt, null);
+  assert.strictEqual(out.companyName, 'Apex Surveillance');
+  const off = h.publicContract(
+    { ...c, alarm: { documents: { welcomePacketSentAt: new Date('2026-12-05T15:00:00Z') } } },
+    { setting: { alarm: { sendWelcomePacketOnActivation: false, brand: { companyName: 'Acme Alarms' } } } }
+  );
+  assert.strictEqual(off.welcomePacketOnActivation, false);
+  assert.strictEqual(off.welcomePacketSentAt.toISOString(), '2026-12-05T15:00:00.000Z');
+  assert.strictEqual(off.companyName, 'Acme Alarms');
+});
+t('session scope helpers: anything but pay is full; tokens carry the claim only for pay', () => {
+  assert.strictEqual(normalizeScope('pay'), 'pay');
+  assert.strictEqual(normalizeScope('full'), 'full');
+  assert.strictEqual(normalizeScope(undefined), 'full');
+  assert.strictEqual(normalizeScope('admin'), 'full');
+  assert.strictEqual(hasFullScope({ portalScope: 'pay' }), false);
+  assert.strictEqual(hasFullScope({ portalScope: 'full' }), true);
+  assert.strictEqual(hasFullScope({}), true);
+  assert.strictEqual(verifyPortalToken(signPortalToken(user, { scope: 'pay' })).scope, 'pay');
+  assert.strictEqual(verifyPortalToken(signPortalToken(user)).scope, 'full');
+  assert.strictEqual(verifyPortalToken(signPortalToken(user, { scope: 'bogus' })).scope, 'full');
+  assert.deepStrictEqual(PASSWORD_REQUIRED, { error: 'password_required', message: 'Create a password to open this part of your account' });
 });
 
 group('router (HTTP, no DB)');
@@ -98,10 +132,11 @@ async function stop() {
   await new Promise((r) => server.close(r));
 }
 const cookie = () => `${PORTAL_COOKIE}=${signPortalToken(user)}`;
-async function call(method, path, { body, auth = true } = {}) {
+const payCookie = () => `${PORTAL_COOKIE}=${signPortalToken(user, { scope: 'pay' })}`;
+async function call(method, path, { body, auth = true, scope = 'full' } = {}) {
   const res = await fetch(base + path, {
     method,
-    headers: { 'content-type': 'application/json', ...(auth ? { cookie: cookie() } : {}) },
+    headers: { 'content-type': 'application/json', ...(auth ? { cookie: scope === 'pay' ? payCookie() : cookie() } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   let json = null;
@@ -132,6 +167,61 @@ t("another homeowner's contract is a 404 on every :id route", async () => {
     const r = await call(m, p, { body });
     assert.strictEqual(r.status, 404, `${m} ${p}`);
     assert.strictEqual(r.json.error, 'not_found');
+  }
+});
+t('a pay-link session (scope pay) may see the account and check out; card changes, documents and settings answer 403 password_required', async () => {
+  // The scope gate runs before the ownership lookup, so a foreign id shows
+  // the difference without a database: 403 = refused by scope, 404 = the
+  // route ran and failed ownership.
+  const id = String(other);
+  for (const [m, p, body] of [
+    ['POST', `/contracts/${id}/billing-portal`],
+    ['GET', `/contracts/${id}/documents/agreement_signed`],
+    ['GET', `/contracts/${mine}/documents/agreement_signed`],
+    ['PATCH', `/contracts/${id}/reminders`, { enabled: false }],
+  ]) {
+    const r = await call(m, p, { body, scope: 'pay' });
+    assert.strictEqual(r.status, 403, `${m} ${p}`);
+    assert.deepStrictEqual(r.json, { error: 'password_required', message: 'Create a password to open this part of your account' });
+  }
+  for (const [m, p] of [
+    ['GET', `/contracts/${id}`],
+    ['POST', `/contracts/${id}/checkout`],
+    ['GET', `/contracts/${id}/checkout-status?session_id=cs_test_1`],
+  ]) {
+    const r = await call(m, p, { scope: 'pay' });
+    assert.strictEqual(r.status, 404, `${m} ${p} passes the scope gate`);
+    assert.strictEqual(r.json.error, 'not_found');
+  }
+  // a password session is untouched by the gate
+  for (const [m, p, body] of [
+    ['POST', `/contracts/${id}/billing-portal`],
+    ['GET', `/contracts/${id}/documents/agreement_signed`],
+    ['PATCH', `/contracts/${id}/reminders`, { enabled: false }],
+  ]) {
+    const r = await call(m, p, { body });
+    assert.strictEqual(r.status, 404, `${m} ${p} full scope`);
+  }
+  // logout works for either
+  assert.strictEqual((await call('POST', '/auth/logout', { scope: 'pay' })).status, 200);
+});
+t('GET /me reports the session scope and whether a password exists', async () => {
+  const realGet = Setting.getSingleton;
+  const realFind = AlarmContract.find;
+  Setting.getSingleton = async () => ({ alarm: {}, owner: {} });
+  AlarmContract.find = () => ({ sort: () => ({ lean: async () => [] }) });
+  try {
+    const pay = await call('GET', '/me', { scope: 'pay' });
+    assert.strictEqual(pay.status, 200);
+    assert.strictEqual(pay.json.scope, 'pay');
+    assert.strictEqual(pay.json.hasPassword, false);
+    assert.strictEqual(pay.json.email, 'jane@example.com');
+    const full = await call('GET', '/me');
+    assert.strictEqual(full.json.scope, 'full');
+    assert.strictEqual(full.json.hasPassword, false);
+  } finally {
+    Setting.getSingleton = realGet;
+    AlarmContract.find = realFind;
   }
 });
 t('malformed ids are 404, not 500', async () => {

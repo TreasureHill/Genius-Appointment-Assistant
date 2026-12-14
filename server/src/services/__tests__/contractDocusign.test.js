@@ -875,6 +875,84 @@ t('paper upload on a draft: stores the upload, completes the mirror, runs the ta
   });
 });
 
+t('completion snapshots the price PRINTED on the agreement (frozen priceTable), not today\'s catalog; a legacy contract without a table gets today\'s price', async () => {
+  const pricing = require('../contracts/pricing');
+  const printed = [
+    { package: 'basic', label: 'Basic Monitoring', desc: '', unitCents: 2499, taxBps: 1300, taxCents: 325, totalCents: 2824, taxLabel: 'HST', currency: 'cad' },
+    { package: 'smart', label: 'Smart Monitoring', desc: '', unitCents: 3299, taxBps: 1300, taxCents: 429, totalCents: 3728, taxLabel: 'HST', currency: 'cad' },
+  ];
+  try {
+    // Prices went up in Settings between send and signature.
+    pricing.configure({ packages: [{ key: 'basic', label: 'Basic Monitoring', unitCents: 2999 }, { key: 'smart', label: 'Smart Monitoring', unitCents: 3499 }] });
+    await withStubs(async () => {
+      const rec = flowStubs({ contract: { ...sentContract(), priceTable: printed } });
+      await envelopeSync.applyEnvelopeStatus('env-0001', { actor: 'docusign' });
+      const pkg = rec.updates.find((u) => u.update.$set && u.update.$set.package);
+      assert.strictEqual(pkg.update.$set.package, 'smart');
+      assert.deepStrictEqual(pkg.update.$set.pricing, { unitCents: 3299, taxBps: 1300, taxCents: 429, totalCents: 3728, currency: 'cad', label: 'Smart Monitoring', taxLabel: 'HST' });
+    });
+    await withStubs(async () => {
+      const rec = flowStubs({ contract: sentContract() }); // no table: legacy contract
+      await envelopeSync.applyEnvelopeStatus('env-0001', { actor: 'docusign' });
+      const pkg = rec.updates.find((u) => u.update.$set && u.update.$set.package);
+      assert.deepStrictEqual(pkg.update.$set.pricing, { unitCents: 3499, taxBps: 1300, taxCents: 455, totalCents: 3954, currency: 'cad', label: 'Smart Monitoring', taxLabel: 'HST' });
+    });
+  } finally {
+    pricing.resetToDefaults();
+  }
+});
+
+t('paper upload snapshots the price from the table frozen by the agreement preview staff printed', async () => {
+  const printed = [{ package: 'basic', label: 'Basic Monitoring', desc: '', unitCents: 2199, taxBps: 1300, taxCents: 286, totalCents: 2485, taxLabel: 'HST', currency: 'cad' }];
+  await withStubs(async () => {
+    const draft = { ...sentContract(), status: 'draft', signingMode: 'remote', envelope: { status: null }, priceTable: printed };
+    const rec = flowStubs({ contract: draft });
+    stub(AlarmContract, 'findOneAndUpdate', (filter, update) => {
+      rec.updates.push({ filter, update, op: 'findOneAndUpdate' });
+      return q({ ...draft, signingMode: 'paper', package: 'basic', envelope: { status: 'completed' } });
+    });
+    let reads = 0;
+    stub(AlarmContract, 'findById', () => {
+      reads += 1;
+      return q(reads === 1 ? draft : { ...draft, signingMode: 'paper', status: 'awaiting_payment', package: 'basic', envelope: { status: 'completed' } });
+    });
+    await envelopeSync.completeManualSigned(draft, { pdfBuffer: Buffer.from('%PDF-1.4 paper'), package: 'basic', signedAt: '2026-10-20', actor: 'mariyam' });
+    const upd = rec.updates.find((u) => u.update.$set && u.update.$set.signingMode === 'paper');
+    assert.deepStrictEqual(upd.update.$set.pricing, { unitCents: 2199, taxBps: 1300, taxCents: 286, totalCents: 2485, currency: 'cad', label: 'Basic Monitoring', taxLabel: 'HST' });
+  });
+});
+
+t('send freezes the printed price table on the draft (compare-and-set on status draft) before the envelope is recorded', async () => {
+  const agreementPdf = require('../contracts/agreementPdf');
+  const draft = {
+    ...sentContract(),
+    status: 'draft',
+    signingMode: 'remote',
+    envelope: { status: null },
+    property: { projectName: 'SERENO BUILDING CORP', lotNumber: '0006' },
+    purchasers: [P('Esmat Shafiee', 'esmat@example.com')],
+  };
+  await withStubs(async () => {
+    const rec = flowStubs({ contract: draft });
+    stub(AlarmContract, 'findById', () => q(draft));
+    stub(env.docusign, 'dispatchable', true);
+    stub(Setting, 'getSingleton', async () => ({ alarm: { termsVersion: '2026-11' } }));
+    stub(agreementPdf._deps, 'dbReady', () => true);
+    stub(docusign, 'createEnvelope', async () => ({ envelopeId: 'env-new', status: 'sent', statusDateTime: '2026-11-01T14:00:00Z' }));
+    await envelopeSync.sendContract('c1', { user: 'mariyam' });
+    const freeze = rec.updates.find((u) => u.update.$set && u.update.$set.priceTable);
+    assert.ok(freeze, 'price table frozen');
+    assert.deepStrictEqual(freeze.filter, { _id: 'c1', status: 'draft' });
+    assert.deepStrictEqual(freeze.update.$set.priceTable.map((r) => [r.package, r.unitCents, r.taxCents, r.totalCents, r.taxLabel]), [
+      ['basic', 2499, 325, 2824, 'HST'],
+      ['smart', 3299, 429, 3728, 'HST'],
+    ]);
+    assert.ok(freeze.update.$set.priceTableAt instanceof Date);
+    const mirror = rec.updates.find((u) => u.update.$set && u.update.$set['envelope.id'] === 'env-new');
+    assert.ok(rec.updates.indexOf(freeze) < rec.updates.indexOf(mirror), 'frozen before the envelope is recorded');
+  });
+});
+
 t('send refuses non-drafts and an unconfigured DocuSign', async () => {
   await withStubs(async () => {
     stub(AlarmContract, 'findById', () => q({ ...sentContract(), signingMode: 'remote' }));

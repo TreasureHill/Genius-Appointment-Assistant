@@ -6,7 +6,7 @@ const ContractEvent = require('../../models/ContractEvent');
 const { contractError } = require('./errors');
 const { requireStripe, assertCatalog } = require('./stripeClient');
 const { assertCan, mapStripeSubStatus, LIVE_BILLING_STATUSES } = require('./status');
-const { PACKAGES, isValidPackage, fmtCad } = require('./pricing');
+const { PACKAGES, isValidPackage, fmtCad, formatTaxRate, getPackage, getTax, getCurrency, labelsFor } = require('./pricing');
 const { logContractEvent } = require('./eventLogger');
 
 // Stripe billing for monitoring contracts: hosted Checkout, Billing Portal,
@@ -26,6 +26,15 @@ const { logContractEvent } = require('./eventLogger');
 //  - emails go through emails.sendContractEmail (receipt / payment_failed /
 //    canceled / admin_alert) behind the ContractPayment receiptEmail /
 //    failureEmail claims
+//  - CHECKOUT CHARGES THE SIGNED SNAPSHOT (contract.pricing), never the
+//    catalog of the day: buildCheckoutSessionParams compares the snapshot
+//    with the configured package + tax (checkoutPriceMode). Same price → the
+//    catalog price id (the gate already proved Stripe matches it); a
+//    different unit price → an inline price_data at the signed amount on the
+//    same Stripe product; a different TAX rate → invalid_state (409) plus one
+//    admin alert, because no line item can honour a tax rate the signed
+//    agreement did not state. The after-the-fact amountMismatch alert on
+//    invoices stays as the belt to this suspender.
 
 // emails.js / portal code may grow a dependency on this module; require it
 // lazily so a cycle can never hand us a half-initialised export object.
@@ -320,9 +329,26 @@ async function createCheckoutForContract(contract, portalUser) {
   }
 
   const { prices, taxRateId } = await assertCatalog({ package: c.package });
+  // The configured package + tax (what the gate just checked Stripe against)
+  // versus the signed snapshot — see checkoutPriceMode.
+  const catalog = catalogFor(c.package);
+  let mode;
+  try {
+    mode = checkoutPriceMode(c, catalog);
+  } catch (err) {
+    if (err && err.code === 'invalid_state' && err.taxChanged) await alertTaxChanged(c, err.taxChanged);
+    throw err;
+  }
+  if (mode === 'snapshot') {
+    // One extra call: the inline price must hang off the package's Stripe
+    // product so the subscription still reads as that package in Stripe.
+    const price = await s.prices.retrieve(prices[c.package]);
+    catalog.productId = idOf(price && price.product) || '';
+    await noteSnapshotPricing(c, catalog);
+  }
   const customerId = await ensureCustomer(s, c);
   const nowMs = Date.now();
-  const params = buildCheckoutSessionParams({ contract: c, customerId, priceId: prices[c.package], taxRateId, nowMs });
+  const params = buildCheckoutSessionParams({ contract: c, customerId, priceId: prices[c.package], taxRateId, nowMs, catalog });
   // Same minute + same params → Stripe returns the same session (double click).
   const session = await s.checkout.sessions.create(params, {
     idempotencyKey: `checkout-${c._id}-${Math.floor(nowMs / 60000)}`,
@@ -338,10 +364,61 @@ async function createCheckoutForContract(contract, portalUser) {
     type: 'checkout_started',
     actor: 'homeowner',
     actorName: portalUser.email || '',
-    message: `Checkout opened for ${PACKAGES[c.package].label}`,
-    meta: { sessionId: session.id },
+    message: `Checkout opened for ${labelsFor(c).packageLabel || PACKAGES[c.package].label}`,
+    meta: { sessionId: session.id, pricedFrom: mode },
   });
   return { url: session.url, sessionId: session.id, reused: false };
+}
+
+// The configured side of the snapshot comparison for one package (today's
+// unit price and tax, i.e. what the Stripe catalog gate enforces).
+function catalogFor(pkgKey) {
+  const pkg = getPackage(pkgKey) || {};
+  const tax = getTax();
+  return { unitCents: pkg.unitCents, taxBps: tax.taxBps, taxLabel: tax.taxLabel, currency: getCurrency(), productId: '' };
+}
+
+// Once per (contract, new rate): history line + admin alert email. Staff
+// must either re-paper the agreement or put the tax setting back.
+async function alertTaxChanged(c, { from, to }) {
+  const meta = { kind: 'tax_changed', fromTaxBps: from, toTaxBps: to };
+  if (await ContractEvent.exists({ contract: c._id, type: 'alert', 'meta.kind': 'tax_changed', 'meta.toTaxBps': to })) return;
+  const line = `the agreement states ${formatTaxRate(from)} ${labelsFor(c).taxLabel}, the tax setting is now ${formatTaxRate(to)} ${getTax().taxLabel}`;
+  await logContractEvent({
+    contract: c,
+    type: 'alert',
+    actor: 'system',
+    message: `Checkout refused: the tax rate changed since this agreement was signed (${line}). Update the agreement or the tax setting before taking payment.`,
+    meta,
+  });
+  try {
+    await emails().sendAdminAlert({
+      contract: c,
+      alertKind: 'tax_changed',
+      title: `${c.number}: payment blocked, the tax rate changed since signing`,
+      lines: [
+        `The homeowner tried to set up payment, but ${line}.`,
+        'Stripe cannot charge a tax rate the signed agreement does not state. Either regenerate and re-sign the agreement at the new rate, or restore the previous rate under Monitoring → Settings → Packages & pricing.',
+      ],
+    });
+  } catch (err) {
+    console.warn('[contracts] tax-change alert email failed', String(c._id), err.message);
+  }
+}
+
+// Once per (contract, catalog price): a history line saying why the Stripe
+// subscription carries an inline price instead of the catalog one.
+async function noteSnapshotPricing(c, catalog) {
+  const signed = Number(c.pricing && c.pricing.unitCents);
+  const filter = { contract: c._id, type: 'note', 'meta.kind': 'snapshot_price', 'meta.catalogUnitCents': catalog.unitCents };
+  if (await ContractEvent.exists(filter)) return;
+  await logContractEvent({
+    contract: c,
+    type: 'note',
+    actor: 'system',
+    message: `Checkout priced at the signed ${fmtCad(signed)}/month; the ${labelsFor(c).packageLabel} package is ${fmtCad(catalog.unitCents)}/month in Settings today`,
+    meta: { kind: 'snapshot_price', signedUnitCents: signed, catalogUnitCents: catalog.unitCents },
+  });
 }
 
 // The Billing Portal configuration every session is pinned to. Relying on the
@@ -1161,27 +1238,80 @@ function checkoutUrls(contractId) {
 }
 
 /**
+ * Pure: how a Checkout for `contract` must be priced, given the configured
+ * package + tax (`catalog` = { unitCents, taxBps }; omitted = no comparison).
+ *   'catalog'  no snapshot, or the snapshot equals the catalog → the catalog price id
+ *   'snapshot' the unit price differs → an inline price at the signed amount
+ * @throws invalid_state (err.taxChanged = {from, to} in basis points) when the
+ *   TAX RATE differs from the signed agreement: the homeowner agreed to one
+ *   rate and the tax line of a Stripe invoice cannot honour another.
+ */
+function checkoutPriceMode(contract, catalog) {
+  const snap = (contract && contract.pricing) || {};
+  if (!catalog || snap.unitCents == null || catalog.unitCents == null) return 'catalog';
+  const from = snap.taxBps == null ? Number(catalog.taxBps) : Number(snap.taxBps);
+  const to = Number(catalog.taxBps);
+  if (from !== to) {
+    throw contractError(
+      'invalid_state',
+      `The tax rate changed since this agreement was signed (${formatTaxRate(from)} → ${formatTaxRate(to)}); update the agreement or the tax setting before taking payment`,
+      { taxChanged: { from, to } }
+    );
+  }
+  return Number(snap.unitCents) === Number(catalog.unitCents) ? 'catalog' : 'snapshot';
+}
+
+/**
  * Checkout Session params (pure). Always `customer`, never `customer_email`, so
  * every session of a contract hangs off one customer and the
  * double-subscription guard can key on it. The price comes from the stored
- * package, never from the request.
+ * package, never from the request — and from the stored SNAPSHOT when
+ * `catalog` ({ unitCents, taxBps, productId, currency }) says the configured
+ * price moved since signing (checkoutPriceMode): then the line item is an
+ * inline price_data at contract.pricing.unitCents on the package's product.
+ * @throws invalid_state (tax changed) | stripe_catalog_mismatch (snapshot price needed but no product id)
  */
-function buildCheckoutSessionParams({ contract, customerId, priceId, taxRateId, nowMs = Date.now() }) {
+function buildCheckoutSessionParams({ contract, customerId, priceId, taxRateId, nowMs = Date.now(), catalog = null }) {
   const id = String(contract._id);
   const pkg = PACKAGES[contract.package];
+  const snap = contract.pricing || {};
+  const mode = checkoutPriceMode(contract, catalog);
   // Derived from the minute bucket so a same-minute retry sends identical
   // params (the idempotency key is per minute too).
   const expiresAt = (Math.floor(nowMs / 60000) + 1) * 60 + SESSION_TTL_S;
   const meta = { contractId: id, contractNumber: contract.number || '', package: contract.package };
+  let lineItem;
+  if (mode === 'snapshot') {
+    if (!catalog.productId) {
+      throw contractError('stripe_catalog_mismatch', 'Online payment is temporarily unavailable (the Stripe product for this package could not be resolved)', {
+        problems: [`${(pkg && pkg.label) || contract.package}: the catalog price has no product to attach the signed price to`],
+      });
+    }
+    meta.pricedFrom = 'snapshot';
+    meta.signedUnitCents = String(snap.unitCents);
+    lineItem = {
+      price_data: {
+        currency: String(snap.currency || catalog.currency || 'cad').toLowerCase(),
+        product: catalog.productId,
+        unit_amount: Number(snap.unitCents),
+        recurring: { interval: 'month' },
+        tax_behavior: 'exclusive',
+      },
+      quantity: 1,
+      tax_rates: [taxRateId],
+    };
+  } else {
+    lineItem = { price: priceId, quantity: 1, tax_rates: [taxRateId] };
+  }
   return {
     mode: 'subscription',
     customer: customerId,
     client_reference_id: id,
     metadata: meta,
-    line_items: [{ price: priceId, quantity: 1, tax_rates: [taxRateId] }],
+    line_items: [lineItem],
     subscription_data: {
       metadata: meta,
-      description: `Genius Alarm Monitoring – ${pkg ? pkg.label : contract.package} – ${contract.number || id}`,
+      description: `Genius Alarm Monitoring – ${(snap.label || '').trim() || (pkg ? pkg.label : contract.package)} – ${contract.number || id}`,
     },
     expires_at: expiresAt,
     ...checkoutUrls(id),
@@ -1402,6 +1532,8 @@ module.exports = {
   retryPendingEmails,
   checkoutUrls,
   buildCheckoutSessionParams,
+  checkoutPriceMode,
+  catalogFor,
   subscriptionFields,
   isAmountMismatch,
   computeAggregates,

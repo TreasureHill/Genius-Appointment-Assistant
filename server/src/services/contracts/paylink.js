@@ -17,10 +17,17 @@ const { contractError } = require('./errors');
 //   verify = aud / iss / exp, the PortalUser exists and is not disabled, the
 //            contract is one of theirs, and the tokenVersion matches. The one
 //            tolerated difference: a link issued BEFORE the user had any
-//            password stays valid across that first password set (tokenVersion
-//            +1), so clicking "create your password" first does not kill the
-//            payment button in the same welcome email. Any further bump (a
-//            password reset) revokes every outstanding link.
+//            password stays valid across the password set made with the
+//            INVITE link (tokenVersion +1 and PortalUser.passwordSetVia ===
+//            'invite', written by portalTokens.consumeToken), so clicking
+//            "create your password" first does not kill the payment button in
+//            the same welcome email. A password set through "Forgot password"
+//            (passwordSetVia 'reset') is the homeowner locking the account
+//            down, so it revokes every outstanding link at once — as does any
+//            further bump.
+//   session = POST /auth/paylink starts a PAY-scoped portal session
+//            (middleware/portalAuth): checkout and its status only, no billing
+//            portal, documents or settings until a password exists.
 //
 // emails.payUrl(contractId) stays the password-protected pay page; this
 // module's payNowUrl is the magic one. Tokens are never logged or stored:
@@ -124,14 +131,17 @@ async function verifyPayLink(token) {
   }
   if (!user || user.disabled) throw invalid();
   const current = Number(user.tokenVersion) || 0;
-  // The single tolerated bump: the first password set after this link went out.
-  const firstPasswordSet =
+  // The single tolerated bump: the password set with the INVITE link after
+  // this pay link went out (the two links of one welcome email). A reset is
+  // never tolerated — see the header.
+  const invitePasswordSet =
     claims.pw === 0 &&
     current === claims.tv + 1 &&
+    user.passwordSetVia === 'invite' &&
     Boolean(user.passwordHash) &&
     user.passwordSetAt &&
     new Date(user.passwordSetAt).getTime() >= claims.iat * 1000 - 1000;
-  if (current !== claims.tv && !firstPasswordSet) throw invalid('This payment link was replaced. Please log in to continue.');
+  if (current !== claims.tv && !invitePasswordSet) throw invalid('This payment link was replaced. Please log in to continue.');
   if (!(user.contracts || []).some((c) => idStr(c) === claims.cid)) throw invalid();
   return { userId: String(user._id), contractId: claims.cid, tokenVersion: current, user };
 }

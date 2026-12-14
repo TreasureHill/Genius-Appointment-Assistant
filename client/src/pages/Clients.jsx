@@ -22,9 +22,23 @@ import '../components/contracts/ct-monitoring.css';
 // after 60 s) and an actions menu (Open · Send pay link · Send welcome
 // packet). Tile numbers come from the server's `summary` over the whole
 // filter; the loaded page is only a fallback for an older server.
+//
+// Layout: above 700 px the list is the wide table (sortable headers, inside
+// a sideways-scrolling card); below it every client is a stacked card with
+// the same cells (ClientCard) and a sort select in the toolbar, so a phone
+// never has to scroll the table sideways to reach Documents or Actions.
+//
+// Export: GET /api/contracts/clients.csv takes the list's filters (status,
+// project, q, installation, docs, sort) and carries the client columns
+// (account, installation, documents, codes version). A server without it
+// (404) gets the contracts CSV from /export.csv instead, with a note: that
+// file has none of those columns and knows only status / project / search.
 
 const PAGE_SIZE = 50;
 const REVEAL_SECONDS = 60;
+// Below this width the list renders as cards (matches the CSS breakpoints
+// in ct-monitoring.css / styles.css).
+const NARROW_QUERY = '(max-width: 700px)';
 
 // Same status codes as the Contracts page, limited to the post-signature
 // lifecycle (a client exists once the agreement is signed).
@@ -57,16 +71,109 @@ const DOC_KINDS = [
 ];
 // Signed statuses (a client): the server's default list for GET /clients
 // (analytics.DEFAULT_CLIENT_STATUSES). Sent explicitly to the contracts CSV
-// export, which otherwise exports drafts and unsigned agreements too.
+// fallback export, which otherwise exports drafts and unsigned agreements too.
 const CLIENT_STATUSES = 'awaiting_payment,active,past_due,unpaid,canceled';
 const LIVE_STATUSES = ['awaiting_payment', 'active', 'past_due', 'unpaid'];
-// Statuses with a Stripe subscription (server BILLING_LIVE): the documents
-// tile counts these only, since the welcome packet is generated on activation.
+// Statuses with a Stripe subscription (server BILLING_LIVE): the "Documents
+// missing" tile counts these only (the server's summary.documentsMissing does
+// the same), since the welcome packet is generated when the first payment
+// lands. Its label, hint, title and filter all say so, because a client still
+// awaiting payment can show Generate slots in the list without being counted.
 const BILLING_LIVE = ['active', 'past_due', 'unpaid'];
 // Filters a tile replaces (so a tile always shows exactly what it counts).
 const TILE_KEYS = ['status', 'installation', 'docs', 'page'];
+// The list's filter keys, in the order they are sent (list and CSV alike).
+const LIST_KEYS = ['status', 'project', 'q', 'installation', 'docs', 'sort'];
+// Sort choices in card mode (the table has SortTh headers for the same keys;
+// '' = the server default, newest first).
+const SORT_OPTIONS = [
+  ['', 'Sort: newest first'],
+  ['lot', 'Property ↑'],
+  ['-lot', 'Property ↓'],
+  ['package', 'Package ↑'],
+  ['-package', 'Package ↓'],
+  ['status', 'Status ↑'],
+  ['-status', 'Status ↓'],
+  ['nextCharge', 'Next charge ↑'],
+  ['-nextCharge', 'Next charge ↓'],
+];
 
 const stop = (e) => e.stopPropagation();
+
+// Query string for GET /api/contracts/clients.csv: exactly the list's filters
+// (pure). The clients CSV applies the same default statuses as the list.
+export function clientsCsvQuery(f) {
+  const p = new URLSearchParams();
+  for (const k of LIST_KEYS) if (f && f[k]) p.set(k, f[k]);
+  return p;
+}
+// Query string for the contracts CSV (/export.csv), the fallback for a server
+// without the clients CSV (pure). That export knows status / project / search
+// / sort only and has no default status filter, so the signed statuses are
+// sent unless a chip is chosen. `ignored` names the list filters it cannot
+// apply, for the note shown with the download.
+export function contractsCsvQuery(f) {
+  const p = new URLSearchParams();
+  for (const k of ['status', 'project', 'q', 'sort']) if (f && f[k]) p.set(k, f[k]);
+  if (!p.get('status')) p.set('status', CLIENT_STATUSES);
+  const ignored = [];
+  if (f && f.installation) ignored.push('installation');
+  if (f && f.docs) ignored.push('documents');
+  return { params: p, ignored };
+}
+// The note shown when the contracts CSV stood in for the clients CSV (pure).
+export function csvFallbackNote(ignored = []) {
+  const base = 'This server has no clients CSV yet, so the contracts CSV was downloaded instead: it has no account number, installation, document or codes columns';
+  if (!ignored.length) return `${base}.`;
+  return `${base}, and the ${ignored.join(' and ')} filter${ignored.length > 1 ? 's were' : ' was'} not applied.`;
+}
+
+// downloadFile (download.js) throws on any error without the HTTP status;
+// the export needs the status to tell "no such endpoint" (older server, fall
+// back) from a real failure, so this variant answers { ok, status, error }
+// and otherwise saves the file the same way.
+async function fetchDownload(url, fallbackName) {
+  const res = await api.raw(url);
+  if (!res.ok) {
+    let error = res.statusText;
+    try {
+      const data = await res.json();
+      error = data.error || data.message || error;
+    } catch {
+      /* not json */
+    }
+    return { ok: false, status: res.status, error: error || 'Download failed' };
+  }
+  const m = /filename="?([^";]+)"?/i.exec(res.headers.get('content-disposition') || '');
+  const href = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = href;
+  a.download = (m && m[1]) || fallbackName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
+  return { ok: true, status: res.status, error: '' };
+}
+
+// true while the viewport matches `query` (false where matchMedia is missing).
+function useMediaQuery(query) {
+  const supported = typeof window !== 'undefined' && typeof window.matchMedia === 'function';
+  const [matches, setMatches] = useState(() => (supported ? window.matchMedia(query).matches : false));
+  useEffect(() => {
+    if (!supported) return undefined;
+    const mq = window.matchMedia(query);
+    const onChange = (e) => setMatches(e.matches);
+    setMatches(mq.matches);
+    if (mq.addEventListener) mq.addEventListener('change', onChange);
+    else mq.addListener(onChange);
+    return () => {
+      if (mq.removeEventListener) mq.removeEventListener('change', onChange);
+      else mq.removeListener(onChange);
+    };
+  }, [query, supported]);
+  return matches;
+}
 
 function homeowners(r) {
   return (r.purchasers || []).filter((p) => p && (p.name || p.email));
@@ -247,18 +354,32 @@ function RowMenu({ row, busy, onAction }) {
         items[next].focus();
       }
     }
-    const close = () => setOpen(false);
+    // Scroll or resize: the fixed-position menu would detach from its
+    // button, so close — but only when the button really moved. Scroll
+    // events are delivered asynchronously, so the scroll that brought an
+    // off-screen button into view just before the tap (a phone, or an
+    // automated click) can arrive after the menu opened; the button is then
+    // still where it was measured, and the menu must not flash shut.
+    const onMove = () => {
+      const b = btnRef.current;
+      const a = anchorRef.current;
+      if (b && a) {
+        const r = b.getBoundingClientRect();
+        if (Math.abs(r.top - a.top) < 1 && Math.abs(r.left - a.left) < 1) return;
+      }
+      setOpen(false);
+    };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
-    window.addEventListener('resize', close);
-    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', onMove);
+    window.addEventListener('scroll', onMove, true);
     const first = popRef.current && popRef.current.querySelector('[role="menuitem"]:not(:disabled)');
-    if (first) first.focus({ preventScroll: true }); // a focus scroll would close the menu
+    if (first) first.focus({ preventScroll: true }); // a focus scroll would move the button and close the menu
     return () => {
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
-      window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', onMove);
+      window.removeEventListener('scroll', onMove, true);
     };
   }, [open]);
 
@@ -582,6 +703,269 @@ export function RevealCodesModal({ row, onClose }) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// One client, as a table row (wide) or a stacked card (narrow). The cells
+// are shared so both layouts show exactly the same data and controls.
+// `busy` is the page's busy key; `onOpen` navigates to the contract.
+// ---------------------------------------------------------------------------
+function rowFacts(r) {
+  const a = r.alarm || {};
+  return {
+    a,
+    im: INSTALL_META[a.installationStatus] || INSTALL_META.pending,
+    address: (r.property && r.property.address) || r.address || '',
+    lotNumber: (r.lot && r.lot.lotNumber) || (r.property && r.property.lotNumber) || '',
+    emails: homeowners(r).filter((p) => p.email),
+    codesVersion: Number(r.codesVersion || (a.codesVersion != null ? a.codesVersion : 0)) || 0,
+  };
+}
+
+function ProjectLotLine({ r, lotNumber }) {
+  const name = (r.project && r.project.name) || '';
+  return (
+    <div className="ct-cell-sub">
+      {name}
+      {name && lotNumber ? ' · ' : ''}
+      {r.lot && r.lot._id ? (
+        <Link to={`/lots/${r.lot._id}`} onClick={stop}>
+          Lot {r.lot.lotNumber}
+        </Link>
+      ) : lotNumber ? (
+        `Lot ${lotNumber}`
+      ) : (
+        ''
+      )}
+    </div>
+  );
+}
+
+function AccountCell({ a, im }) {
+  return (
+    <>
+      {a.accountNumber ? <span className="ct-mono ct-account">{a.accountNumber}</span> : <span className="muted">not assigned</span>}
+      <div style={{ marginTop: 3 }}>
+        <span className={`badge ${im.badge}`}>{im.label}</span>
+      </div>
+      {a.installedOn && <div className="ct-cell-sub">since {fmtDay(a.installedOn)}</div>}
+    </>
+  );
+}
+
+function PackageCell({ r }) {
+  return (
+    <>
+      {packageLabel(r) || <span className="muted">—</span>}
+      {r.totalCents != null && <div className="ct-cell-sub nowrap">{fmtMoney(r.totalCents)}/mo incl. tax</div>}
+    </>
+  );
+}
+
+function StatusCell({ r }) {
+  return (
+    <>
+      <ContractStatusBadge status={r.status} />
+      {r.needsAttention && (
+        <div>
+          <span className="badge err" style={{ marginTop: 3 }}>
+            {String(r.needsAttention).replace(/_/g, ' ')}
+          </span>
+        </div>
+      )}
+      {r.cancelAtPeriodEnd && <div className="ct-cell-sub">ends at period end</div>}
+    </>
+  );
+}
+
+function NextChargeCell({ r, tz }) {
+  return r.nextChargeAt ? fmtDayIn(r.nextChargeAt, tz) : <span className="muted">{r.status === 'awaiting_payment' ? 'after setup' : '—'}</span>;
+}
+
+// The four document slots: download (stored), Generate (not stored yet but
+// can be) or not available.
+function DocSlots({ r, tz, busy, onDownload, onGenerate }) {
+  return (
+    <div className="ct-docs">
+      {DOC_KINDS.map((k) => {
+        const doc = docOf(r, k.key);
+        if (doc) {
+          const key = `doc-${r._id}-${k.key}`;
+          return (
+            <button
+              key={k.key}
+              type="button"
+              className="ct-doc"
+              title={`${k.label}${doc.createdAt ? ` · stored ${fmtDayIn(doc.createdAt, tz)}` : ''} · download`}
+              aria-label={`Download ${k.label.toLowerCase()} for ${r.number}`}
+              disabled={busy === key}
+              onClick={() => onDownload(r, k, doc)}
+            >
+              <MonIcon name={k.icon} />
+            </button>
+          );
+        }
+        if (k.generate) {
+          const key = `gen-${r._id}-${k.key}`;
+          return (
+            <button
+              key={k.key}
+              type="button"
+              className="ct-doc is-generate"
+              title={`${k.label} not generated yet — generate and store it`}
+              aria-label={`Generate ${k.label.toLowerCase()} for ${r.number}`}
+              disabled={busy === key}
+              onClick={() => onGenerate(r, k)}
+            >
+              <MonIcon name={k.icon} />
+              <span>{busy === key ? 'Generating…' : 'Generate'}</span>
+            </button>
+          );
+        }
+        return (
+          <span key={k.key} className="ct-doc is-missing" title={`${k.label}: not available`} role="img" aria-label={`${k.label} not available`}>
+            <MonIcon name={k.icon} />
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+function CodesCell({ r, codesVersion, onReveal }) {
+  if (!(codesVersion > 0)) {
+    return (
+      <span className="muted" style={{ fontSize: 12 }}>
+        not generated
+      </span>
+    );
+  }
+  return (
+    <div className="ct-codes">
+      <button type="button" className="secondary ct-iconbtn" onClick={() => onReveal(r)} title="Open the alarm codes for this client (revealing them is recorded in the contract history)">
+        <MonIcon name="eye" /> Reveal
+      </button>
+      <span className="ct-version" title="Codes version">
+        v{codesVersion}
+      </span>
+    </div>
+  );
+}
+
+function ClientRow({ r, tz, busy, onDownload, onGenerate, onReveal, onAction, onOpen }) {
+  const { a, im, address, lotNumber, emails, codesVersion } = rowFacts(r);
+  return (
+    <tr onClick={() => onOpen(r)} style={{ cursor: 'pointer' }}>
+      <td style={{ maxWidth: 240 }}>
+        <Link to={`/contracts/${r._id}`} onClick={stop} style={{ fontWeight: 600 }}>
+          {homeownerNames(r)}
+        </Link>
+        {emails.map((p) => (
+          <div key={p.email} className="ct-cell-sub ct-ellipsis" title={p.email}>
+            {p.email}
+          </div>
+        ))}
+        <div className="ct-cell-sub">{r.number}</div>
+      </td>
+      <td style={{ maxWidth: 240 }}>
+        {address ? (
+          <div className="ct-ellipsis" title={address}>
+            {address}
+          </div>
+        ) : (
+          <span className="muted">—</span>
+        )}
+        <ProjectLotLine r={r} lotNumber={lotNumber} />
+      </td>
+      <td className="nowrap">
+        <AccountCell a={a} im={im} />
+      </td>
+      <td>
+        <PackageCell r={r} />
+      </td>
+      <td>
+        <StatusCell r={r} />
+      </td>
+      <td className="nowrap">
+        <NextChargeCell r={r} tz={tz} />
+      </td>
+      <td onClick={stop}>
+        <DocSlots r={r} tz={tz} busy={busy} onDownload={onDownload} onGenerate={onGenerate} />
+      </td>
+      <td onClick={stop}>
+        <CodesCell r={r} codesVersion={codesVersion} onReveal={onReveal} />
+      </td>
+      <td onClick={stop} className="nowrap">
+        <RowMenu row={r} busy={busy.endsWith(`-${r._id}`) ? busy : ''} onAction={onAction} />
+      </td>
+    </tr>
+  );
+}
+
+// Narrow layout (below NARROW_QUERY): the same client as a stacked card.
+// Text wraps instead of truncating (a phone has no hover tooltips) and the
+// controls get their own rows, so nothing needs a sideways scroll.
+function ClientCard({ r, tz, busy, onDownload, onGenerate, onReveal, onAction, onOpen }) {
+  const { a, im, address, lotNumber, emails, codesVersion } = rowFacts(r);
+  return (
+    <article className="ct-client-card" onClick={() => onOpen(r)} aria-label={`${homeownerNames(r)} · ${r.number}`}>
+      <div className="ct-client-card-head">
+        <div className="ct-client-card-who">
+          <Link to={`/contracts/${r._id}`} onClick={stop}>
+            {homeownerNames(r)}
+          </Link>
+          {emails.map((p) => (
+            <div key={p.email} className="ct-cell-sub ct-wrap">
+              {p.email}
+            </div>
+          ))}
+          <div className="ct-cell-sub">{r.number}</div>
+        </div>
+        <div className="ct-client-card-status">
+          <StatusCell r={r} />
+        </div>
+      </div>
+      <div className="ct-client-card-prop">
+        {address || <span className="muted">No address</span>}
+        <ProjectLotLine r={r} lotNumber={lotNumber} />
+      </div>
+      <dl className="ct-client-card-grid">
+        <div>
+          <dt>Account</dt>
+          <dd>
+            <AccountCell a={a} im={im} />
+          </dd>
+        </div>
+        <div>
+          <dt>Package</dt>
+          <dd>
+            <PackageCell r={r} />
+          </dd>
+        </div>
+        <div>
+          <dt>Next charge</dt>
+          <dd>
+            <NextChargeCell r={r} tz={tz} />
+          </dd>
+        </div>
+        <div onClick={stop}>
+          <dt>Codes</dt>
+          <dd>
+            <CodesCell r={r} codesVersion={codesVersion} onReveal={onReveal} />
+          </dd>
+        </div>
+      </dl>
+      <div className="ct-client-card-docs" onClick={stop}>
+        <div className="ct-client-card-dt" title="Signed agreement · signing certificate · code sheet · welcome packet">
+          Documents
+        </div>
+        <DocSlots r={r} tz={tz} busy={busy} onDownload={onDownload} onGenerate={onGenerate} />
+      </div>
+      <div className="ct-client-card-actions" onClick={stop}>
+        <RowMenu row={r} busy={busy.endsWith(`-${r._id}`) ? busy : ''} onAction={onAction} />
+      </div>
+    </article>
+  );
+}
+
 export default function Clients() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -633,18 +1017,9 @@ export default function Clients() {
     setParams(isSame ? clear : { ...clear, ...patch });
   }
 
-  const listQs = useMemo(() => {
-    const p = new URLSearchParams();
-    for (const k of ['status', 'project', 'q', 'installation', 'docs', 'sort']) if (f[k]) p.set(k, f[k]);
-    return p;
-  }, [f]);
+  const listQs = useMemo(() => clientsCsvQuery(f), [f]);
   const hasFilters = Boolean(f.status || f.q || f.installation || f.docs || f.project);
-  // The contracts CSV export knows status / project / search / sort only.
-  const exportBlocked = f.installation
-    ? 'The CSV export cannot filter by installation yet — clear that filter to export.'
-    : f.docs
-      ? 'The CSV export cannot filter by documents yet — clear the Documents missing tile to export.'
-      : '';
+  const narrow = useMediaQuery(NARROW_QUERY);
 
   useEffect(() => {
     api
@@ -735,17 +1110,21 @@ export default function Clients() {
   const generate = (r, kind) =>
     run(`gen-${r._id}-${kind.key}`, () => api.post(`/api/contracts/${r._id}/documents/generate`, { kind: kind.generate, store: true }), `${kind.label} generated and stored for ${r.number}.`);
 
-  // The contracts CSV (every page of the table). The export has no default
-  // status filter of its own, so the signed statuses are sent unless a chip
-  // is chosen; otherwise drafts and unsigned agreements would be exported.
+  // The clients CSV: the list's filters, every page. A 404 means the server
+  // predates GET /clients.csv (its /:id route answers not_found for the
+  // path), so the contracts CSV is downloaded instead and a note says what
+  // that file lacks. Any other failure is shown as is.
   async function exportCsv() {
-    if (exportBlocked) return;
     setExporting(true);
     setMsg(null);
     try {
-      const p = new URLSearchParams(listQs);
-      if (!f.status) p.set('status', CLIENT_STATUSES);
-      await downloadFile(`/api/contracts/export.csv?${p.toString()}`, 'monitoring-clients.csv');
+      const r = await fetchDownload(`/api/contracts/clients.csv?${clientsCsvQuery(f).toString()}`, 'monitoring-clients.csv');
+      if (r.ok) return;
+      if (r.status !== 404) throw new Error(r.error);
+      const { params, ignored } = contractsCsvQuery(f);
+      const legacy = await fetchDownload(`/api/contracts/export.csv?${params.toString()}`, 'monitoring-contracts.csv');
+      if (!legacy.ok) throw new Error(legacy.error);
+      setMsg({ kind: 'warn', text: csvFallbackNote(ignored) });
     } catch (e) {
       setMsg({ kind: 'err', text: errText(e) });
     } finally {
@@ -816,6 +1195,23 @@ export default function Clients() {
   const projectOptions = projects.map((p) => ({ value: p._id, label: p.name }));
   const selectedProjects = f.project ? f.project.split(',') : [];
   const unavailable = listErr && apiUnavailable(listErr);
+  // Both layouts render the same rows with the same handlers.
+  const rowProps = { tz, busy, onDownload: download, onGenerate: generate, onReveal: setReveal, onAction: onRowAction, onOpen: (r) => navigate(`/contracts/${r._id}`) };
+  // What the list says when it holds no rows (shared by both layouts).
+  const emptyState =
+    rows && items.length === 0 ? (
+      hasFilters ? (
+        <span className="muted">No clients match these filters.</span>
+      ) : (
+        <>
+          <strong>No clients yet.</strong>
+          <div className="muted" style={{ marginTop: 4, maxWidth: 560, marginLeft: 'auto', marginRight: 'auto' }}>
+            A homeowner appears here as soon as their monitoring agreement is signed (through DocuSign or an uploaded signed copy). They then get an
+            account number, alarm codes and documents. Prepare agreements from the <Link to="/contracts">Contracts</Link> tab.
+          </div>
+        </>
+      )
+    ) : null;
 
   return (
     <div>
@@ -829,8 +1225,8 @@ export default function Clients() {
               type="button"
               className="secondary"
               onClick={exportCsv}
-              disabled={exporting || !!unavailable || !!exportBlocked}
-              title={exportBlocked || 'The table below with its status, project and search filters, every page'}
+              disabled={exporting || !!unavailable}
+              title="Every client in the list below with its filters (status, project, search, installation, documents), every page: account number, installation, package, status, next charge, documents and codes version"
             >
               <MonIcon name="download" /> {exporting ? 'Exporting…' : 'Export CSV'}
             </button>
@@ -857,7 +1253,7 @@ export default function Clients() {
 
       {msg && (
         <div className={`ct-msg ${msg.kind}`} role={msg.kind === 'err' ? 'alert' : 'status'}>
-          <MonIcon name={msg.kind === 'err' ? 'alert' : 'check'} />
+          <MonIcon name={msg.kind === 'ok' ? 'check' : 'alert'} />
           <span>{msg.text}</span>
           {Array.isArray(msg.links) &&
             msg.links.map((l) => <CopyButton key={l.url} text={l.url} label={msg.links.length > 1 && l.email ? `Copy link · ${l.email}` : 'Copy link'} />)}
@@ -906,11 +1302,11 @@ export default function Clients() {
         <Tile
           label="Documents missing"
           value={num(tiles.documentsMissing)}
-          hint={tiles.documentsMissing ? 'code sheet or welcome packet not stored' : scopeHint || 'all generated'}
+          hint={tiles.documentsMissing ? 'billing accounts without a stored code sheet or welcome packet' : scopeHint ? `billing accounts ${scopeHint}` : 'none missing on billing accounts'}
           accent={tiles.documentsMissing ? 'warn' : ''}
           active={f.docs === 'missing'}
           onClick={() => applyTile({ status: BILLING_LIVE.join(','), docs: 'missing' })}
-          title="Billing accounts (active, past due, unpaid) without a stored code sheet or welcome packet — click to list them"
+          title="Billing accounts only (active, past due, unpaid) without a stored code sheet or welcome packet — click to list them. Clients still awaiting payment are not counted: their welcome packet is generated when the first payment lands; the Generate buttons in the list prepare documents early."
         />
       </div>
 
@@ -928,7 +1324,7 @@ export default function Clients() {
         </select>
       </div>
       <div className="toolbar" style={{ marginTop: 0 }}>
-        <div className="chip-group" role="group" aria-label="Status">
+        <div className="chip-group ct-chips" role="group" aria-label="Status">
           {STATUS_CHIPS.map((c) => (
             <button key={c.value || 'all'} type="button" className={`chip${f.status === c.value ? ' active' : ''}`} aria-pressed={f.status === c.value} onClick={() => setParams({ status: c.value })}>
               {c.label}
@@ -936,9 +1332,18 @@ export default function Clients() {
           ))}
         </div>
         {f.docs === 'missing' && (
-          <button type="button" className="chip active" aria-pressed="true" onClick={() => applyTile({})} title="Remove the documents filter">
+          <button type="button" className="chip active" aria-pressed="true" onClick={() => applyTile({})} title="Billing accounts without a stored code sheet or welcome packet — click to remove the documents filter">
             Documents missing <MonIcon name="x" size={12} />
           </button>
+        )}
+        {narrow && (
+          <select value={f.sort} onChange={(e) => setParams({ sort: e.target.value })} style={{ width: 'auto', minWidth: 0 }} aria-label="Sort">
+            {SORT_OPTIONS.map(([v, l]) => (
+              <option key={v || 'default'} value={v}>
+                {l}
+              </option>
+            ))}
+          </select>
         )}
         {hasFilters && (
           <button type="button" className="secondary small" onClick={clearFilters}>
@@ -965,7 +1370,17 @@ export default function Clients() {
         </div>
       )}
 
-      {!listErr && (
+      {!listErr && narrow && (
+        <div className="ct-client-cards" aria-busy={loadingRows || undefined}>
+          {items.map((r) => (
+            <ClientCard key={r._id} r={r} {...rowProps} />
+          ))}
+          {rows == null && loadingRows && <div className="card ct-client-empty muted">Loading clients…</div>}
+          {emptyState && <div className="card ct-client-empty">{emptyState}</div>}
+        </div>
+      )}
+
+      {!listErr && !narrow && (
         <div className="card ct-table-wrap" style={{ padding: 0 }}>
           <table className="compact-table ct-clients-table">
             <thead>
@@ -984,145 +1399,9 @@ export default function Clients() {
               </tr>
             </thead>
             <tbody>
-              {items.map((r) => {
-                const a = r.alarm || {};
-                const im = INSTALL_META[a.installationStatus] || INSTALL_META.pending;
-                const address = (r.property && r.property.address) || r.address || '';
-                const lotNumber = (r.lot && r.lot.lotNumber) || (r.property && r.property.lotNumber) || '';
-                const emails = homeowners(r).filter((p) => p.email);
-                const codesVersion = Number(r.codesVersion || (a.codesVersion != null ? a.codesVersion : 0)) || 0;
-                return (
-                  <tr key={r._id} onClick={() => navigate(`/contracts/${r._id}`)} style={{ cursor: 'pointer' }}>
-                    <td style={{ maxWidth: 240 }}>
-                      <Link to={`/contracts/${r._id}`} onClick={stop} style={{ fontWeight: 600 }}>
-                        {homeownerNames(r)}
-                      </Link>
-                      {emails.map((p) => (
-                        <div key={p.email} className="ct-cell-sub ct-ellipsis" title={p.email}>
-                          {p.email}
-                        </div>
-                      ))}
-                      <div className="ct-cell-sub">{r.number}</div>
-                    </td>
-                    <td style={{ maxWidth: 240 }}>
-                      {address ? (
-                        <div className="ct-ellipsis" title={address}>
-                          {address}
-                        </div>
-                      ) : (
-                        <span className="muted">—</span>
-                      )}
-                      <div className="ct-cell-sub">
-                        {r.project && r.project.name ? r.project.name : ''}
-                        {r.project && r.project.name && lotNumber ? ' · ' : ''}
-                        {r.lot && r.lot._id ? (
-                          <Link to={`/lots/${r.lot._id}`} onClick={stop}>
-                            Lot {r.lot.lotNumber}
-                          </Link>
-                        ) : lotNumber ? (
-                          `Lot ${lotNumber}`
-                        ) : (
-                          ''
-                        )}
-                      </div>
-                    </td>
-                    <td className="nowrap">
-                      {a.accountNumber ? <span className="ct-mono ct-account">{a.accountNumber}</span> : <span className="muted">not assigned</span>}
-                      <div style={{ marginTop: 3 }}>
-                        <span className={`badge ${im.badge}`}>{im.label}</span>
-                      </div>
-                      {a.installedOn && <div className="ct-cell-sub">since {fmtDay(a.installedOn)}</div>}
-                    </td>
-                    <td>
-                      {packageLabel(r) || <span className="muted">—</span>}
-                      {r.totalCents != null && <div className="ct-cell-sub nowrap">{fmtMoney(r.totalCents)}/mo incl. tax</div>}
-                    </td>
-                    <td>
-                      <ContractStatusBadge status={r.status} />
-                      {r.needsAttention && (
-                        <div>
-                          <span className="badge err" style={{ marginTop: 3 }}>
-                            {String(r.needsAttention).replace(/_/g, ' ')}
-                          </span>
-                        </div>
-                      )}
-                      {r.cancelAtPeriodEnd && <div className="ct-cell-sub">ends at period end</div>}
-                    </td>
-                    <td className="nowrap">
-                      {r.nextChargeAt ? fmtDayIn(r.nextChargeAt, tz) : <span className="muted">{r.status === 'awaiting_payment' ? 'after setup' : '—'}</span>}
-                    </td>
-                    <td onClick={stop}>
-                      <div className="ct-docs">
-                        {DOC_KINDS.map((k) => {
-                          const doc = docOf(r, k.key);
-                          if (doc) {
-                            const key = `doc-${r._id}-${k.key}`;
-                            return (
-                              <button
-                                key={k.key}
-                                type="button"
-                                className="ct-doc"
-                                title={`${k.label}${doc.createdAt ? ` · stored ${fmtDayIn(doc.createdAt, tz)}` : ''} · download`}
-                                aria-label={`Download ${k.label.toLowerCase()} for ${r.number}`}
-                                disabled={busy === key}
-                                onClick={() => download(r, k, doc)}
-                              >
-                                <MonIcon name={k.icon} />
-                              </button>
-                            );
-                          }
-                          if (k.generate) {
-                            const key = `gen-${r._id}-${k.key}`;
-                            return (
-                              <button
-                                key={k.key}
-                                type="button"
-                                className="ct-doc is-generate"
-                                title={`${k.label} not generated yet — generate and store it`}
-                                aria-label={`Generate ${k.label.toLowerCase()} for ${r.number}`}
-                                disabled={busy === key}
-                                onClick={() => generate(r, k)}
-                              >
-                                <MonIcon name={k.icon} />
-                                <span>{busy === key ? 'Generating…' : 'Generate'}</span>
-                              </button>
-                            );
-                          }
-                          return (
-                            <span key={k.key} className="ct-doc is-missing" title={`${k.label}: not available`} role="img" aria-label={`${k.label} not available`}>
-                              <MonIcon name={k.icon} />
-                            </span>
-                          );
-                        })}
-                      </div>
-                    </td>
-                    <td onClick={stop}>
-                      {codesVersion > 0 ? (
-                        <div className="ct-codes">
-                          <button
-                            type="button"
-                            className="secondary ct-iconbtn"
-                            onClick={() => setReveal(r)}
-                            title="Open the alarm codes for this client (revealing them is recorded in the contract history)"
-                          >
-                            <MonIcon name="eye" /> Reveal
-                          </button>
-                          <span className="ct-version" title="Codes version">
-                            v{codesVersion}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="muted" style={{ fontSize: 12 }}>
-                          not generated
-                        </span>
-                      )}
-                    </td>
-                    <td onClick={stop} className="nowrap">
-                      <RowMenu row={r} busy={busy.endsWith(`-${r._id}`) ? busy : ''} onAction={onRowAction} />
-                    </td>
-                  </tr>
-                );
-              })}
+              {items.map((r) => (
+                <ClientRow key={r._id} r={r} {...rowProps} />
+              ))}
               {rows == null && loadingRows && (
                 <tr>
                   <td colSpan={9} className="muted" style={{ textAlign: 'center', padding: 18 }}>
@@ -1130,20 +1409,10 @@ export default function Clients() {
                   </td>
                 </tr>
               )}
-              {rows && items.length === 0 && (
+              {emptyState && (
                 <tr>
                   <td colSpan={9} style={{ textAlign: 'center', padding: '22px 18px' }}>
-                    {hasFilters ? (
-                      <span className="muted">No clients match these filters.</span>
-                    ) : (
-                      <>
-                        <strong>No clients yet.</strong>
-                        <div className="muted" style={{ marginTop: 4, maxWidth: 560, marginLeft: 'auto', marginRight: 'auto' }}>
-                          A homeowner appears here as soon as their monitoring agreement is signed (through DocuSign or an uploaded signed copy). They
-                          then get an account number, alarm codes and documents. Prepare agreements from the <Link to="/contracts">Contracts</Link> tab.
-                        </div>
-                      </>
-                    )}
+                    {emptyState}
                   </td>
                 </tr>
               )}

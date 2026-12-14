@@ -213,3 +213,12 @@
   color: var(--muted);
   cursor: default;
 }
+
+/* Dialogs (dialog.jsx useDialogFocus): the card is focused when a dialog
+   opens so its title is announced and Tab stays inside; the container
+   itself is not a control, so no ring on it. (ct-monitoring.css has the same
+   rule for the Clients page; this one covers the pages that import only
+   ct-admin.css.) */
+.ct-dialog:focus {
+  outline: none;
+}

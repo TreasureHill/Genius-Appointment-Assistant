@@ -20,6 +20,12 @@ const PortalUserSchema = new mongoose.Schema(
     // which logs out every existing session.
     tokenVersion: { type: Number, default: 0 },
     passwordSetAt: { type: Date, default: null },
+    // Which link set the current password (portalTokens.consumeToken writes
+    // the consumed token's purpose). paylink.verifyPayLink tolerates the
+    // single tokenVersion bump of an INVITE-link password set (the welcome
+    // email's two links keep working together); a 'reset' ("Forgot password")
+    // always revokes outstanding pay links. '' = set before this field existed.
+    passwordSetVia: { type: String, enum: ['', 'invite', 'reset'], default: '' },
     lastLoginAt: { type: Date, default: null },
     failedLogins: { type: Number, default: 0 },
     lockedUntil: { type: Date, default: null },

@@ -188,6 +188,34 @@ t('consumeToken: wrong purpose rejected, list of purposes accepted', async () =>
   const ok = await pt.consumeToken(raw, ['reset', 'invite'], 'a strong password');
   assert.strictEqual(ok.email, 'a@x.com');
 });
+t('consumeToken records HOW the password was set (passwordSetVia = the consumed link\'s purpose), also when several purposes are accepted', async () => {
+  reset();
+  // Invite link, consumed from the set-password page (accepts invite then reset).
+  const a = PU.add({ email: 'a@x.com' });
+  const inviteRaw = await pt.issueToken(a, 'invite');
+  const viaInvite = await pt.consumeToken(inviteRaw, ['invite', 'reset'], 'a strong password');
+  assert.strictEqual(viaInvite.passwordSetVia, 'invite');
+  assert.strictEqual(viaInvite.tokenVersion, 1, 'exactly one bump');
+  // Reset link, consumed from the reset page (accepts reset then invite): the
+  // record says reset even though invite is in the accepted list.
+  const b = PU.add({ email: 'b@x.com', passwordHash: '$2a$12$old', passwordSetVia: 'invite', tokenVersion: 1 });
+  const resetRaw = await pt.issueToken(b, 'reset');
+  const viaReset = await pt.consumeToken(resetRaw, ['reset', 'invite'], 'a strong password');
+  assert.strictEqual(viaReset.passwordSetVia, 'reset');
+  assert.strictEqual(viaReset.tokenVersion, 2, 'exactly one bump, whatever the list order');
+  // A no-password user who uses "Forgot password" gets a reset link (routes/
+  // portal sendResetEmail) — consuming it is recorded as reset, so the pay
+  // link tolerance (paylink.verifyPayLink) does not apply.
+  const c = PU.add({ email: 'c@x.com' });
+  const firstReset = await pt.issueToken(c, 'reset');
+  const viaFirstReset = await pt.consumeToken(firstReset, ['invite', 'reset'], 'a strong password');
+  assert.strictEqual(viaFirstReset.passwordSetVia, 'reset');
+  assert.strictEqual(viaFirstReset.tokenVersion, 1);
+  // The write is still one atomic update per matching purpose: the token is gone afterwards.
+  await assert.rejects(() => pt.consumeToken(firstReset, ['invite', 'reset'], 'another password'), (e) => e.code === 'invalid_token');
+  assert.strictEqual(viaFirstReset.tokenHash, null);
+  assert.strictEqual(viaFirstReset.tokenPurpose, null);
+});
 t('consumeToken: weak password is refused before the token is touched', async () => {
   reset();
   const u = PU.add({ email: 'a@x.com' });

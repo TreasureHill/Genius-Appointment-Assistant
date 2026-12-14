@@ -280,7 +280,8 @@ async function storeEnvelopeDocument({ contract, envelopeId, kind, filename, dat
 /**
  * Completion tail for a completed envelope (claim-guarded, idempotent):
  * package via docusign.extractPackageChoice (missing → needsAttention
- * 'package_missing' + admin_alert email), store signed PDF + certificate
+ * 'package_missing' + admin_alert email; the pricing snapshot comes from the
+ * contract's frozen priceTable row — pricing.snapshotFor), store signed PDF + certificate
  * (ContractDocument upserts with sha256), the v2 alarm tail (account number,
  * defaults, codes — contractDocuments.onContractCompleted, never fatal),
  * portal users, the welcome email via portalTokens.inviteContractUsers (only
@@ -329,12 +330,16 @@ async function completeEnvelope(contractId, { actor = 'system', actorName = '' }
       if (choice.package) {
         pkg = choice.package;
         const primary = (recipients.signers || []).find((s) => String(s.recipientId) === '1');
+        // The snapshot is the row PRINTED on the agreement (priceTable, frozen
+        // when it was sent), not today's catalog: a Settings price edit between
+        // send and signature must not change what the homeowner agreed to.
+        // Legacy contracts without a table get today's configured price.
         await AlarmContract.updateOne(
           { _id: c._id },
           {
             $set: {
               package: pkg,
-              pricing: pricing.pricingFor(pkg),
+              pricing: pricing.snapshotFor(pkg, { priceTable: c.priceTable }),
               packageChosenAt: toDate(primary && primary.signedDateTime) || (c.envelope && c.envelope.completedAt) || now,
               packageSource: 'docusign',
               needsAttention: '',
@@ -469,7 +474,9 @@ async function loadLean(contractId) {
 
 /**
  * Send a draft for signature: claim (status draft + envelope.sendClaimedAt
- * null/stale) → buildSigners → renderAgreementForContract → docusign.createEnvelope
+ * null/stale) → buildSigners → renderAgreementForContract (which also FREEZES
+ * the printed price table on the draft, agreementPdf.freezePriceTable, so the
+ * completion snapshot can quote exactly what was sent) → docusign.createEnvelope
  * → set envelope {id, status:'sent', sentAt}, purchasers' recipientId/
  * routingOrder/clientUserId, termsVersion → store ContractDocument
  * agreement_unsigned. Any failure before DocuSign accepts the envelope rolls
@@ -756,7 +763,10 @@ async function completePaperSigning(contractId, { pdf, filename, package: pkg, s
       signingMode: 'paper',
       signedAt: when,
       package: pkg,
-      pricing: pricing.pricingFor(pkg),
+      // From the table frozen by the agreement preview staff printed for the
+      // homeowner to sign (routes GET /:id/agreement-preview.pdf); today's
+      // price only when no preview was ever rendered.
+      pricing: pricing.snapshotFor(pkg, { priceTable: c.priceTable }),
       packageChosenAt: when,
       packageSource: 'paper',
       needsAttention: '',
@@ -835,7 +845,8 @@ async function setPackageManually(contractId, { package: pkg, note, user = '' } 
     {
       $set: {
         package: pkg,
-        pricing: pricing.pricingFor(pkg),
+        // The row printed on the agreement they signed (frozen table), else today's price.
+        pricing: pricing.snapshotFor(pkg, { priceTable: current.priceTable }),
         packageChosenAt: new Date(),
         packageSource: 'admin',
         needsAttention: '',

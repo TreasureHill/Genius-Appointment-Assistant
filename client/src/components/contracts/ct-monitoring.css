@@ -137,6 +137,9 @@ button .ct-icon,
 .ct-msg.err {
   color: var(--danger);
 }
+.ct-msg.warn {
+  color: var(--warn);
+}
 
 /* Visually hidden, read by screen readers (column header for the actions column). */
 .ct-sr-only {
@@ -194,6 +197,113 @@ th.ct-num {
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.3px;
+}
+.ct-wrap {
+  overflow-wrap: anywhere;
+}
+
+/* Narrow layout (Clients.jsx switches to cards below 700 px, the same
+   breakpoint as .ct-nav): one stacked card per client instead of the
+   1180 px table, so a phone never scrolls the list sideways. Every box is
+   min-width 0 and long text wraps, so the cards stay inside the viewport. */
+.ct-client-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-bottom: 14px;
+  min-width: 0;
+}
+.ct-client-card {
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  padding: 12px 14px;
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.ct-client-card:hover {
+  border-color: #d8def0;
+  box-shadow: var(--shadow-md);
+}
+.ct-client-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ct-client-card-who {
+  flex: 1;
+  min-width: 0;
+}
+.ct-client-card-who > a {
+  font-weight: 600;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.ct-client-card-status {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  max-width: 45%;
+  text-align: right;
+}
+.ct-client-card-prop {
+  margin-top: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.ct-client-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+  margin: 10px 0 0;
+}
+.ct-client-card-grid > div {
+  min-width: 0;
+}
+.ct-client-card dt,
+.ct-client-card-dt {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.ct-client-card dd {
+  margin: 0;
+  font-size: 13px;
+  min-width: 0;
+}
+.ct-client-card dd .nowrap {
+  white-space: normal;
+}
+.ct-client-card-docs {
+  margin-top: 10px;
+}
+.ct-client-card-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.ct-client-empty {
+  text-align: center;
+  padding: 22px 18px;
+}
+/* The status chips wrap onto a second line on a narrow phone (five chips
+   are a few px wider than a 360 px viewport) instead of widening the page. */
+@media (max-width: 700px) {
+  .ct-chips {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
 }
 
 /* Four document slots: present (solid, downloads), missing-generated (dashed,

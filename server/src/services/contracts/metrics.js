@@ -6,6 +6,7 @@ const Project = require('../../models/Project');
 const env = require('../../config/env');
 const { CONTRACT_STATUSES, ACTION_GUARDS } = require('./status');
 const { monthsBetween, cardExpiresBefore } = require('./schedule');
+const { labelsFor } = require('./pricing');
 
 // Contracts dashboard numbers (GET /api/contracts/summary, the paged table,
 // the CSV export and the Dashboard "Monitoring" tiles).
@@ -168,6 +169,9 @@ function toRow(c, now = new Date()) {
     project: { _id: project._id, name: project.name || (c.property && c.property.projectName) || '' },
     lot: { _id: lot._id, lotNumber: lot.lotNumber || (c.property && c.property.lotNumber) || '' },
     package: c.package || null,
+    // Words from the pricing snapshot (what the homeowner signed), so a renamed
+    // package or tax keeps its old name on old rows; blank package → ''.
+    ...labelsFor(c),
     unitCents: pricing.unitCents == null ? null : pricing.unitCents,
     totalCents: pricing.totalCents == null ? null : pricing.totalCents,
     signedAt: c.signedAt || null,
@@ -422,6 +426,7 @@ function contractAlerts(contracts = [], now = new Date()) {
 function contractSummary(c, { documents = [], events = [], openPayment = null, now = new Date() } = {}) {
   if (!c) return null;
   const b = c.billing || {};
+  const labels = labelsFor(c);
   const actions = {};
   for (const [name, guard] of Object.entries(ACTION_GUARDS)) {
     try {
@@ -437,7 +442,11 @@ function contractSummary(c, { documents = [], events = [], openPayment = null, n
     needsAttention: c.needsAttention || '',
     signingMode: c.signingMode || 'remote',
     package: c.package || null,
-    pricing: c.pricing || null,
+    // packageLabel / taxLabel from the pricing snapshot (configured labels for
+    // legacy snapshots), also filled into `pricing` so one shape serves the
+    // lot card and the detail page.
+    ...labels,
+    pricing: c.pricing ? { ...c.pricing, ...(c.package ? { label: labels.packageLabel, taxLabel: labels.taxLabel } : {}) } : null,
     signedAt: c.signedAt || null,
     // Monitoring v2: enough for the lot card's account chip / install badge.
     // Never the codes themselves (those are encrypted and audited elsewhere).

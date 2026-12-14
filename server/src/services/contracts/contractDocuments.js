@@ -5,7 +5,7 @@ const mongoose = require('mongoose');
 const { contractError } = require('./errors');
 const { joinNames } = require('../templateRender');
 const { alarmDefaultsFor } = require('./alarmAccount');
-const { PERSON_ACTORS } = require('./codes');
+const { PERSON_ACTORS, secretBox } = require('./codes');
 
 // The generated homeowner documents of an alarm monitoring contract — the
 // customer CODE SHEET (one confidential page: account, code words, panel PINs,
@@ -41,8 +41,19 @@ const { PERSON_ACTORS } = require('./codes');
 //  - stored copies are ContractDocument singletons (kind code_sheet /
 //    welcome_packet, envelopeId '') upserted like envelopeSync's DocuSign
 //    documents; alarm.documents.* points at them
-//  - sendWelcomePacket claims alarm.documents.welcomePacketSentAt (unless
-//    force) so an activation webhook replay never emails the packet twice
+//  - the stored CODE SHEET is encrypted at rest (ContractDocument.encrypted:
+//    data = codes.secretBox box of the base64 PDF; size / sha256 describe the
+//    plaintext), so a Mongo dump is as useless as the AlarmSecret box without
+//    APP_ENCRYPTION_KEY; readers (admin + portal downloads, the packet email)
+//    go through openDocumentData(), which decrypts only when `encrypted`
+//  - sendWelcomePacket is CLAIM-THEN-CONFIRM: it claims
+//    alarm.documents.welcomePacketClaimedAt (stale after 10 min, the same rule
+//    as envelope.completionClaimedAt; attempts counted, bounded by
+//    MAX_WELCOME_PACKET_ATTEMPTS) and writes welcomePacketSentAt only once the
+//    email really went out; a failure or a crash mid-send leaves SentAt null
+//    (the claim is released / goes stale) and workers/contractTailWorker
+//    retries, so an activation webhook replay never emails twice and a
+//    restart during the render never loses the packet for good
 //  - onContractCompleted never throws: every step is try/catch + warn, and it
 //    steps aside (skipped 'db_not_connected') when mongoose is not connected,
 //    which is how the stubbed-model tests of envelopeSync keep running
@@ -59,6 +70,7 @@ const GENERATED_KINDS = Object.freeze({
     suffix: 'code-sheet',
     label: 'Code sheet',
     needsCodes: true,
+    encrypt: true, // the PINs and code phrases are on it
   }),
   welcome_packet: Object.freeze({
     kind: 'welcome_packet',
@@ -68,8 +80,14 @@ const GENERATED_KINDS = Object.freeze({
     suffix: 'welcome-packet',
     label: 'Welcome packet',
     needsCodes: false,
+    encrypt: false,
   }),
 });
+
+// Welcome packet send claim (see the header).
+const WELCOME_PACKET_CLAIM_STALE_MS = 10 * 60 * 1000;
+const MAX_WELCOME_PACKET_ATTEMPTS = 5;
+const DOCS = 'alarm.documents';
 
 // Same defaults as Setting.alarm.brand; a blank brand field falls back here.
 const DEFAULT_BRAND = Object.freeze({
@@ -476,9 +494,46 @@ function renderWelcomePacket(contract, opts = {}) {
 }
 
 /**
+ * The bytes to store for a generated document (pure given the key): the PDF
+ * itself, or for an encrypting kind (code sheet) the secretBox ciphertext of
+ * its base64 — `encrypted` tells readers which.
+ * @returns {{data: Buffer, encrypted: boolean}}
+ */
+function sealDocumentData(kind, buffer) {
+  const spec = specFor(kind);
+  if (!spec.encrypt) return { data: buffer, encrypted: false };
+  // The same box (and key) as AlarmSecret: codes.secretBox, AES-256-GCM.
+  const box = secretBox.encrypt(buffer.toString('base64'));
+  return { data: Buffer.from(box, 'utf8'), encrypted: true };
+}
+
+/**
+ * The PLAINTEXT bytes of a stored ContractDocument (lean row with `data`):
+ * decrypts when the row says `encrypted`, passes anything else through. The
+ * one way to read document bytes — the download routes and the packet email
+ * use it, so a plain row and an encrypted one are the same to them.
+ * @returns {Buffer|null} null for a row without data
+ * @throws not_available (503) when the box cannot be opened (another
+ *   APP_ENCRYPTION_KEY, or a tampered row) — never the raw crypto error
+ */
+function openDocumentData(doc) {
+  if (!doc || !doc.data) return null;
+  const raw = toBuffer(doc.data);
+  if (!doc.encrypted) return raw;
+  let plain;
+  try {
+    plain = secretBox.decrypt(raw.toString('utf8'));
+  } catch (err) {
+    throw contractError('not_available', 'This document cannot be opened: it was encrypted with a different APP_ENCRYPTION_KEY (or the stored copy is damaged). Generate it again.', { status: 503, cause: err.message });
+  }
+  return Buffer.from(plain, 'base64');
+}
+
+/**
  * Upsert the stored copy (ContractDocument singleton, source 'generated') and
  * point alarm.documents.<ref> at it. Logs document_generated {kind, documentId,
- * sha256, size, stored:true}.
+ * sha256, size, stored:true}. The code sheet is stored encrypted
+ * (sealDocumentData); size / sha256 always describe the plaintext PDF.
  * @returns {Promise<object>} the ContractDocument without `data`
  * @throws not_found | invalid_document | document_too_large
  */
@@ -492,6 +547,7 @@ async function storeGeneratedDocument(contract, kind, buffer, { actor = 'system'
   const c = await AlarmContract.findById(idOf(contract)).select('number lot project').lean();
   if (!c) throw contractError('not_found', 'Contract not found');
   const now = deps.now();
+  const sealed = sealDocumentData(kind, buffer);
   const doc = await ContractDocument.findOneAndUpdate(
     { contract: c._id, envelopeId: '', kind, singleton: true },
     {
@@ -499,7 +555,8 @@ async function storeGeneratedDocument(contract, kind, buffer, { actor = 'system'
         source: 'generated',
         filename: `${c.number || c._id}-${spec.suffix}.pdf`,
         contentType: 'application/pdf',
-        data: buffer,
+        data: sealed.data,
+        encrypted: sealed.encrypted,
         size: buffer.length,
         sha256: sha256(buffer),
         uploadedBy: actorName || '',
@@ -541,40 +598,69 @@ async function generateDocument(contract, kind, { actor = 'system', actorName = 
 // ---------------------------------------------------------------------------
 
 /**
+ * Pure: the claim filter for an automatic welcome packet send at `now` —
+ * never sent, and not claimed (or claimed longer than the stale window ago by
+ * a run that must have crashed). Shared with the tail worker's retry query.
+ */
+function welcomePacketClaimFilter(now, { maxAttempts = MAX_WELCOME_PACKET_ATTEMPTS } = {}) {
+  const stale = new Date(now.getTime() - WELCOME_PACKET_CLAIM_STALE_MS);
+  return {
+    [`${DOCS}.welcomePacketSentAt`]: null,
+    [`${DOCS}.welcomePacketAttempts`]: { $not: { $gte: maxAttempts } },
+    $or: [{ [`${DOCS}.welcomePacketClaimedAt`]: null }, { [`${DOCS}.welcomePacketClaimedAt`]: { $lt: stale } }],
+  };
+}
+
+/**
  * Email the welcome packet (kind 'welcome_packet', PDF attached). Uses the
- * stored packet when there is one, else generates and stores it. Claims
- * alarm.documents.welcomePacketSentAt unless force (staff resend); a failed
- * send gives the claim back. Never throws.
+ * stored packet when there is one, else generates and stores it.
+ *
+ * Claim-then-confirm (see the header): unless force (staff resend), the send
+ * first claims alarm.documents.welcomePacketClaimedAt (+1 attempt; refused
+ * once SentAt is set, while a fresh claim is held, or after
+ * MAX_WELCOME_PACKET_ATTEMPTS); welcomePacketSentAt is written only after the
+ * email went out; a failure releases the claim (and records LastError) so the
+ * tail worker can try again. Never throws.
  * @param {string|object} contract id or lean contract
- * @returns {Promise<{ok: boolean, skipped?: 'already_sent'|'not_available'|string, error?: string, messageId?: string}>}
+ * @returns {Promise<{ok: boolean, skipped?: 'already_sent'|'claimed'|'too_many_attempts'|'not_available'|string,
+ *   error?: string, messageId?: string, attempts?: number}>}
  */
 async function sendWelcomePacket(contract, { actor = 'system', actorName = '', force = false } = {}) {
   const AlarmContract = deps.AlarmContract();
   const c = await AlarmContract.findById(idOf(contract)).lean();
   if (!c) return { ok: false, error: 'not_found' };
   const now = deps.now();
+  const docs = (c.alarm && c.alarm.documents) || {};
+  let attempts = (docs.welcomePacketAttempts || 0) + 1;
   if (!force) {
     const claimed = await AlarmContract.findOneAndUpdate(
-      { _id: c._id, 'alarm.documents.welcomePacketSentAt': null },
-      { $set: { 'alarm.documents.welcomePacketSentAt': now } },
-      { new: true, projection: { _id: 1 } }
+      { _id: c._id, ...welcomePacketClaimFilter(now) },
+      { $set: { [`${DOCS}.welcomePacketClaimedAt`]: now }, $inc: { [`${DOCS}.welcomePacketAttempts`]: 1 } },
+      { new: true, projection: { _id: 1, [DOCS]: 1 } }
     ).lean();
-    if (!claimed) return { ok: false, skipped: 'already_sent' };
+    if (!claimed) {
+      if (docs.welcomePacketSentAt) return { ok: false, skipped: 'already_sent' };
+      if ((docs.welcomePacketAttempts || 0) >= MAX_WELCOME_PACKET_ATTEMPTS) return { ok: false, skipped: 'too_many_attempts', attempts: docs.welcomePacketAttempts };
+      return { ok: false, skipped: 'claimed' };
+    }
+    const after = (claimed.alarm && claimed.alarm.documents) || {};
+    if (after.welcomePacketAttempts != null) attempts = after.welcomePacketAttempts;
   }
-  const release = () =>
-    force
-      ? Promise.resolve()
-      : AlarmContract.updateOne(
-          { _id: c._id, 'alarm.documents.welcomePacketSentAt': now },
-          { $set: { 'alarm.documents.welcomePacketSentAt': null } }
-        ).catch(() => {});
+  // Only OUR claim is released (compare-and-set on the claim time); a staff
+  // resend holds no claim and just records why it failed.
+  const release = (why) =>
+    AlarmContract.updateOne(
+      force ? { _id: c._id } : { _id: c._id, [`${DOCS}.welcomePacketClaimedAt`]: now },
+      { $set: { ...(force ? {} : { [`${DOCS}.welcomePacketClaimedAt`]: null }), [`${DOCS}.welcomePacketLastError`]: String(why || 'send_failed').slice(0, 300) } }
+    ).catch(() => {});
+  const failed = (out, why) => release(why).then(() => (force ? out : { ...out, attempts }));
 
   try {
     let buffer = null;
-    const ref = c.alarm && c.alarm.documents && c.alarm.documents.welcomePacket;
+    const ref = docs.welcomePacket;
     if (ref) {
       const doc = await deps.ContractDocument().findOne({ _id: ref, contract: c._id }).lean();
-      if (doc && doc.data) buffer = toBuffer(doc.data);
+      if (doc && doc.data) buffer = openDocumentData(doc);
     }
     if (!buffer) ({ buffer } = await generateDocument(c, 'welcome_packet', { actor, actorName, store: true }));
     const r = await deps.emails().sendContractEmail({
@@ -587,21 +673,23 @@ async function sendWelcomePacket(contract, { actor = 'system', actorName = '', f
       actorName,
     });
     if (r && r.ok) {
-      if (force) await AlarmContract.updateOne({ _id: c._id }, { $set: { 'alarm.documents.welcomePacketSentAt': now } });
+      // Confirm: the packet is out. (A staff resend refreshes the time too.)
+      await AlarmContract.updateOne(
+        { _id: c._id },
+        { $set: { [`${DOCS}.welcomePacketSentAt`]: now, [`${DOCS}.welcomePacketClaimedAt`]: null, [`${DOCS}.welcomePacketLastError`]: '' } }
+      );
       return { ok: true, messageId: r.messageId || '' };
     }
-    await release();
-    if (r && typeof r.error === 'string' && r.error.startsWith('unknown_email_kind')) return { ok: false, skipped: 'not_available' };
+    if (r && typeof r.error === 'string' && r.error.startsWith('unknown_email_kind')) return failed({ ok: false, skipped: 'not_available' }, r.error);
     const out = { ok: false };
     if (r && r.skipped) out.skipped = r.skipped;
     if (r && r.error) out.error = r.error;
     if (!out.skipped && !out.error) out.error = 'send_failed';
-    return out;
+    return failed(out, out.error || out.skipped);
   } catch (err) {
-    await release();
-    if (err && err.code === 'not_available') return { ok: false, skipped: 'not_available', error: err.message };
+    if (err && err.code === 'not_available') return failed({ ok: false, skipped: 'not_available', error: err.message }, err.message);
     console.warn('[contracts] welcome packet failed', String(c._id), err.message);
-    return { ok: false, error: (err && err.message) || 'welcome_packet_failed' };
+    return failed({ ok: false, error: (err && err.message) || 'welcome_packet_failed' }, err && err.message);
   }
 }
 
@@ -671,6 +759,8 @@ async function onContractCompleted(contract, { actor = 'system', actorName = '' 
 module.exports = {
   GENERATED_KINDS,
   DEFAULT_BRAND,
+  MAX_WELCOME_PACKET_ATTEMPTS,
+  WELCOME_PACKET_CLAIM_STALE_MS,
   buildCodeSheetBlocks,
   buildWelcomePacketBlocks,
   renderCodeSheet,
@@ -678,9 +768,13 @@ module.exports = {
   storeGeneratedDocument,
   generateDocument,
   sendWelcomePacket,
+  welcomePacketClaimFilter,
   onContractCompleted,
   loadLogo,
   NO_LOGO,
+  // stored-document bytes (code sheet encrypted at rest)
+  sealDocumentData,
+  openDocumentData,
   // pure, exported for tests
   buildBlocks,
   brandOf,

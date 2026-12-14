@@ -9,20 +9,38 @@ const env = require('../config/env');
 //   - aud 'portal' + role 'homeowner', which requireAuth refuses outright
 //   - `pv` = PortalUser.tokenVersion, bumped on every password set/reset so
 //     old sessions die with the old password
+//   - `scope`: 'full' (password login, set-password, reset) or 'pay' — a
+//     session started from the emailed "set up your payment" link
+//     (routes/portal POST /auth/paylink). A pay-scoped session is exactly
+//     what the link promised: see the account, open Stripe Checkout and watch
+//     it complete (GET /me, GET /contracts/:id, POST checkout, GET
+//     checkout-status). Everything else — the Stripe Billing Portal (change
+//     the card, read invoices), document downloads, reminder settings —
+//     answers 403 password_required until the homeowner creates a password
+//     (requireFullPortalScope). So a forwarded or leaked pay-link email never
+//     becomes a full account, and a replayed link is only ever a checkout.
 const PORTAL_COOKIE = 'psid';
 const PORTAL_COOKIE_PATH = '/api/portal';
 const SESSION_TTL_SEC = 7 * 24 * 60 * 60;
+const SCOPES = ['full', 'pay'];
 
-function signPortalToken(user) {
-  return jwt.sign(
-    { sub: String(user._id), pv: Number(user.tokenVersion) || 0, role: 'homeowner' },
-    env.portal.jwtSecret,
-    { algorithm: 'HS256', audience: 'portal', issuer: 'genius', expiresIn: SESSION_TTL_SEC }
-  );
+/** Normalise a scope value: anything but 'pay' is a full session (pure). */
+function normalizeScope(scope) {
+  return scope === 'pay' ? 'pay' : 'full';
+}
+
+/**
+ * @param {object} user PortalUser (_id, tokenVersion)
+ * @param {{scope?: 'full'|'pay'}} [opts] default full; 'pay' adds the claim
+ */
+function signPortalToken(user, { scope = 'full' } = {}) {
+  const payload = { sub: String(user._id), pv: Number(user.tokenVersion) || 0, role: 'homeowner' };
+  if (normalizeScope(scope) === 'pay') payload.scope = 'pay';
+  return jwt.sign(payload, env.portal.jwtSecret, { algorithm: 'HS256', audience: 'portal', issuer: 'genius', expiresIn: SESSION_TTL_SEC });
 }
 
 // Throws (jsonwebtoken errors) when the token is bad, expired, or not a
-// portal token.
+// portal token. The returned claims always carry a normalised `scope`.
 function verifyPortalToken(token) {
   const claims = jwt.verify(token, env.portal.jwtSecret, {
     algorithms: ['HS256'],
@@ -30,6 +48,7 @@ function verifyPortalToken(token) {
     issuer: 'genius',
   });
   if (claims.role !== 'homeowner') throw new Error('not a homeowner token');
+  claims.scope = normalizeScope(claims.scope);
   return claims;
 }
 
@@ -50,9 +69,28 @@ function clearPortalCookie(res) {
   res.clearCookie(PORTAL_COOKIE, cookieOptions());
 }
 
-// Sign + set in one go (login / set-password / reset).
-function startPortalSession(res, user) {
-  setPortalCookie(res, signPortalToken(user));
+// Sign + set in one go (login / set-password / reset → full; the pay link → 'pay').
+function startPortalSession(res, user, { scope = 'full' } = {}) {
+  setPortalCookie(res, signPortalToken(user, { scope }));
+}
+
+// The 403 a pay-scoped session gets outside the pay flow. One body everywhere
+// so the portal UI can recognise it and offer "create a password".
+const PASSWORD_REQUIRED = Object.freeze({
+  error: 'password_required',
+  message: 'Create a password to open this part of your account',
+});
+
+/** Is this request's session allowed on a full-scope route? (pure) */
+function hasFullScope(req) {
+  return normalizeScope(req && req.portalScope) === 'full';
+}
+
+// Route guard for everything the pay link did not promise (billing portal,
+// documents, settings …). Runs after requirePortalAuth.
+function requireFullPortalScope(req, res, next) {
+  if (!hasFullScope(req)) return res.status(403).json({ ...PASSWORD_REQUIRED });
+  return next();
 }
 
 function readPortalToken(req) {
@@ -88,6 +126,7 @@ function createRequirePortalAuth(loadUser) {
     }
     req.portalUser = user;
     req.portalClaims = claims;
+    req.portalScope = claims.scope; // 'full' | 'pay'
     return next();
   };
 }
@@ -99,6 +138,9 @@ const requirePortalAuth = createRequirePortalAuth((id) => require('../models/Por
 module.exports = {
   PORTAL_COOKIE,
   PORTAL_COOKIE_PATH,
+  SCOPES,
+  PASSWORD_REQUIRED,
+  normalizeScope,
   signPortalToken,
   verifyPortalToken,
   setPortalCookie,
@@ -107,4 +149,6 @@ module.exports = {
   readPortalToken,
   createRequirePortalAuth,
   requirePortalAuth,
+  hasFullScope,
+  requireFullPortalScope,
 };

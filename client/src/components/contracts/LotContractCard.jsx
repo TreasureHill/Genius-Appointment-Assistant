@@ -1,20 +1,21 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../api';
 import { fmtDateTime } from '../../time';
 import Tile from '../Tile.jsx';
 import ContractSendModal from './ContractSendModal.jsx';
+import { ActionDialog } from './dialog.jsx';
 import {
   ContractStatusBadge,
   EnvelopeBadge,
   SignerBadge,
-  PACKAGE_LABEL,
   SIGNING_MODE_LABEL,
   downloadFile,
   fmtMoney,
   packageLine,
+  usePricingConfig,
 } from './bits.jsx';
-import { EVENT_ACTOR_LABEL, ROLE_LABEL, copyText, errText, fmtDay, fmtDayIn, openAfter, plural, waitText, todayInput } from './fmt.js';
+import { EVENT_ACTOR_LABEL, ROLE_LABEL, copyText, errText, fmtDay, fmtDayIn, openAfter, packageOptions, packagesPhrase, plural, pricingFromAlarm, waitText, todayInput } from './fmt.js';
 import { InstallBadge } from './AlarmAccountCard.jsx';
 import './ct-admin.css';
 import './ct-account.css';
@@ -37,6 +38,12 @@ import './ct-account.css';
 // After an envelope action the card re-reads the lot every 10 s for 3 min
 // (status changes arrive from DocuSign Connect / the poller, not from the
 // click), then stops; Refresh asks DocuSign directly.
+//
+// Package names, today's prices and the tax label come from the configured
+// packages (the `alarm` settings block the lot page passes, else the shared
+// usePricingConfig read) and from the contract's own pricing snapshot — never
+// from the code defaults. Confirmations (reopen, void, delete, send reminder)
+// are ActionDialog instances, not window.confirm / prompt.
 const POLL_MS = 10_000;
 const POLL_FOR_MS = 180_000;
 
@@ -267,7 +274,14 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   const [pkg, setPkg] = useState({ package: '', note: '' });
   const [polling, setPolling] = useState(false);
   const [payLink, setPayLink] = useState('');
+  // The confirm dialog that is open: { kind: 'reopen' | 'void' | 'delete' | 'reminder' }.
+  const [dialog, setDialog] = useState(null);
   const pollRef = useRef({ timer: null, until: 0 });
+  // Configured packages + tax: the lot page's settings block when it has
+  // them, else the shared (cached) read; defaults until either answers.
+  const sharedPricing = usePricingConfig();
+  const ownPricing = useMemo(() => (alarm && Array.isArray(alarm.packages) && alarm.packages.length ? pricingFromAlarm(alarm) : null), [alarm]);
+  const pricing = ownPricing || sharedPricing;
 
   // Stop polling on unmount, and as soon as the envelope leaves "sent".
   useEffect(() => () => clearTimeout(pollRef.current.timer), []);
@@ -322,10 +336,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
     const r = await act('close', () => api.post(`/api/lots/${lot._id}/closing`, { closed: true, closingDate }), 'Lot marked closed.');
     if (r && prepare) setModal(true);
   }
-  function reopen() {
-    if (!confirm('Reopen this lot? The closing date is cleared.')) return;
-    act('reopen', () => api.post(`/api/lots/${lot._id}/closing`, { closed: false }), 'Lot reopened.');
-  }
+  const reopen = () => setDialog({ kind: 'reopen' });
 
   // --- envelope ------------------------------------------------------------
   function send() {
@@ -342,18 +353,39 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
       return `Status refreshed.${warn}`;
     });
   }
-  function voidIt() {
-    const reason = prompt('Reason for voiding (the purchasers see this in DocuSign):');
-    if (reason == null) return;
-    if (!reason.trim()) return setMsg('Error: A reason is required to void.');
-    act('void', () => post('void', { reason: reason.trim() }), 'Envelope voided.');
-  }
+  const voidIt = () => setDialog({ kind: 'void' });
   function regenerate() {
     act('regenerate', () => post('regenerate'), 'A new draft is ready. Check the details and send it.');
   }
-  function del() {
-    if (!confirm(`Delete draft ${c.number}?`)) return;
-    act('delete', () => api.del(`/api/contracts/${c._id}`), 'Draft deleted.');
+  const del = () => setDialog({ kind: 'delete' });
+  // The open ActionDialog's request (same calls and messages as the old
+  // window.confirm / prompt flow); the dialog closes whatever the outcome and
+  // the card's message line shows the result.
+  async function confirmDialog(values) {
+    const dlg = dialog;
+    if (!dlg) return;
+    if (dlg.kind === 'reopen') await act('reopen', () => api.post(`/api/lots/${lot._id}/closing`, { closed: false }), 'Lot reopened.');
+    else if (dlg.kind === 'void') {
+      if (!values.reason) return setMsg('Error: A reason is required to void.');
+      await act('void', () => post('void', { reason: values.reason }), 'Envelope voided.');
+    } else if (dlg.kind === 'delete') await act('delete', () => api.del(`/api/contracts/${c._id}`), 'Draft deleted.');
+    else if (dlg.kind === 'reminder') await act('reminder', () => post('send-reminder'), 'Reminder sent.');
+    setDialog(null);
+  }
+  function dialogProps(dlg) {
+    if (dlg.kind === 'reopen') return { title: 'Reopen this lot?', intro: 'The closing date is cleared.', confirmLabel: 'Reopen lot', busyLabel: 'Reopening…' };
+    if (dlg.kind === 'void') {
+      return {
+        title: 'Void the envelope',
+        intro: 'DocuSign cancels the signing; the purchasers can no longer sign this agreement.',
+        fields: [{ key: 'reason', label: 'Reason for voiding (the purchasers see this in DocuSign)', type: 'textarea', required: true, placeholder: 'e.g. wrong purchaser names; a corrected agreement follows' }],
+        confirmLabel: 'Void envelope',
+        busyLabel: 'Voiding…',
+        danger: true,
+      };
+    }
+    if (dlg.kind === 'delete') return { title: `Delete draft ${c.number}?`, intro: 'This cannot be undone.', confirmLabel: 'Delete draft', busyLabel: 'Deleting…', danger: true };
+    return { title: 'Send the payment reminder now?', intro: 'Email the purchasers their upcoming payment reminder now?', confirmLabel: 'Send reminder', busyLabel: 'Sending…' };
   }
   function signNow(recipientId) {
     act('sign', () => post('signing-view', { recipientId }), null).then((r) => {
@@ -369,7 +401,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   // --- after signing -------------------------------------------------------
   function setPackage(e) {
     e.preventDefault();
-    if (!pkg.package) return setMsg('Error: Choose Basic or Smart.');
+    if (!pkg.package) return setMsg('Error: Choose a package.');
     if (!pkg.note.trim()) return setMsg('Error: Add a note saying how the package was confirmed.');
     act('package', () => post('set-package', { package: pkg.package, note: pkg.note.trim() }), 'Package set. The welcome email goes out now.').then(
       (r) => r && setPkg({ package: '', note: '' })
@@ -391,10 +423,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   function toggle(field, enabled) {
     act(field, () => api.patch(`/api/contracts/${c._id}`, { [field]: { enabled } }), null);
   }
-  function sendReminder() {
-    if (!confirm('Email the purchasers their upcoming payment reminder now?')) return;
-    act('reminder', () => post('send-reminder'), 'Reminder sent.');
-  }
+  const sendReminder = () => setDialog({ kind: 'reminder' });
   async function download(kind, name) {
     setMsg('');
     try {
@@ -448,13 +477,16 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
     </div>
   );
 
+  // Today's configured prices, e.g. "Basic Monitoring $24.99 or Smart
+  // Monitoring $32.99 a month + HST"; blank until Settings has answered.
+  const pricesPhrase = packagesPhrase(pricing);
+
   let body;
   if (!c) {
     body = !closing.closed ? (
       <>
         <p className="muted" style={{ fontSize: 13, margin: '4px 0 8px' }}>
-          When the home closes, mark the lot closed to prepare the purchasers’ alarm monitoring agreement (Basic $24.99 or Smart $32.99
-          a month + HST).
+          When the home closes, mark the lot closed to prepare the purchasers’ alarm monitoring agreement{pricesPhrase ? ` (${pricesPhrase})` : ''}.
         </p>
         <div className="ct-actions">
           <div style={{ minWidth: 170 }}>
@@ -510,7 +542,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
           <Link to={`/contracts/${c._id}`}>{c.number}</Link>
         </Field>
         <Field label="Signing">{SIGNING_MODE_LABEL[c.signingMode] || c.signingMode}</Field>
-        <Field label="Package">{c.package ? packageLine(c.package, c.pricing) : <span className="muted">chosen when signing</span>}</Field>
+        <Field label="Package">{c.package ? packageLine(c, pricing) : <span className="muted">chosen when signing</span>}</Field>
         {c.alarm && (c.alarm.accountNumber || c.alarm.installationStatus) && (
           <Field label="Monitoring account">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -648,16 +680,16 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
           {head}
           {c.needsAttention === 'package_missing' && (
             <form className="ct-strip" onSubmit={setPackage}>
-              <strong>Signed without a package.</strong> DocuSign returned no Basic / Smart choice, so payment is on hold. Confirm the
-              package with the homeowner, then set it here.
+              <strong>Signed without a package.</strong> DocuSign returned no package choice, so payment is on hold. Confirm the package
+              with the homeowner, then set it here.
               <div className="row" style={{ marginTop: 8, alignItems: 'flex-end' }}>
                 <div style={{ maxWidth: 220 }}>
-                  <label>Package</label>
-                  <select value={pkg.package} onChange={(e) => setPkg({ ...pkg, package: e.target.value })}>
+                  <label htmlFor="ct-lot-set-package">Package</label>
+                  <select id="ct-lot-set-package" value={pkg.package} onChange={(e) => setPkg({ ...pkg, package: e.target.value })}>
                     <option value="">Choose…</option>
-                    {Object.entries(PACKAGE_LABEL).map(([k, label]) => (
-                      <option key={k} value={k}>
-                        {label}
+                    {packageOptions(pricing, c.package).map((o) => (
+                      <option key={o.key} value={o.key}>
+                        {o.label}
                       </option>
                     ))}
                   </select>
@@ -764,7 +796,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
                 Payment reminders before each charge
                 {g.paymentRemindersEnabled === false && (
                   <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
-                    (global reminders are off in <Link to="/settings">Settings</Link>)
+                    (global reminders are off in <Link to="/contracts/settings?tab=reminders">Monitoring settings</Link>)
                   </span>
                 )}
               </label>
@@ -778,7 +810,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
                 Email a receipt after each payment
                 {g.autoSendInvoices === false && (
                   <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
-                    (automatic invoices are off in <Link to="/settings">Settings</Link>)
+                    (automatic receipts are off in <Link to="/contracts/settings?tab=reminders">Monitoring settings</Link>)
                   </span>
                 )}
               </label>
@@ -822,6 +854,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
         </div>
       )}
       {modalEl}
+      {dialog && <ActionDialog key={dialog.kind} {...dialogProps(dialog)} busy={!!busy} onConfirm={confirmDialog} onClose={() => !busy && setDialog(null)} />}
     </div>
   );
 }

@@ -18,12 +18,165 @@
 // the constants below as the fallback when the template is missing, disabled
 // or broken. The property box, package lines (anchors), signature blocks and
 // footer are fixed — a template cannot move or remove a DocuSign anchor.
+//
+// PRICE TABLE INVARIANT: the package lines (and the prices quoted in the text)
+// are printed from ONE table of rows — buildPriceTable(). Rendering for a
+// DRAFT builds it from today's configured prices and FREEZES it on the
+// contract (AlarmContract.priceTable / priceTableAt, CAS on status 'draft':
+// the latest draft render wins, a sent or signed contract never changes it).
+// Every later render of that contract — the stored unsigned copy aside — reads
+// the frozen table, and envelopeSync's completion takes the pricing snapshot
+// from the row of the chosen package. So the document the homeowner signed,
+// the snapshot behind every receipt / portal page and the Stripe charge
+// (billing.buildCheckoutSessionParams) always quote the same number, even when
+// Settings prices moved between send and signature.
 
 const PDFDocument = require('pdfkit');
 const env = require('../../config/env');
 const { ANCHORS, buildSigners } = require('./signers');
-const { allQuotes, describeQuote, fmtCad } = require('./pricing');
+const { allQuotes, fmtCad, formatTaxRate, getCurrency } = require('./pricing');
 const { joinNames } = require('../templateRender');
+
+// Lazy model / clock access so the renderer stays usable (and testable) with
+// no database; the DocuSign-track tests swap these.
+const deps = {
+  dbReady: () => {
+    const mongoose = require('mongoose');
+    return Boolean(mongoose.connection && mongoose.connection.readyState === 1);
+  },
+  AlarmContract: () => require('../../models/AlarmContract'),
+  now: () => new Date(),
+};
+
+const toInt = (v) => (Number.isInteger(Number(v)) ? Number(v) : null);
+
+/**
+ * The price table printed on an agreement (pure): one row per quote, in
+ * display order, with the tax worked out per row the way Stripe rounds it.
+ * Default input = today's enabled packages (pricing.allQuotes()).
+ * @param {Array<ReturnType<import('./pricing').quote>>} [quotes]
+ * @returns {Array<{package: string, label: string, desc: string, unitCents: number, taxBps: number,
+ *   taxCents: number, totalCents: number, taxLabel: string, currency: string}>}
+ */
+function buildPriceTable(quotes) {
+  let list = quotes;
+  if (!Array.isArray(list)) {
+    try {
+      list = allQuotes();
+    } catch (err) {
+      console.warn('[contracts] package list unavailable for the price table:', err.message);
+      list = [];
+    }
+  }
+  return list
+    .filter((q) => q && typeof q === 'object' && (q.package || q.key) && toInt(q.unitCents) != null)
+    .map((q) => {
+      const unitCents = toInt(q.unitCents);
+      const taxBps = toInt(q.taxBps) == null ? 1300 : toInt(q.taxBps);
+      const taxCents = toInt(q.taxCents) == null ? Math.round((unitCents * taxBps) / 10000) : toInt(q.taxCents);
+      return {
+        package: String(q.package || q.key),
+        label: String(q.label || q.package || q.key).trim(),
+        desc: String(q.desc || '').trim(),
+        unitCents,
+        taxBps,
+        taxCents,
+        totalCents: toInt(q.totalCents) == null ? unitCents + taxCents : toInt(q.totalCents),
+        taxLabel: String(q.taxLabel || 'HST').trim(),
+        currency: String(q.currency || getCurrency() || 'cad').toLowerCase(),
+      };
+    });
+}
+
+/** "Smart Monitoring – $32.99/month + 13% HST ($4.29) = $37.28/month" for one table row (pure). */
+function describeRow(row) {
+  return `${row.label} – ${fmtCad(row.unitCents)}/month + ${formatTaxRate(row.taxBps)} ${row.taxLabel} (${fmtCad(row.taxCents)}) = ${fmtCad(
+    row.totalCents
+  )}/month`;
+}
+
+/**
+ * The contract's frozen table (pure): a copy of AlarmContract.priceTable
+ * when it holds at least one usable row, else null (legacy contract, or a
+ * draft that was never rendered).
+ */
+function storedPriceTable(contract) {
+  const c = contract && typeof contract.toObject === 'function' ? contract.toObject() : contract;
+  const rows = c && Array.isArray(c.priceTable) ? buildPriceTable(c.priceTable.map((r) => (r && typeof r.toObject === 'function' ? r.toObject() : r))) : [];
+  return rows.length ? rows : null;
+}
+
+// A draft (never sent, never signed) prints — and freezes — today's prices;
+// anything else prints the table it was sent with.
+function isDraft(contract) {
+  const c = contract || {};
+  if (c.status) return c.status === 'draft';
+  return !(c.envelope && c.envelope.status);
+}
+
+/**
+ * Which table a render of `contract` must use (pure): an explicit
+ * opts.priceTable; else today's prices for a draft; else the frozen table;
+ * else today's prices (legacy). `fresh` says whether it is a new table (one a
+ * draft render should freeze).
+ * @returns {{rows: Array<object>, fresh: boolean}}
+ */
+function priceTableFor(contract, opts = {}) {
+  if (Array.isArray(opts.priceTable)) return { rows: buildPriceTable(opts.priceTable), fresh: false };
+  if (isDraft(contract)) return { rows: buildPriceTable(), fresh: true };
+  const stored = storedPriceTable(contract);
+  if (stored) return { rows: stored, fresh: false };
+  return { rows: buildPriceTable(), fresh: false };
+}
+
+/**
+ * Freeze a table on a DRAFT contract (compare-and-set on status 'draft', so a
+ * late preview can never rewrite what a sent or signed agreement printed).
+ * Skipped without a database; never throws.
+ * @returns {Promise<boolean>} true when the table was written
+ */
+async function freezePriceTable(contractId, rows, { now } = {}) {
+  if (!contractId || !Array.isArray(rows) || !rows.length) return false;
+  if (!deps.dbReady()) return false;
+  try {
+    const r = await deps.AlarmContract().updateOne(
+      { _id: contractId, status: 'draft' },
+      { $set: { priceTable: rows, priceTableAt: now || deps.now() } }
+    );
+    return Boolean(r && (r.modifiedCount || r.matchedCount));
+  } catch (err) {
+    console.warn('[contracts] could not freeze the agreement price table', String(contractId), err.message);
+    return false;
+  }
+}
+
+/**
+ * Make the template context quote the SAME table the package lines print
+ * (pure; returns a shallow copy). templates.buildContext fills `packages` and
+ * `pricing.packagesLine` from today's catalog; for a sent contract rendered
+ * again, or a draft rendered right after a price edit, that could differ from
+ * the frozen rows.
+ */
+function applyPriceTableToContext(ctx, rows) {
+  if (!ctx || typeof ctx !== 'object' || !Array.isArray(rows) || !rows.length) return ctx;
+  const packages = rows.map((r) => ({
+    key: r.package,
+    label: r.label,
+    desc: r.desc,
+    unit: fmtCad(r.unitCents),
+    tax: fmtCad(r.taxCents),
+    total: fmtCad(r.totalCents),
+    unitCents: String(r.unitCents),
+    taxCents: String(r.taxCents),
+    totalCents: String(r.totalCents),
+    line: describeRow(r),
+  }));
+  const pricing = { ...(ctx.pricing || {}) };
+  pricing.packagesLine = joinOr(packages.map((p) => `${p.unit}/month for ${p.label}`));
+  pricing.taxLabel = rows[0].taxLabel;
+  pricing.taxRate = formatTaxRate(rows[0].taxBps);
+  return { ...ctx, packages, pricing };
+}
 
 // Placeholder billing terms — Treasure Hill legal must approve before go-live.
 // Bump Setting.alarm.termsVersion whenever this changes. Built-in fallback
@@ -73,16 +226,8 @@ const joinOr = (items) => (items.length <= 1 ? items[0] || '' : `${items.slice(0
  * @param {string} [taxLabel] default the quotes' tax label
  */
 function packageChoiceText(quotes, taxLabel) {
-  let list = quotes;
-  if (!Array.isArray(list)) {
-    try {
-      list = allQuotes();
-    } catch (err) {
-      console.warn('[contracts] package list unavailable for the agreement text:', err.message);
-      list = [];
-    }
-  }
-  list = list.filter(Boolean);
+  // Quotes or frozen table rows (same fields); default = today's prices.
+  const list = (Array.isArray(quotes) ? quotes : buildPriceTable()).filter(Boolean);
   if (!list.length) return '';
   const choice = joinOr(list.map((q) => `${q.label}${q.desc ? ` (${q.desc})` : ''}`));
   const prices = joinOr(list.map((q) => `${fmtCad(q.unitCents)}/month for ${q.label}`));
@@ -172,13 +317,13 @@ function agreementTextFromTemplate(template, ctx) {
   return out;
 }
 
-// Built-in fallback wording: the addendum sentence, the configured package
-// choice and prices, then the muted one-time-price note.
-const DEFAULT_SECTIONS = (ctx) => [
+// Built-in fallback wording: the addendum sentence, the package choice and
+// prices from the table being printed, then the muted one-time-price note.
+const DEFAULT_SECTIONS = (ctx, rows) => [
   {
     heading: 'Alarm system',
     paragraphs: [
-      { text: `${EQUIPMENT_TEXT} ${packageChoiceText(undefined, ctx && ctx.pricing && ctx.pricing.taxLabel)}`.trim(), muted: false },
+      { text: `${EQUIPMENT_TEXT} ${packageChoiceText(rows, ctx && ctx.pricing && ctx.pricing.taxLabel)}`.trim(), muted: false },
       { text: EQUIPMENT_PRICE_NOTE, muted: true },
     ],
   },
@@ -193,27 +338,30 @@ function brandLineFor(brand) {
  * Plain data for the PDF (pure).
  * @param {object} contract  AlarmContract (doc or lean)
  * @param {{termsVersion?: string, signers?: import('./signers').SignerSpec[], template?: {body?: string}|null,
- *   ctx?: object, generatedAt?: Date}} [opts]
+ *   ctx?: object, generatedAt?: Date, priceTable?: Array<object>}} [opts]
  *        signers default to buildSigners(contract.purchasers, {mode: contract.signingMode});
  *        template + ctx (templates.buildContext) supply the wording — without
- *        them (or when the template is broken) the constants are used
+ *        them (or when the template is broken) the constants are used;
+ *        priceTable = the rows to print (default priceTableFor(contract):
+ *        today's prices for a draft, the frozen table otherwise)
  * @returns {{number, termsVersion, property:{projectName,model,lotNumber,address,closingDate},
- *   purchaserNames: string, purchasers: Array<{name,email}>, packages: Array<ReturnType<import('./pricing').quote>>,
- *   signers: import('./signers').SignerSpec[], title: string, brandLine: string, taxLine: string,
+ *   purchaserNames: string, purchasers: Array<{name,email}>, packages: Array<object>  (price-table rows + `line`),
+ *   priceTable: Array<object>, signers: import('./signers').SignerSpec[], title: string, brandLine: string, taxLine: string,
  *   intro: Array<{text, muted}>, sections: Array<{heading, paragraphs}>, terms: string[], termsHeading: string, generatedAt: Date}}
  * @throws no_signer_email (via buildSigners) when no purchaser can sign
  */
 function agreementData(contract, opts = {}) {
   const c = contract || {};
+  const rows = priceTableFor(c, opts).rows;
+  const ctx = applyPriceTableToContext(opts.ctx || {}, rows);
   let text = null;
   if (opts.template && opts.template.body) {
     try {
-      text = agreementTextFromTemplate(opts.template, opts.ctx || {});
+      text = agreementTextFromTemplate(opts.template, ctx);
     } catch (err) {
       console.warn('[contracts] agreement template unusable, using the built-in wording:', err.message);
     }
   }
-  const ctx = opts.ctx || {};
   const taxLine = ctx.pricing && ctx.pricing.taxLabel && ctx.pricing.taxRate ? `${ctx.pricing.taxLabel} is ${ctx.pricing.taxRate} and is added to each monthly charge.` : TAX_LINE;
   const signers =
     opts.signers ||
@@ -237,13 +385,14 @@ function agreementData(contract, opts = {}) {
     },
     purchaserNames: joinNames(purchasers.map((p) => p.name || p.email)),
     purchasers,
-    packages: allQuotes().map((q) => ({ ...q, line: describeQuote(q.package) })),
+    packages: rows.map((r) => ({ ...r, line: describeRow(r) })),
+    priceTable: rows,
     signers,
     title: (text && text.title) || TITLE,
     brandLine: brandLineFor(ctx.brand),
     taxLine,
     intro: text ? text.intro : [],
-    sections: text && text.sections.length ? text.sections : DEFAULT_SECTIONS(ctx),
+    sections: text && text.sections.length ? text.sections : DEFAULT_SECTIONS(ctx, rows),
     terms: text && text.terms.length ? text.terms : builtinTerms(ctx),
     termsHeading: (text && text.termsHeading) || 'Billing terms',
     terms_source: text && text.terms.length ? 'template' : 'builtin',
@@ -413,7 +562,7 @@ function buildAgreementPdf(data, { compress = true } = {}) {
       if (!(data.purchasers || []).length) para(doc, '—');
 
       // ---- Text sections (equipment wording …) --------------------------------
-      for (const section of data.sections || DEFAULT_SECTIONS(null)) {
+      for (const section of data.sections || DEFAULT_SECTIONS(null, data.priceTable)) {
         heading(doc, section.heading);
         for (const p of section.paragraphs || []) {
           ensureSpace(doc, 30);
@@ -511,11 +660,19 @@ async function loadAgreementTemplate() {
 
 /**
  * Convenience: agreementData(contract, {termsVersion: contract.termsVersion ||
- * Setting.alarm.termsVersion, template: the 'agreement' template, ctx}) →
- * buildAgreementPdf. Used by the preview route and envelopeSync.sendContract.
+ * Setting.alarm.termsVersion, template: the 'agreement' template, ctx,
+ * priceTable}) → buildAgreementPdf. Used by the preview route and
+ * envelopeSync.sendContract.
+ *
+ * Price table (see the header): a DRAFT prints today's prices and freezes
+ * them on the contract (freezePriceTable, skipped with freeze:false or without
+ * a database); any other contract prints its frozen table. The rows used are
+ * also returned through opts.onPriceTable(rows) for callers that store them
+ * elsewhere.
  * @param {object} contract
  * @param {{signers?: import('./signers').SignerSpec[], termsVersion?: string, setting?: object,
- *   template?: object|null}} [opts]  template:null forces the built-in wording
+ *   template?: object|null, priceTable?: Array<object>, freeze?: boolean, onPriceTable?: (rows: Array<object>) => void}} [opts]
+ *   template:null forces the built-in wording
  * @returns {Promise<Buffer>}
  */
 async function renderAgreementForContract(contract, opts = {}) {
@@ -532,7 +689,10 @@ async function renderAgreementForContract(contract, opts = {}) {
   } catch (err) {
     console.warn('[contracts] agreement context failed, using the built-in wording:', err.message);
   }
-  return buildAgreementPdf(agreementData(c, { termsVersion, signers: opts.signers, template, ctx }));
+  const table = priceTableFor(c, opts);
+  if (table.fresh && opts.freeze !== false && c._id) await freezePriceTable(c._id, table.rows);
+  if (typeof opts.onPriceTable === 'function') opts.onPriceTable(table.rows);
+  return buildAgreementPdf(agreementData(c, { termsVersion, signers: opts.signers, template, ctx, priceTable: table.rows }));
 }
 
 module.exports = {
@@ -548,4 +708,12 @@ module.exports = {
   buildAgreementPdf,
   renderAgreementForContract,
   fmtDate,
+  // price table (pure + the freeze write)
+  buildPriceTable,
+  describeRow,
+  storedPriceTable,
+  priceTableFor,
+  applyPriceTableToContext,
+  freezePriceTable,
+  _deps: deps,
 };

@@ -416,8 +416,20 @@ function quote(pkg) {
   };
 }
 
-// The `pricing` subdocument stored on AlarmContract once the package is known
-// (the snapshot — see the header).
+// A frozen price-table row (AlarmContract.priceTable, written by
+// agreementPdf when the agreement is rendered) for `pkg`, or null. Only a row
+// with a usable unit price counts; `table` may be anything (legacy contracts
+// have none).
+function priceTableRow(table, pkg) {
+  if (!Array.isArray(table) || typeof pkg !== 'string') return null;
+  const row = table.map(plain).find((r) => r && r.package === pkg);
+  return row && Number.isInteger(Number(row.unitCents)) && Number(row.unitCents) > 0 ? row : null;
+}
+
+// The money part of the `pricing` subdocument stored on AlarmContract once the
+// package is known (the snapshot — see the header), at today's configured
+// price. Kept to these five fields (the Settings track's tests pin the
+// shape); what the completion tail actually stores is snapshotFor() below.
 function pricingFor(pkg) {
   const q = quote(pkg);
   return {
@@ -426,6 +438,56 @@ function pricingFor(pkg) {
     taxCents: q.taxCents,
     totalCents: q.totalCents,
     currency: q.currency,
+  };
+}
+
+/**
+ * The full `pricing` snapshot for a contract whose package is now known:
+ * pricingFor() plus `label` / `taxLabel`, so receipts, the portal and the
+ * lists never have to look the package up again (and keep the right words
+ * after a package is renamed). With `priceTable` (the contract's frozen table,
+ * AlarmContract.priceTable) the numbers are the ROW PRINTED ON THE AGREEMENT
+ * the homeowner signed, whatever the catalog says today; without a matching
+ * row (legacy contracts) they are today's configured price.
+ * @param {string} pkg
+ * @param {{priceTable?: Array<object>|null}} [opts]
+ * @returns {{unitCents: number, taxBps: number, taxCents: number, totalCents: number, currency: string, label: string, taxLabel: string}}
+ * @throws invalid_package (no row and the package is not configured)
+ */
+function snapshotFor(pkg, { priceTable = null } = {}) {
+  const row = priceTableRow(priceTable, pkg);
+  if (row) {
+    const unitCents = Number(row.unitCents);
+    const taxBps = Number.isInteger(Number(row.taxBps)) ? Number(row.taxBps) : state.taxBps;
+    const taxCents = Number.isInteger(Number(row.taxCents)) ? Number(row.taxCents) : taxFor(unitCents, taxBps);
+    const totalCents = Number.isInteger(Number(row.totalCents)) ? Number(row.totalCents) : unitCents + taxCents;
+    return {
+      unitCents,
+      taxBps,
+      taxCents,
+      totalCents,
+      currency: str(row.currency, 10).toLowerCase() || state.currency,
+      label: str(row.label, LIMITS.labelMax) || (isValidPackage(pkg) ? PACKAGES[pkg].label : String(pkg)),
+      taxLabel: str(row.taxLabel, LIMITS.taxLabelMax) || state.taxLabel,
+    };
+  }
+  const q = quote(pkg);
+  return { ...pricingFor(pkg), label: q.label, taxLabel: q.taxLabel };
+}
+
+/**
+ * Display labels for a stored contract (pure): the snapshot's own label /
+ * taxLabel, else the configured package / tax (legacy snapshots), else the key.
+ * @param {{package?: string, pricing?: {label?: string, taxLabel?: string}}} contract
+ * @returns {{packageLabel: string, taxLabel: string}}
+ */
+function labelsFor(contract) {
+  const c = plain(contract) || {};
+  const snap = plain(c.pricing) || {};
+  const pkg = isValidPackage(c.package) ? PACKAGES[c.package] : null;
+  return {
+    packageLabel: str(snap.label, LIMITS.labelMax) || (pkg ? pkg.label : c.package ? String(c.package) : ''),
+    taxLabel: str(snap.taxLabel, LIMITS.taxLabelMax) || state.taxLabel,
   };
 }
 
@@ -496,6 +558,9 @@ module.exports = {
   formatTaxRate,
   quote,
   pricingFor,
+  snapshotFor,
+  priceTableRow,
+  labelsFor,
   allQuotes,
   fmtCad,
   describeQuote,

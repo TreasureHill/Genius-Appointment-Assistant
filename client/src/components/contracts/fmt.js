@@ -56,6 +56,126 @@ export const plural = (n, word, pluralWord) => `${Number(n || 0).toLocaleString(
 
 export const ROLE_LABEL = { buyer: 'Buyer', coBuyer: 'Co-buyer', thirdBuyer: 'Third buyer' };
 
+// ---------------------------------------------------------------------------
+// Configured packages + tax (design §1 F)
+// ---------------------------------------------------------------------------
+// Package names, prices and the tax label are editable in Monitoring settings
+// (Packages & pricing), so the admin screens never print the code defaults
+// when something else is known. Order of preference for a contract:
+//   1. its own pricing snapshot / row: pricing.label, pricing.taxLabel,
+//      packageLabel, taxLabel — what this homeowner actually signed for
+//   2. the configured packages and tax from GET /api/settings → alarm
+//      (pricingFromAlarm; bits.jsx usePricingConfig caches one read per page)
+//   3. the built-in names below and 'HST' / 13%
+// Amounts always come from the snapshot (the server computes tax); only the
+// words are resolved here. Pure, so it is unit-tested outside the browser.
+
+// The names the code shipped with: the last resort, never the first choice.
+export const PACKAGE_LABEL = {
+  basic: 'Basic Monitoring',
+  smart: 'Smart Monitoring',
+};
+
+// "13%" / "13.5%" for basis points (mirrors pricing.formatTaxRate).
+export function formatTaxRate(bps) {
+  const pct = Number(bps) / 100;
+  if (!Number.isFinite(pct)) return '';
+  return `${Number.isInteger(pct) ? pct : pct.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}%`;
+}
+
+const str = (v) => (v == null ? '' : String(v).trim());
+const cents = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+
+// What the screens render before (or without) a settings read: the built-in
+// packages with no prices, 13% HST. `configured: false` says so, so copy that
+// quotes amounts (the lot card) stays silent instead of quoting old prices.
+export const DEFAULT_PRICING = Object.freeze({
+  configured: false,
+  packages: Object.entries(PACKAGE_LABEL).map(([key, label]) => ({ key, label, desc: '', unitCents: null, taxCents: null, totalCents: null, enabled: true })),
+  labels: { ...PACKAGE_LABEL },
+  taxLabel: 'HST',
+  taxBps: 1300,
+  taxRate: '13%',
+});
+
+// GET /api/settings → alarm → the pricing config the screens use:
+// { configured, packages: [{ key, label, desc, unitCents, taxCents, totalCents,
+//   enabled }], labels: { key → label }, taxLabel, taxBps, taxRate }.
+// Tolerates an older server (no packages / tax block, legacy `package` key on
+// the rows, flat taxBps / taxLabel): anything missing keeps the default.
+export function pricingFromAlarm(alarm) {
+  const a = alarm && typeof alarm === 'object' ? alarm : {};
+  const tax = a.tax && typeof a.tax === 'object' ? a.tax : {};
+  const taxBps = cents(tax.taxBps) ?? cents(a.taxBps);
+  const taxLabel = str(tax.taxLabel) || str(a.taxLabel);
+  const packages = (Array.isArray(a.packages) ? a.packages : [])
+    .map((p) => {
+      const key = str(p && (p.key || p.package)).toLowerCase();
+      if (!key) return null;
+      return {
+        key,
+        label: str(p.label) || PACKAGE_LABEL[key] || key,
+        desc: str(p.desc),
+        unitCents: cents(p.unitCents),
+        taxCents: cents(p.taxCents),
+        totalCents: cents(p.totalCents),
+        enabled: p.enabled !== false,
+      };
+    })
+    .filter(Boolean);
+  const configured = packages.length > 0 || Boolean(taxLabel) || taxBps != null;
+  if (!configured) return DEFAULT_PRICING;
+  const bps = taxBps == null ? DEFAULT_PRICING.taxBps : taxBps;
+  return {
+    configured: true,
+    packages: packages.length ? packages : DEFAULT_PRICING.packages,
+    labels: packages.length ? Object.fromEntries(packages.map((p) => [p.key, p.label])) : { ...PACKAGE_LABEL },
+    taxLabel: taxLabel || DEFAULT_PRICING.taxLabel,
+    taxBps: bps,
+    taxRate: str(tax.rate) || formatTaxRate(bps),
+  };
+}
+
+// The package name for a contract (detail payload, list row or the lot's
+// summary): its own snapshot / row label first, then the configured name,
+// then the built-in one, then the bare key. '' when no package is chosen.
+export function packageLabelFor(contract, config) {
+  const c = contract || {};
+  const pricing = c.pricing && typeof c.pricing === 'object' ? c.pricing : {};
+  const key = str(c.package);
+  const labels = (config && config.labels) || {};
+  return str(pricing.label) || str(c.packageLabel) || (key && (labels[key] || PACKAGE_LABEL[key])) || key;
+}
+
+// The tax label next to a contract's amounts: its snapshot first (that is the
+// tax it is charged), then the configured label, then HST.
+export function taxLabelFor(contract, config) {
+  const c = contract || {};
+  const pricing = c.pricing && typeof c.pricing === 'object' ? c.pricing : {};
+  return str(pricing.taxLabel) || str(c.taxLabel) || (config && str(config.taxLabel)) || DEFAULT_PRICING.taxLabel;
+}
+
+// The packages a staff member can set by hand (the "signed without a
+// package" repair), in display order: the configured ones that are enabled
+// (plus a disabled one the contract already points at, so it stays
+// selectable), or the built-in pair when nothing is configured.
+export function packageOptions(config, current) {
+  const list = (config && Array.isArray(config.packages) && config.packages.length ? config.packages : DEFAULT_PRICING.packages).filter((p) => p.enabled || p.key === current);
+  return list.map((p) => ({ key: p.key, label: p.label }));
+}
+
+// "Basic Monitoring $24.99 or Smart Monitoring $32.99 a month + HST" from the
+// configured packages, for copy that quotes today's prices. '' until the
+// config has been read (so no screen quotes the code defaults) or when no
+// enabled package has a price.
+export function packagesPhrase(config) {
+  if (!config || !config.configured) return '';
+  const priced = (config.packages || []).filter((p) => p.enabled && p.unitCents != null);
+  if (!priced.length) return '';
+  const money = (c) => `$${(c / 100).toFixed(2)}`;
+  return `${priced.map((p) => `${p.label} ${money(p.unitCents)}`).join(' or ')} a month + ${config.taxLabel}`;
+}
+
 // ContractEvent.actor → who did it, for the history lists.
 export const EVENT_ACTOR_LABEL = {
   user: 'Staff',

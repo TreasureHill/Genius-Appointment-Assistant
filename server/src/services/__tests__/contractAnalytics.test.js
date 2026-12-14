@@ -365,6 +365,55 @@ t('validProjectIds drops junk', () => {
   assert.deepStrictEqual(a.validProjectIds([P1, { $ne: null }]), [P1]);
 });
 
+group('clients csv');
+const pricing = require('../contracts/pricing');
+const CLIENT_CSV_HEADER = (tax) =>
+  `Homeowner(s),Emails,Contract,Status,Project,Lot,Address,Account,Installation,Installed on,Package,Monthly (pre-tax),Monthly incl. ${tax},Next charge,Signed,Code sheet,Welcome packet,Codes version,Pay link sent,Last pay link`;
+t('clientsToCsv: the Clients columns (account, installation, documents, codes version, pay link), dates, dollars, defused formulas', () => {
+  const full = a.toClientRow(
+    contract('a1', {
+      status: 'active',
+      signedAt: D('2026-03-01T15:00:00Z'),
+      billing: { status: 'active', startedAt: D('2026-03-10T15:00:00Z'), paidCount: 9, currentPeriodEnd: D('2026-12-20T15:00:00Z'), customerId: 'cus_SECRET' },
+      purchasers: [{ role: 'buyer', name: '=HYPERLINK("x")', email: 'alex@example.com' }, { role: 'coBuyer', name: 'Casey Example', email: 'casey@example.com' }],
+      property: { projectName: 'Sereno', lotNumber: 'L1', address: '1 Main St, King City' },
+      alarm: { accountNumber: 'AK84501', installationStatus: 'installed', installedOn: D('2026-12-01T12:00:00Z'), codesVersion: 2, users: [{ name: 'Alex', type: 'main' }] },
+      payLink: { lastSentAt: D('2026-11-01T12:00:00Z'), sentCount: 2 },
+    }),
+    { now: NOW, documents: { signed: { id: 'd3', createdAt: D('2026-03-01T00:00:00Z') }, certificate: null, codeSheet: { id: 'd4', createdAt: D('2026-11-21T00:00:00Z') }, welcomePacket: { id: 'd2', createdAt: D('2026-12-05T00:00:00Z') } } }
+  );
+  const bare = a.toClientRow(contract('e5', { status: 'awaiting_payment', signedAt: D('2026-12-10T15:00:00Z') }), { now: NOW });
+  const lines = a.clientsToCsv([full, bare], { taxLabel: 'HST' }).split('\r\n');
+  assert.strictEqual(lines[0], CLIENT_CSV_HEADER('HST'));
+  assert.strictEqual(
+    lines[1],
+    `"'=HYPERLINK(""x"") & Casey Example",alex@example.com; casey@example.com,GA-2026-000a1,active,Sereno,L1,"1 Main St, King City",AK84501,installed,2026-12-01,Smart Monitoring,32.99,37.28,2026-12-20,2026-03-01,2026-11-21,2026-12-05,2,2,2026-11-01`
+  );
+  assert.strictEqual(lines[2], 'Buyer e5,,GA-2026-000e5,awaiting_payment,Sereno,Le5,e5 Main St,,pending,,Smart Monitoring,32.99,37.28,,2026-12-10,,,0,0,');
+  assert.deepStrictEqual(lines.slice(3), [''], 'CRLF-terminated, nothing after the last row');
+  assert.strictEqual(lines[0].split(',').length, a.clientCsvColumns('HST').length, 'one header per column');
+  assert.strictEqual(lines[1].includes('cus_SECRET'), false, 'provider ids stay out');
+});
+t('clientsToCsv: the tax column header carries the configured label, never a hard-coded HST', () => {
+  assert.strictEqual(a.clientsToCsv([], { taxLabel: 'GST' }).split('\r\n')[0], CLIENT_CSV_HEADER('GST'));
+  assert.strictEqual(a.clientsToCsv([]).split('\r\n')[0], CLIENT_CSV_HEADER(pricing.getTax().taxLabel), 'default = pricing.getTax()');
+  assert.strictEqual(a.clientsToCsv([], { taxLabel: '  ' }).split('\r\n')[0], CLIENT_CSV_HEADER('tax'), 'a blank label still yields a header');
+  assert.strictEqual(a.clientsToCsv([]).split('\r\n').length, 2, 'header only when there are no rows');
+});
+t('clientsToCsv never carries code material: the columns read only toClientRow bookkeeping', () => {
+  const row = a.toClientRow(
+    contract('a1', { status: 'active', alarm: { accountNumber: 'AK84501', codesVersion: 3, users: [{ name: 'Alex', type: 'main' }], callList: [{ name: 'Mom', phone: '555' }] } }),
+    { now: NOW }
+  );
+  // Even if a caller smuggled secrets onto the row, no column reads them.
+  row.codes = { passcode: 'Maple Tiger', duressPin: '4719', pins: [{ pin: '2580' }] };
+  row.alarm.codes = row.codes;
+  const csv = a.clientsToCsv([row], { taxLabel: 'HST' });
+  assert.ok(!/Maple Tiger|4719|2580|passcode|duress/i.test(csv), csv);
+  assert.ok(csv.includes(',AK84501,'), 'the account number is there');
+  assert.ok(/,3,0,\r\n$/.test(csv), 'codes version 3, pay link sent 0, no last pay link');
+});
+
 group('projections: no Mongo path collisions');
 const metrics = require('../contracts/metrics');
 t('mergeFields: dedupes and drops a subpath when its parent is listed', () => {
@@ -446,7 +495,7 @@ const savedEnv = { stripe: { ...env.stripe }, docusign: { ...env.docusign } };
 let prevStripeClient = null;
 let server;
 let base;
-const calls = { analytics: [], clients: [], csv: [], finds: [], retries: [], events: [] };
+const calls = { analytics: [], clients: [], clientsCsv: [], csv: [], finds: [], retries: [], events: [] };
 const W = (n) => `64e00000000000000000000${n}`;
 const webhookRows = {
   [W(1)]: { _id: W(1), provider: 'stripe', eventId: 'evt_1', type: 'invoice.paid', objectId: 'in_1', status: 'failed', attempts: 2, error: 'boom', receivedAt: D('2026-12-01T00:00:00Z') },
@@ -482,6 +531,10 @@ t('start test server with stubbed deps', async () => {
     clientsRows: async (q) => {
       calls.clients.push(q);
       return { items: [], total: 0, page: 1, pages: 1, limit: 25, summary: {} };
+    },
+    clientsCsv: async (q) => {
+      calls.clientsCsv.push(q);
+      return a.clientsToCsv([], { taxLabel: 'HST' });
     },
     paymentsCsv: async (f) => {
       calls.csv.push(f);
@@ -582,6 +635,28 @@ t('GET /payments.csv: dates must be single strings; CSV headers, BOM and a range
   const today = await call('GET', '/payments.csv');
   assert.match(today.headers.get('content-disposition'), /monitoring-payments-\d{4}-\d{2}-\d{2}\.csv/);
 });
+t('GET /clients.csv: the Clients filters (installation, docs, account included) pass through; same guards as /clients; CSV headers + BOM', async () => {
+  for (const q of ['q=a&q=b', `q=${'x'.repeat(201)}`, 'installation[]=installed', 'docs=missing&docs=missing', 'sort=a&sort=b']) {
+    const r = await call('GET', `/clients.csv?${q}`);
+    assert.strictEqual(r.status, 400, q);
+    assert.strictEqual(r.json.error, 'validation_failed', q);
+  }
+  assert.strictEqual(calls.clientsCsv.length, 0, 'nothing fetched on a bad request');
+  const r = await call('GET', `/clients.csv?q=jane&installation=installed&docs=missing&account=1&status=active&status=past_due&project=${P1}&sort=account`);
+  assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+  assert.deepStrictEqual(calls.clientsCsv[0], { q: 'jane', installation: 'installed', docs: 'missing', account: '1', status: ['active', 'past_due'], project: P1, sort: 'account' });
+  assert.match(r.headers.get('content-type'), /^text\/csv; charset=utf-8/);
+  assert.match(r.headers.get('content-disposition'), /^attachment; filename="monitoring-clients-\d{4}-\d{2}-\d{2}\.csv"$/);
+  assert.strictEqual(r.headers.get('x-content-type-options'), 'nosniff');
+  assert.strictEqual(r.headers.get('cache-control'), 'private, no-store');
+  assert.ok(r.text.startsWith(`\uFEFF${CLIENT_CSV_HEADER('HST')}\r\n`), JSON.stringify(r.text.slice(0, 60)));
+  assert.strictEqual(calls.clients.length, 1, 'the JSON list was not called for the CSV');
+  // GET /clients still answers JSON: the two paths do not shadow each other.
+  const json = await call('GET', '/clients?installation=installed');
+  assert.strictEqual(json.status, 200);
+  assert.deepStrictEqual(json.json.items, []);
+  assert.strictEqual(calls.clients.length, 2);
+});
 t('GET /webhooks: limit / status / provider validation, bookkeeping rows only, counts', async () => {
   for (const q of ['limit=0', 'limit=501', 'limit=abc', 'limit=5&limit=6', 'status=bogus', 'provider=bogus', 'provider[]=stripe']) {
     const r = await call('GET', `/webhooks?${q}`);
@@ -656,6 +731,110 @@ t('stop test server + restore deps, env and the Stripe client', async () => {
   Object.assign(env.docusign, savedEnv.docusign);
   stripeClient._setClientForTests(prevStripeClient);
   assert.strictEqual(extra._deps.analytics(), a, 'real analytics module back in place');
+});
+
+group('scripts/seedBoot.migrateAlarmDefaults arms the account counter (stubbed Setting.collection, no DB)');
+const seedBoot = require('../../scripts/seedBoot');
+const Setting = require('../../models/Setting');
+// A tiny stand-in for the stored singleton: matches the two filters the
+// migration uses (equality and {$exists:false} on dotted paths) and applies
+// a $set of dotted paths, so the tests see what Mongo would keep.
+const getPath = (doc, path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), doc);
+function setPath(doc, path, value) {
+  const keys = path.split('.');
+  let o = doc;
+  for (const k of keys.slice(0, -1)) {
+    if (o[k] == null || typeof o[k] !== 'object') o[k] = {};
+    o = o[k];
+  }
+  o[keys[keys.length - 1]] = value;
+}
+function storedMatches(doc, filter) {
+  return Object.entries(filter).every(([k, v]) => {
+    if (v && typeof v === 'object' && '$exists' in v) return (getPath(doc, k) !== undefined) === v.$exists;
+    return getPath(doc, k) === v;
+  });
+}
+// Runs the migration against `doc` with console captured; `fail` makes the
+// n-th updateOne reject. Returns { result, writes, logs, errors, doc }.
+async function runMigration(doc, { fail = -1 } = {}) {
+  const writes = [];
+  const logs = [];
+  const errors = [];
+  const saved = { updateOne: Setting.collection.updateOne, log: console.log, error: console.error };
+  Setting.collection.updateOne = async (filter, update) => {
+    writes.push({ filter, update });
+    if (writes.length - 1 === fail) throw new Error('connection reset');
+    if (!doc || !storedMatches(doc, filter)) return { matchedCount: 0, modifiedCount: 0 };
+    for (const [k, v] of Object.entries(update.$set)) setPath(doc, k, v);
+    return { matchedCount: 1, modifiedCount: 1 };
+  };
+  console.log = (...args) => logs.push(args.join(' '));
+  console.error = (...args) => errors.push(args.join(' '));
+  try {
+    return { result: await seedBoot.migrateAlarmDefaults(), writes, logs, errors, doc };
+  } finally {
+    Setting.collection.updateOne = saved.updateOne;
+    console.log = saved.log;
+    console.error = saved.error;
+  }
+}
+t('exports the counter defaults the schema promises (84500 → AK84501) and the filter keyed on the counter itself', () => {
+  assert.deepStrictEqual(seedBoot.ACCOUNT_COUNTER_DEFAULTS, { 'alarm.accountSeq': 84500, 'alarm.accountPrefix': 'AK', 'alarm.accountDigits': 5 });
+  assert.deepStrictEqual(seedBoot.ACCOUNT_COUNTER_FILTER, { key: 'singleton', 'alarm.accountSeq': { $exists: false } });
+  assert.strictEqual(seedBoot.firstAccountNumber(), 'AK84501');
+  // The same defaults the Setting schema applies to a fresh singleton.
+  const fresh = new Setting({ key: 'singleton' }).toObject();
+  assert.strictEqual(fresh.alarm.accountSeq, 84500);
+  assert.strictEqual(fresh.alarm.accountPrefix, 'AK');
+  assert.strictEqual(fresh.alarm.accountDigits, 5);
+});
+t('main-shaped singleton (no alarm group at all): adds the PR #52 group AND arms the counter, in two statements', async () => {
+  const { result, writes, logs, doc } = await runMigration({ key: 'singleton', emailFromName: 'Genius' });
+  assert.deepStrictEqual(result, { alarmGroupAdded: true, accountCounterArmed: true });
+  assert.strictEqual(writes.length, 2);
+  assert.deepStrictEqual(writes[0].filter, { key: 'singleton', alarm: { $exists: false } });
+  assert.strictEqual(writes[0].update.$set.alarm.contractSeq, 0);
+  assert.deepStrictEqual(writes[1].filter, { key: 'singleton', 'alarm.accountSeq': { $exists: false } });
+  assert.deepStrictEqual(writes[1].update, { $set: { 'alarm.accountSeq': 84500, 'alarm.accountPrefix': 'AK', 'alarm.accountDigits': 5 } });
+  assert.strictEqual(doc.alarm.accountSeq, 84500, 'a raw $inc now yields 84501 → AK84501, not 1 → AK00001');
+  assert.strictEqual(doc.alarm.contractSeq, 0, 'the PR #52 fields are still written');
+  assert.strictEqual(doc.emailFromName, 'Genius', 'nothing else touched');
+  assert.ok(logs.some((l) => l.includes('[migration] added alarm monitoring settings defaults')), logs.join('\n'));
+  assert.ok(logs.some((l) => /\[migration\] armed the monitoring account counter at 84500 \(next number AK84501\)/.test(l)), logs.join('\n'));
+});
+t('PR #52-shaped singleton (alarm group, no counter): the group write matches nothing, the counter is still armed', async () => {
+  const { result, writes, logs, doc } = await runMigration({ key: 'singleton', alarm: { contractSeq: 7, termsVersion: '2026-11' } });
+  assert.deepStrictEqual(result, { alarmGroupAdded: false, accountCounterArmed: true });
+  assert.strictEqual(writes.length, 2, 'the counter statement runs whether or not the group existed');
+  assert.deepStrictEqual(doc.alarm, { contractSeq: 7, termsVersion: '2026-11', accountSeq: 84500, accountPrefix: 'AK', accountDigits: 5 });
+  assert.ok(!logs.some((l) => l.includes('added alarm monitoring settings defaults')));
+  assert.ok(logs.some((l) => l.includes('armed the monitoring account counter')));
+});
+t('a stored counter is never overwritten (not even prefix / digits), and nothing is logged', async () => {
+  const stored = { key: 'singleton', alarm: { contractSeq: 7, accountSeq: 84507, accountPrefix: 'AP', accountDigits: 6 } };
+  const { result, writes, logs, doc } = await runMigration(stored);
+  assert.deepStrictEqual(result, { alarmGroupAdded: false, accountCounterArmed: false });
+  assert.strictEqual(writes.length, 2);
+  assert.deepStrictEqual(doc.alarm, { contractSeq: 7, accountSeq: 84507, accountPrefix: 'AP', accountDigits: 6 });
+  assert.deepStrictEqual(logs, []);
+  // A counter that was explicitly set to 0 is "stored" too: $exists, not truthiness.
+  const zero = await runMigration({ key: 'singleton', alarm: { accountSeq: 0 } });
+  assert.strictEqual(zero.result.accountCounterArmed, false);
+  assert.strictEqual(zero.doc.alarm.accountSeq, 0);
+});
+t('a failing write never throws (startup must not block) and the counter statement still runs after a failed group write', async () => {
+  const { result, writes, errors, doc } = await runMigration({ key: 'singleton' }, { fail: 0 });
+  assert.deepStrictEqual(result, { alarmGroupAdded: false, accountCounterArmed: true });
+  assert.strictEqual(writes.length, 2);
+  assert.strictEqual(doc.alarm.accountSeq, 84500);
+  assert.ok(errors.some((e) => /alarm settings defaults failed: connection reset/.test(e)), errors.join('\n'));
+  const second = await runMigration({ key: 'singleton', alarm: {} }, { fail: 1 });
+  assert.deepStrictEqual(second.result, { alarmGroupAdded: false, accountCounterArmed: false });
+  assert.ok(second.errors.some((e) => /monitoring account counter default failed: connection reset/.test(e)));
+  // No singleton yet (first ever boot): nothing matches, nothing breaks; Mongoose's create() writes the schema defaults.
+  const none = await runMigration(null);
+  assert.deepStrictEqual(none.result, { alarmGroupAdded: false, accountCounterArmed: false });
 });
 
 module.exports = done();

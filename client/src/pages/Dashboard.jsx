@@ -4,6 +4,7 @@ import { api } from '../api';
 import { ActivityRow } from './Activity.jsx';
 import { useTimezone } from '../timezone.jsx';
 import { fmtDateTime, fmtDayLabel, fmtTime, relativeTime } from '../time';
+import { usePricingConfig } from '../components/contracts/bits.jsx';
 
 function RecentActivity() {
   const [items, setItems] = useState([]);
@@ -130,7 +131,8 @@ function IntegrationHealth({ name, h, extra }) {
         </div>
         <span className="badge pending">not set up</span>
         <div className="muted" style={{ fontSize: 11, marginTop: 2, maxWidth: 240 }}>
-          <Link to="/settings#monitoring-billing">configure in Settings</Link>
+          {/* Stripe / DocuSign live under Monitoring settings › Integrations. */}
+          <Link to="/contracts/settings?tab=integrations">configure in Monitoring settings</Link>
         </div>
       </div>
     );
@@ -158,6 +160,8 @@ export default function Dashboard() {
   const [d, setD] = useState(null);
   const [err, setErr] = useState('');
   const { timezone: ctxTz } = useTimezone();
+  // The tax label is configurable (Monitoring settings › Packages & pricing).
+  const pricing = usePricingConfig();
 
   useEffect(() => {
     api.get('/api/dashboard').then(setD).catch((e) => setErr(e.message));
@@ -247,7 +251,7 @@ export default function Dashboard() {
           </h2>
           <div className="tiles">
             <Tile label="Active subscriptions" value={d.alarm.active || 0} accent={d.alarm.active ? 'ok' : ''} to="/contracts?status=active" title="Active monitoring contracts" />
-            <Tile label="MRR (before HST)" value={cad.format((d.alarm.mrrCents || 0) / 100)} to="/contracts" title="Monthly recurring monitoring revenue" />
+            <Tile label={`MRR (before ${pricing.taxLabel})`} value={cad.format((d.alarm.mrrCents || 0) / 100)} to="/contracts" title="Monthly recurring monitoring revenue" />
             <Tile
               label="Past due"
               value={d.alarm.pastDue || 0}
