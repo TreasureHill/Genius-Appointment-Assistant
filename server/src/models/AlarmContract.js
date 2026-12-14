@@ -81,7 +81,16 @@ const AlarmContractSchema = new mongoose.Schema(
     // staff for paper / package_missing contracts.
     // Not an enum any more: packages are configurable (Setting.alarm.packages,
     // validated with pricing.isValidPackage).
-    package: { type: String, default: null },
+    package: {
+      type: String,
+      default: null,
+      // Lazy require: pricing is pure, but keeping it out of the module's top
+      // level avoids a cycle when pricing grows settings-aware helpers.
+      validate: {
+        validator: (v) => v == null || require('../services/contracts/pricing').isValidPackage(v),
+        message: (props) => `Unknown monitoring package "${props.value}"`,
+      },
+    },
     packageChosenAt: { type: Date, default: null },
     packageSource: { type: String, enum: ['', 'docusign', 'admin', 'paper'], default: '' },
     pricing: {
