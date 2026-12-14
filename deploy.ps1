@@ -106,25 +106,38 @@ if ($existing) {
 }
 
 # 5. Start the production server ----------------------------------------------
-Section "Starting server in production mode (detached)"
-$env:NODE_ENV = "production"
-$env:PORT     = "$Port"
-$env:HOST     = "$ListenHost"
-$HealthHost   = if ($ListenHost) { $ListenHost } else { "localhost" }
-# Roll the logs so they don't grow forever. Keep last run as .prev.
-if (Test-Path $ServerLog) { Move-Item -Force $ServerLog "$ServerLog.prev" }
-if (Test-Path $ServerErr) { Move-Item -Force $ServerErr "$ServerErr.prev" }
+$HealthHost = if ($ListenHost) { $ListenHost } else { "localhost" }
+# A server started from an RDP session dies when that session signs out. When
+# the "Genius server" startup task exists (docs/vps-deploy-runbook.md, section 4) the
+# server is started THROUGH it instead, so node runs as SYSTEM and survives
+# sign-outs and reboots; the task's own -ListenHost applies then.
+$startupTask = Get-ScheduledTask -TaskName "Genius server" -ErrorAction SilentlyContinue
+if ($startupTask) {
+    Section "Starting server through the scheduled task 'Genius server' (runs as SYSTEM)"
+    Stop-ScheduledTask -TaskName "Genius server" -ErrorAction SilentlyContinue
+    Start-ScheduledTask -TaskName "Genius server"
+    $HealthHost = "localhost"
+    Write-Host "   task started; logs: $ServerLog"
+} else {
+    Section "Starting server in production mode (detached, this session)"
+    $env:NODE_ENV = "production"
+    $env:PORT     = "$Port"
+    $env:HOST     = "$ListenHost"
+    # Roll the logs so they don't grow forever. Keep last run as .prev.
+    if (Test-Path $ServerLog) { Move-Item -Force $ServerLog "$ServerLog.prev" }
+    if (Test-Path $ServerErr) { Move-Item -Force $ServerErr "$ServerErr.prev" }
 
-$proc = Start-Process -FilePath "npm.cmd" `
-    -ArgumentList "start" `
-    -WorkingDirectory $RepoDir `
-    -RedirectStandardOutput $ServerLog `
-    -RedirectStandardError  $ServerErr `
-    -WindowStyle Hidden `
-    -PassThru
+    $proc = Start-Process -FilePath "npm.cmd" `
+        -ArgumentList "start" `
+        -WorkingDirectory $RepoDir `
+        -RedirectStandardOutput $ServerLog `
+        -RedirectStandardError  $ServerErr `
+        -WindowStyle Hidden `
+        -PassThru
 
-Write-Host "   started node, PID $($proc.Id)"
-Write-Host "   logs: $ServerLog"
+    Write-Host "   started node, PID $($proc.Id)"
+    Write-Host "   logs: $ServerLog"
+}
 
 # Wait a few seconds and confirm it's actually listening
 Section "Health check on http://${HealthHost}:$Port/api/health"

@@ -70,7 +70,7 @@ The new code **refuses to start in production without a real `JWT_SECRET`** (and
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-Open it in Notepad (`notepad .env`, save as plain UTF-8, one variable per line) and set:
+Open it in Notepad (`notepad .env`, save as plain UTF-8, one variable per line; a UTF-8 BOM and Windows line endings are fine) and set the values below. Quote any value that contains `#` (e.g. `SMTP_PASS="p#ss"`): an unquoted `#` starts a comment and everything after it is dropped.
 
 Required:
 
@@ -164,18 +164,41 @@ Restart after an `.env` change (no pull, no build; ~20 s):
 powershell -ExecutionPolicy Bypass -File C:\apps\Genius-Appointment-Assistant\start-server.ps1 -ListenHost 127.0.0.1
 ```
 
-**Reboots**: `deploy.ps1` starts a detached process that dies with the machine. If §0 found no scheduled task for the app, register one so the server comes back after a restart (Caddy as a service already does; check `Get-Service caddy` shows `StartType Automatic`):
+**Reboots and sign-outs**: a server started by `deploy.ps1` or `start-server.ps1` from your RDP session runs inside that logon session, so it dies when the machine restarts **and when you sign out** (disconnecting the session is fine). If §0 found no scheduled task for the app, register one so the server runs as SYSTEM and comes back after a restart (Caddy as a service already does; check `Get-Service caddy` shows `StartType Automatic`).
+
+The task runs as SYSTEM, which only sees the **machine** PATH, and `start-server.ps1` launches `npm.cmd` by name. This must print the folder holding `npm.cmd` (normally `C:\Program Files\nodejs\`, added by the official Node.js installer); if it prints nothing, reinstall Node with the MSI or put the full path to `npm.cmd` in `start-server.ps1`:
+
+```powershell
+$machinePath = [Environment]::ExpandEnvironmentVariables([Environment]::GetEnvironmentVariable('Path', 'Machine'))
+$machinePath -split ';' | Where-Object { $_ -and (Test-Path -LiteralPath "$($_.TrimEnd('\'))\npm.cmd" -ErrorAction SilentlyContinue) }
+```
+
+The task runs a **copy** of `start-server.ps1` kept outside the repo (`C:\genius-tools`), so a rollback to older code (§9) or a hard reset never removes the file the task points at:
 
 ```powershell
 $repo = "C:\apps\Genius-Appointment-Assistant"
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$repo\start-server.ps1`" -ListenHost 127.0.0.1" -WorkingDirectory $repo
+New-Item -ItemType Directory -Force -Path C:\genius-tools | Out-Null
+Copy-Item "$repo\start-server.ps1" C:\genius-tools\start-server.ps1 -Force
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File C:\genius-tools\start-server.ps1 -RepoDir `"$repo`" -ListenHost 127.0.0.1" -WorkingDirectory $repo
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName "Genius server" -Action $action -Trigger $trigger -Settings $settings -User "SYSTEM" -RunLevel Highest -Force
 Start-ScheduledTask -TaskName "Genius server"; Start-Sleep 25; Invoke-WebRequest -UseBasicParsing http://localhost:4000/api/health | Select-Object StatusCode
 ```
 
-Drop `-ListenHost 127.0.0.1` from the `$action` line if you did not use it in §3. Caddy does not need to change: only the Node process binds differently.
+Drop `-ListenHost 127.0.0.1` from the `$action` line if you did not use it in §3. Caddy does not need to change: only the Node process binds differently. `ExecutionTimeLimit` zero matters: with the default 3-day limit the Task Scheduler would kill node after three days.
+
+Once the task exists, **every restart goes through it**: this branch's `deploy.ps1` and `start-server.ps1` detect the task and restart through it automatically (the task's own `-ListenHost` applies then), so the `.env`-change restart above and the restarts in §6 and §7 keep the server under SYSTEM. If the server ever ends up in your own session anyway (an older `deploy.ps1` from `main`, or `start-server.ps1 -NoTask`), hand it back:
+
+```powershell
+Stop-ScheduledTask -TaskName "Genius server" -ErrorAction SilentlyContinue
+Get-NetTCPConnection -LocalPort 4000 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
+Start-ScheduledTask -TaskName "Genius server"; Start-Sleep 25
+Invoke-WebRequest -UseBasicParsing http://localhost:4000/api/health | Select-Object StatusCode
+Get-ScheduledTaskInfo -TaskName "Genius server" | Select-Object LastRunTime, LastTaskResult
+```
+
+`Stop-ScheduledTask` comes first because the task counts as running for as long as its `node` lives and `Start-ScheduledTask` does nothing for a running task. `LastTaskResult` 0 means `start-server.ps1` saw the health check pass; anything else: read `logs\server.err.log`.
 
 ## 5. First-time configuration in the browser
 
@@ -206,7 +229,7 @@ Drop `-ListenHost 127.0.0.1` from the `$action` line if you did not use it in §
    icacls C:\genius-secrets /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F"
    ```
 
-   (if the server runs under another account — §0's scheduled task user — add that account to the `icacls` grant). If `server.log` prints `[env] DOCUSIGN_PRIVATE_KEY_PATH could not be read`, the path or the permissions are wrong for the account that runs node: fix them and restart.
+   (the §4 task runs as SYSTEM, which the grant above covers; if the server runs under another account, add it to the `icacls` grant). If `logs\server.err.log` (not `server.log`: it is a warning, and both scripts send stderr there) prints `[env] DOCUSIGN_PRIVATE_KEY_PATH could not be read (ENOENT|EACCES) — DocuSign disabled`, the path or the permissions are wrong for the account that runs node: fix them and restart.
 2. Note your User ID (API Username) and Account ID. Fill `DOCUSIGN_*` in `.env`, restart.
 3. Settings → Integrations → DocuSign → **Grant consent** (log in as the sending user, Accept), then **Test connection**.
 4. Instant status updates: DocuSign Admin → Connect → enable HMAC, add a key, put it in `DOCUSIGN_CONNECT_HMAC_KEYS`, allow envelope-level Connect. Without it the app polls every 20 minutes.
@@ -234,7 +257,9 @@ Drop `-ListenHost 127.0.0.1` from the `$action` line if you did not use it in §
 **Code.** `deploy.ps1` always deploys a branch from GitHub, so rolling back means deploying what was live before:
 
 - **Option B** (you deployed the branch directly): `main` is untouched, so plain `deploy.ps1` (no `-Branch`) puts it back.
-- **Option A** (the branch was merged into `main`): on GitHub open the merged pull request and click **Revert** (merge the revert PR), then run `deploy.ps1` again. Without GitHub: `git checkout <commit from §0>` in the repo folder, `npm run build`, then `start-server.ps1` — and remember that the next `deploy.ps1` resets to `origin/main` again.
+- **Option A** (the branch was merged into `main`): on GitHub open the merged pull request and click **Revert** (merge the revert PR), then run `deploy.ps1` again. Without GitHub: `git checkout <commit from §0>` in the repo folder, `npm run build`, then `C:\genius-tools\start-server.ps1 -RepoDir C:\apps\Genius-Appointment-Assistant` — and remember that the next `deploy.ps1` resets to `origin/main` again.
+
+The rolled-back code has no `start-server.ps1`, and its `deploy.ps1` has no `-ListenHost` and no task hand-off: it starts the server in your session. The §4 task keeps working because it runs the copy in `C:\genius-tools`; after an old-style `deploy.ps1` run, hand the server back to the task with the Stop/Start block at the end of §4.
 
 **Database.** Normally leave it alone. The older code ignores the new collections (`documenttemplates`, `alarmsecrets`, `brandassets`, the `code_sheet` / `welcome_packet` rows in `contractdocuments`) and the new `Setting` / contract fields, so nothing has to be dropped and whatever was recorded while v2 ran stays. Restore the §1 dump **only if data was actually corrupted**, knowing that it discards everything written since the dump in the collections it restores (stop the server first, start it after):
 
