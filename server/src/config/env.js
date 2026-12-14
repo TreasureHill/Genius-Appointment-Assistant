@@ -116,6 +116,18 @@ const env = {
   hst: {
     registrationNumber: process.env.HST_REGISTRATION_NUMBER || '',
   },
+  // Resend (https://resend.com) as an outgoing email provider. Settings →
+  // Email provider picks SMTP or Resend ('auto' = Resend when the key is set).
+  // RESEND_FROM falls back to SMTP_FROM.
+  resend: {
+    apiKey: process.env.RESEND_API_KEY || '',
+    from: process.env.RESEND_FROM || process.env.SMTP_FROM || '',
+  },
+  // Key for secrets stored encrypted in Mongo (alarm panel codes). Blank =
+  // derived from JWT_SECRET; set it explicitly in production and back it up:
+  // changing it makes every stored code unreadable.
+  encryptionKey: process.env.APP_ENCRYPTION_KEY || '',
+  encryptionKeyDerived: false,
   // Stripe — monthly monitoring subscriptions via hosted Checkout. Prices live
   // in code (services/contracts/pricing.js) and are resolved in Stripe by
   // lookup_key unless overridden here.
@@ -170,6 +182,11 @@ if (!env.portal.jwtSecret) {
   env.portal.jwtSecret = crypto.createHmac('sha256', env.jwtSecret).update('portal').digest('hex');
   env.portal.jwtSecretDerived = true;
 }
+if (!env.encryptionKey) {
+  env.encryptionKey = crypto.createHmac('sha256', env.jwtSecret).update('secretbox').digest('hex');
+  env.encryptionKeyDerived = true;
+}
+env.resend.configured = Boolean(env.resend.apiKey && env.resend.from);
 
 // Stripe. mode comes from the key prefix (sk_test_/rk_test_ vs sk_live_/rk_live_);
 // the webhook route rejects events whose livemode disagrees.

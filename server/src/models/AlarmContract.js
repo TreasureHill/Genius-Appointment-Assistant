@@ -5,7 +5,7 @@ const {
   BILLING_STATUSES,
   deriveContractStatus,
 } = require('../services/contracts/status');
-const { PACKAGE_KEYS } = require('../services/contracts/pricing');
+
 
 const { ObjectId } = mongoose.Schema.Types;
 
@@ -79,7 +79,9 @@ const AlarmContractSchema = new mongoose.Schema(
     // ---- Package + price ----------------------------------------------------
     // Chosen by the primary purchaser inside DocuSign (radio group), or set by
     // staff for paper / package_missing contracts.
-    package: { type: String, enum: [...PACKAGE_KEYS, null], default: null },
+    // Not an enum any more: packages are configurable (Setting.alarm.packages,
+    // validated with pricing.isValidPackage).
+    package: { type: String, default: null },
     packageChosenAt: { type: Date, default: null },
     packageSource: { type: String, enum: ['', 'docusign', 'admin', 'paper'], default: '' },
     pricing: {
@@ -173,6 +175,12 @@ const AlarmContractSchema = new mongoose.Schema(
       lastRemindedAt: { type: Date, default: null },
       // "MM/YYYY" of the card we last sent an expiry notice for.
       lastCardExpiryNoticeFor: { type: String, default: '' },
+      // v2: repeated failed-payment reminders (Setting.alarm.failedPaymentReminderDays).
+      // failedNoticeForFailureAt = the billing.lastFailureAt the count belongs
+      // to; a new failure (or a successful payment) resets the count.
+      failedNoticeCount: { type: Number, default: 0 },
+      lastFailedNoticeAt: { type: Date, default: null },
+      failedNoticeForFailureAt: { type: Date, default: null },
     },
     invoiceEmails: {
       enabled: { type: Boolean, default: true },
@@ -187,6 +195,72 @@ const AlarmContractSchema = new mongoose.Schema(
       firstLoginAt: { type: Date, default: null },
     },
     paymentSetupNudgeSentAt: { type: Date, default: null },
+    // v2: repeated nudges (Setting.alarm.paymentSetupNudgeRepeatDays / maxPaymentSetupNudges).
+    paymentSetupNudgeCount: { type: Number, default: 0 },
+    // v2: the magic "set up your payment" link (services/contracts/paylink.js).
+    payLink: {
+      lastSentAt: { type: Date, default: null },
+      sentCount: { type: Number, default: 0 },
+    },
+
+    // ---- v2: the alarm account itself (docs/alarm-monitoring-v2-design.md) --
+    // Codes (PINs, passcode phrases) are NOT here: they live encrypted in
+    // AlarmSecret; only bookkeeping about them is stored on the contract.
+    alarm: {
+      accountNumber: { type: String, default: '' }, // "AK84501"; unique when set (index below)
+      accountAssignedAt: { type: Date, default: null },
+      codesVersion: { type: Number, default: 0 },
+      codesGeneratedAt: { type: Date, default: null },
+      codesViewedAt: { type: Date, default: null },
+      codesViewedBy: { type: String, default: '' },
+      // PIN holders (the first is the main user). PIN values are in AlarmSecret.
+      users: {
+        type: [
+          new mongoose.Schema(
+            {
+              name: { type: String, default: '', trim: true },
+              type: { type: String, enum: ['main', 'user'], default: 'user' },
+              purchaserIndex: { type: Number, default: null },
+            },
+            { _id: false }
+          ),
+        ],
+        default: [],
+      },
+      system: {
+        panelModel: { type: String, default: '' },
+        keypads: { type: String, default: '' },
+        sensors: { type: String, default: '' },
+        connection: { type: String, default: '' },
+        appName: { type: String, default: '' },
+        notes: { type: String, default: '' },
+      },
+      installationStatus: { type: String, enum: ['pending', 'scheduled', 'installed'], default: 'pending' },
+      installedOn: { type: Date, default: null }, // date-only (12:00 UTC)
+      installedBy: { type: String, default: '' },
+      installNotes: { type: String, default: '' },
+      callList: {
+        type: [
+          new mongoose.Schema(
+            {
+              name: { type: String, default: '', trim: true },
+              relationship: { type: String, default: '', trim: true },
+              phone: { type: String, default: '', trim: true },
+            },
+            { _id: false }
+          ),
+        ],
+        default: [],
+      },
+      // Generated PDFs (ContractDocument kinds code_sheet / welcome_packet).
+      documents: {
+        codeSheet: { type: ObjectId, ref: 'ContractDocument', default: null },
+        welcomePacket: { type: ObjectId, ref: 'ContractDocument', default: null },
+        codeSheetGeneratedAt: { type: Date, default: null },
+        welcomePacketGeneratedAt: { type: Date, default: null },
+        welcomePacketSentAt: { type: Date, default: null },
+      },
+    },
 
     // ---- Audit ----------------------------------------------------------------
     termsVersion: { type: String, default: '' },
@@ -204,6 +278,11 @@ AlarmContractSchema.index({ 'billing.subscriptionId': 1 }, { unique: true, spars
 AlarmContractSchema.index({ lot: 1, createdAt: -1 });
 AlarmContractSchema.index({ status: 1, 'billing.currentPeriodEnd': 1 });
 AlarmContractSchema.index({ project: 1, status: 1 });
+// Monitoring account numbers are unique once assigned ('' = not yet).
+AlarmContractSchema.index(
+  { 'alarm.accountNumber': 1 },
+  { unique: true, partialFilterExpression: { 'alarm.accountNumber': { $type: 'string', $gt: '' } }, name: 'unique_account_number' }
+);
 
 // Keep the stored status in step with the mirrors on every save().
 AlarmContractSchema.pre('save', function deriveStatus(next) {

@@ -41,6 +41,17 @@ const CONTRACT_EVENT_TYPES = [
   'admin_action',
   'alert',
   'note',
+  // v2: alarm account, codes, generated documents, pay link
+  'account_assigned',
+  'codes_generated',
+  'codes_regenerated',
+  'codes_viewed',
+  'document_generated',
+  'paylink_sent',
+  'system_updated',
+  'installed',
+  'welcome_packet_sent',
+  'settings_changed',
 ];
 
 const CONTRACT_EVENT_ACTORS = [

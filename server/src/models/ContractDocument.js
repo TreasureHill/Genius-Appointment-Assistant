@@ -7,7 +7,9 @@ const mongoose = require('mongoose');
 // hard cap. Never served statically — only through the authenticated admin /
 // portal download routes. List queries must use .select('-data').
 const MAX_DOCUMENT_BYTES = 15 * 1024 * 1024;
-const DOCUMENT_KINDS = ['agreement_unsigned', 'agreement_signed', 'certificate', 'other'];
+// v2 adds the generated homeowner documents (one of each per contract; a
+// regenerate replaces it through the singleton index).
+const DOCUMENT_KINDS = ['agreement_unsigned', 'agreement_signed', 'certificate', 'code_sheet', 'welcome_packet', 'other'];
 
 const ContractDocumentSchema = new mongoose.Schema(
   {
