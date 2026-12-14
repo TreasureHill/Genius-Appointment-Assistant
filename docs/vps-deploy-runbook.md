@@ -1,8 +1,272 @@
-# VPS deployment runbook: alarm monitoring v2
+# Deployment runbook: alarm monitoring v2
 
-For a Linux VPS where the app is already live. Everything below is run over SSH on the VPS unless it says "on your laptop" or "in the browser". Commands assume the repo is cloned at `/srv/genius` (adjust to your path) and the app runs as a `pm2` process or a `systemd` service. Step 0 tells you which.
+**Your production box is a Windows server.** The app is started by `deploy.ps1` (PowerShell, run as Administrator): it hard-resets the repo to a branch on GitHub, runs `npm install` and `npm run build`, kills whatever listens on port 4000, starts `npm start` as a detached, hidden `node` process (logs in `<repo>\logs\server.log` and `server.err.log`), and makes sure Caddy (Windows service or `caddy.exe`) is up on 80/443 proxying to `:4000`. There is no Windows service or scheduled task for the app unless you add one (§4 shows how). `.env` lives in the repo root and is git-ignored, so the hard reset never touches it. The Linux equivalent is in the appendix at the end.
 
-## 0. Find out how the box is set up (2 minutes)
+Everything below is PowerShell **as Administrator** on the server. Replace `C:\apps\Genius-Appointment-Assistant` with your repo path from §0.
+
+## 0. Find out how the box is set up (3 minutes)
+
+What is listening on 4000 and which `node` is it:
+
+```powershell
+Get-NetTCPConnection -LocalPort 4000 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress, OwningProcess
+Get-CimInstance Win32_Process -Filter "name='node.exe'" | Select-Object ProcessId, CreationDate, CommandLine
+```
+
+Where the repo is (the folder that contains `deploy.ps1`), and what it runs:
+
+```powershell
+Get-ChildItem C:\, D:\ -Directory -Recurse -Depth 3 -Filter 'Genius-Appointment-Assistant' -ErrorAction SilentlyContinue | Select-Object FullName
+```
+
+```powershell
+cd C:\apps\Genius-Appointment-Assistant
+git remote -v; git branch --show-current; git log -1 --oneline
+git rev-parse --short HEAD     # WRITE THIS DOWN: §9 (rollback) goes back to it
+node -v; npm -v
+Get-Content .\logs\server.log -Tail 20
+```
+
+Caddy, MongoDB and any scheduled task that touches the app:
+
+```powershell
+Get-Service caddy, MongoDB -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType
+Get-Process caddy -ErrorAction SilentlyContinue | Select-Object Id, Path
+Get-Content C:\caddy\Caddyfile -ErrorAction SilentlyContinue
+Get-ScheduledTask | Where-Object { ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -match 'deploy|start-server|node|npm|genius' } | Select-Object TaskName, State
+```
+
+`.env` keys that matter (values hidden):
+
+```powershell
+Get-Content .env | Select-String '^(NODE_ENV|APP_URL|PORT|HOST|JWT_SECRET|COOKIE_SECURE|MONGO_URL|APP_ENCRYPTION_KEY|RESEND_API_KEY|STRIPE_SECRET_KEY|DOCUSIGN_INTEGRATION_KEY)=' | ForEach-Object { ($_ -split '=',2)[0] + '=<set>' }
+```
+
+Write down: the repo path, the current commit, the Caddyfile's `reverse_proxy` target (`localhost:4000` or `127.0.0.1:4000` means Caddy is on this box), the public URL, and whether Caddy is a service (`Get-Service caddy`) or a bare `caddy.exe`. Node must be 20 or newer. `MONGO_URL` blank means `mongodb://127.0.0.1:27017/genius` (the app default).
+
+## 1. Back up before anything else
+
+`mongodump.exe` comes with **MongoDB Database Tools** (separate download from mongodb.com → Tools; it installs to `C:\Program Files\MongoDB\Tools\100\bin`). Adjust that path if yours differs:
+
+```powershell
+cd C:\apps\Genius-Appointment-Assistant
+$stamp = Get-Date -Format "yyyy-MM-dd-HHmm"
+$mongo = ((Get-Content .env | Where-Object { $_ -match '^MONGO_URL=' }) -replace '^MONGO_URL=', '' -replace '["'']', '').Trim()
+if (-not $mongo) { $mongo = "mongodb://127.0.0.1:27017/genius" }
+$dump = "C:\backups\genius-$stamp"
+New-Item -ItemType Directory -Force -Path C:\backups | Out-Null
+& "C:\Program Files\MongoDB\Tools\100\bin\mongodump.exe" --uri $mongo --out $dump
+Get-ChildItem -Recurse $dump | Select-Object -First 20
+Copy-Item .env "C:\backups\env-backup-$stamp.txt"
+```
+
+**Stop here if `mongodump` printed an error or the folder is empty.** A good dump has one folder named after the database (`genius` by default) with `.bson` + `.metadata.json` files for `settings`, `lots`, `alarmcontracts`, … Write down `$dump`: §9 uses it.
+
+## 2. Prepare `.env` BEFORE deploying
+
+The new code **refuses to start in production without a real `JWT_SECRET`** (and `deploy.ps1` always starts it with `NODE_ENV=production`), so edit `.env` first. Generate secrets with Node:
+
+```powershell
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+Open it in Notepad (`notepad .env`, save as plain UTF-8, one variable per line) and set:
+
+Required:
+
+```
+NODE_ENV=production
+APP_URL=https://your-domain.example          # public https URL; builds portal links, pay links, webhook URLs
+JWT_SECRET=<64 random hex chars>              # NOT the default; changing it logs everyone out
+COOKIE_SECURE=true
+APP_ENCRYPTION_KEY=<64 random hex chars>      # encrypts homeowner panel codes; BACK IT UP, never rotate casually
+PORTAL_JWT_SECRET=                            # leave blank (derived) or set a different random value
+```
+
+(`PORT` and `HOST` are set by `deploy.ps1` / `start-server.ps1` for the process; leave them out of `.env` or keep them matching: `PORT=4000`.)
+
+Email (pick one provider; both can be set; SMTP is off whenever `SMTP_HOST` or `SMTP_FROM` is blank):
+
+```
+RESEND_API_KEY=re_...                         # from resend.com → API Keys (domain must be verified: SPF + DKIM records)
+RESEND_FROM="Apex Surveillance <noreply@your-verified-domain>"
+SMTP_HOST=
+SMTP_PORT=587
+SMTP_SECURE=false
+SMTP_USER=
+SMTP_PASS=
+SMTP_FROM="Genius Appointments <no-reply@example.com>"
+```
+
+Stripe (fill after §6):
+
+```
+STRIPE_SECRET_KEY=sk_live_...                 # or sk_test_... while testing
+STRIPE_WEBHOOK_SECRET=whsec_...
+STRIPE_TAX_RATE_ID=txr_...
+STRIPE_API_VERSION=                           # blank = the SDK's 2025-08-27.basil; create the webhook endpoint (§6.3) on that same version
+HST_REGISTRATION_NUMBER=123456789RT0001
+```
+
+DocuSign (fill after §7; keep the key file OUTSIDE the repo folder):
+
+```
+DOCUSIGN_ENV=demo                             # prod once your production account is approved
+DOCUSIGN_INTEGRATION_KEY=
+DOCUSIGN_USER_ID=
+DOCUSIGN_ACCOUNT_ID=
+DOCUSIGN_PRIVATE_KEY_PATH=C:\genius-secrets\docusign-private.pem
+DOCUSIGN_CONNECT_HMAC_KEYS=
+DOCUSIGN_REDIRECT_URI=                        # blank = APP_URL/settings
+```
+
+## 3. Deploy the code (pull, install, build, restart)
+
+Decide where the code comes from:
+
+- **Option A (recommended)**: merge the branch into `main` on GitHub first (open a pull request from `claude/relaxed-wright-y0ug2b` to `main`, review, merge). Then the normal deploy:
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File C:\apps\Genius-Appointment-Assistant\deploy.ps1 -ListenHost 127.0.0.1
+  ```
+
+- **Option B**: deploy the branch directly, no merge yet (`deploy.ps1` takes a branch name; later runs without `-Branch` go back to `main`):
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File C:\apps\Genius-Appointment-Assistant\deploy.ps1 -Branch claude/relaxed-wright-y0ug2b -ListenHost 127.0.0.1
+  ```
+
+`-ListenHost 127.0.0.1` keeps `:4000` reachable only from Caddy on the same machine; use it only when the Caddyfile's `reverse_proxy` points at `127.0.0.1:4000` or `localhost:4000` (§0). Leave it out to keep today's behaviour (listen on every interface).
+
+The script prints the commit it deployed, builds the client (about a minute), kills the old `node`, starts the new one and polls `/api/health` for 15 s. **"Deploy complete" is printed even when the health check failed** (yellow line "server didn't answer") — read §4 before moving on.
+
+## 4. Verify, logs, and surviving a reboot
+
+```powershell
+cd C:\apps\Genius-Appointment-Assistant
+Invoke-WebRequest -UseBasicParsing http://localhost:4000/api/health | Select-Object -ExpandProperty Content
+(Invoke-WebRequest -UseBasicParsing http://localhost:4000/api/brand/logo).Headers['Content-Type']
+Invoke-WebRequest -UseBasicParsing http://localhost:4000/api/portal/brand | Select-Object -ExpandProperty Content
+Get-Content .\logs\server.log -Tail 40
+Get-Content .\logs\server.err.log -Tail 20
+```
+
+Expect `{"ok":true,...}`, `image/png`, and the Apex brand JSON. In `server.log` look for:
+
+- `[server] listening on 127.0.0.1:4000 (production)` (or `*:4000`).
+- `[templates] seeded 14 document template(s)` — first boot only.
+- `[migration] armed the monitoring account counter at 84500 (next number AK84501)` — first boot only; it stores the account-number counter so the first monitoring account is `AK84501` even before you open Settings (§5.5 to change it).
+- Nothing like `[env] JWT_SECRET ...` or `refusing to start` in `server.err.log`. If the server did not come up, the reason is in `server.err.log`; fix `.env` and run `start-server.ps1` (below).
+
+Restart after an `.env` change (no pull, no build; ~20 s):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\apps\Genius-Appointment-Assistant\start-server.ps1 -ListenHost 127.0.0.1
+```
+
+**Reboots**: `deploy.ps1` starts a detached process that dies with the machine. If §0 found no scheduled task for the app, register one so the server comes back after a restart (Caddy as a service already does; check `Get-Service caddy` shows `StartType Automatic`):
+
+```powershell
+$repo = "C:\apps\Genius-Appointment-Assistant"
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$repo\start-server.ps1`" -ListenHost 127.0.0.1" -WorkingDirectory $repo
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName "Genius server" -Action $action -Trigger $trigger -Settings $settings -User "SYSTEM" -RunLevel Highest -Force
+Start-ScheduledTask -TaskName "Genius server"; Start-Sleep 25; Invoke-WebRequest -UseBasicParsing http://localhost:4000/api/health | Select-Object StatusCode
+```
+
+Drop `-ListenHost 127.0.0.1` from the `$action` line if you did not use it in §3. Caddy does not need to change: only the Node process binds differently.
+
+## 5. First-time configuration in the browser
+
+1. Log in as admin → **Contracts** tab → **Settings** (sub-tab).
+2. **Branding**: confirm company name, phone, email, website, colours; upload your logo if it differs from the bundled Apex one.
+3. **Packages & pricing**: check the two packages and the tax rate; edit if needed. Save.
+4. **Reminders & emails**: days before charge, failed-payment reminder days, nudges, pay link on signing, welcome packet on activation, code sheet in portal, require closed lot.
+5. **Installation defaults**: installer name, panel model, keypads, connection, app name, and the account number prefix + counter. **Do this BEFORE any agreement is signed or uploaded** (DocuSign completion, the poller and a paper upload all assign the next number). The first boot already armed the counter at `84500` (boot log: `[migration] armed the monitoring account counter…`), so the first account will be `AK84501`, never `AK00001`, even if you postpone this step; it is still the only moment to pick a different starting point. If your monitoring centre has already issued numbers, set the counter to the last one issued (e.g. `84501` makes the next account `AK84502`) and click Save. Prefix, number of digits and counter lock once the first number is assigned — the form then answers "Account numbers have already been assigned; the account counter can no longer be changed" and only a database edit can move them.
+6. **Email provider**: choose Resend or SMTP, click Test connection, send yourself a test.
+7. **Document templates**: open the agreement template and have the billing terms approved by your legal contact before any real homeowner signs; review the welcome packet and code sheet; use Preview.
+8. **Email templates**: review wording; use Send test.
+
+## 6. Stripe (one time per mode: test, then live)
+
+1. Stripe Dashboard → Developers → API keys: copy the secret key into `STRIPE_SECRET_KEY`, run `start-server.ps1` (§4).
+2. In the app: Contracts → Settings → Packages & pricing → **Sync prices to Stripe**. It creates the products, the monthly prices and the HST tax rate and shows the ids. Put the tax rate id in `STRIPE_TAX_RATE_ID`, restart. (CLI alternative from the repo folder: `npm run stripe:bootstrap -w server`.)
+3. Stripe Dashboard → Developers → Webhooks → Add endpoint `https://your-domain.example/api/webhooks/stripe` with the 13 events listed in Settings → Integrations → Stripe. Copy the signing secret into `STRIPE_WEBHOOK_SECRET`, restart.
+4. Stripe Dashboard → Settings → Emails: turn **off** Stripe's own receipts and upcoming-renewal emails (the app sends branded ones). Settings → Subscriptions and emails → Smart Retries: end in "mark the subscription unpaid".
+5. Settings → Integrations → Stripe → **Test connection** must say "catalog matches".
+
+## 7. DocuSign (one time)
+
+1. DocuSign Developer account → Apps and Keys → Add App: note the Integration Key; generate an RSA keypair; add Redirect URI `https://your-domain.example/settings`. Save the private key outside the repo, e.g. `C:\genius-secrets\docusign-private.pem`, and point `DOCUSIGN_PRIVATE_KEY_PATH` at it:
+
+   ```powershell
+   New-Item -ItemType Directory -Force -Path C:\genius-secrets | Out-Null
+   notepad C:\genius-secrets\docusign-private.pem      # paste the key, save
+   icacls C:\genius-secrets /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F"
+   ```
+
+   (if the server runs under another account — §0's scheduled task user — add that account to the `icacls` grant). If `server.log` prints `[env] DOCUSIGN_PRIVATE_KEY_PATH could not be read`, the path or the permissions are wrong for the account that runs node: fix them and restart.
+2. Note your User ID (API Username) and Account ID. Fill `DOCUSIGN_*` in `.env`, restart.
+3. Settings → Integrations → DocuSign → **Grant consent** (log in as the sending user, Accept), then **Test connection**.
+4. Instant status updates: DocuSign Admin → Connect → enable HMAC, add a key, put it in `DOCUSIGN_CONNECT_HMAC_KEYS`, allow envelope-level Connect. Without it the app polls every 20 minutes.
+5. Go live: once DocuSign approves your production account, set `DOCUSIGN_ENV=prod` with the production key/user/account and repeat consent + test.
+
+## 8. End-to-end test with a test lot (Stripe test mode, DocuSign demo)
+
+1. Board → pick a lot with an email you control → open it → Alarm monitoring card → **Prepare agreement** (or Contracts → New contract; lots with a booked appointment appear under the "Appointment booked" filter).
+2. Send for signature → sign in the DocuSign email → choose a package.
+3. Within a minute the welcome email arrives with **Set up your monthly payment**; click it (no password needed), pay with card `4242 4242 4242 4242`.
+4. Contract page shows Active; the welcome packet email arrives (if enabled); the Alarm account card shows the account number and generated codes; Preview the code sheet and welcome packet PDFs.
+5. Contracts → **Clients** shows the account with documents; **Revenue** shows MRR and the payment.
+
+### Pay-link and code-sheet rules (worth knowing before the first real customer)
+
+- The welcome email carries a personal magic link per purchaser (`/portal/pay?contract=…#t=…`); it logs them straight in to the payment page, no password needed. Links are valid for **Reminders & emails → Link valid for** days (default 14). Expired, tampered or revoked links show a friendly "link expired" page with the login form.
+- A magic-link session can only pay: documents, receipts and card settings need a password (the portal says so). The link survives the homeowner creating a password through the invite once; any "forgot password" reset revokes it; "Send pay link" on the contract issues fresh ones.
+- "Send pay link" shows staff the password-protected page URL only. "Send & show magic links…" returns the magic links for phone support and records that in the contract history.
+- Panel codes are stored encrypted with `APP_ENCRYPTION_KEY` (the stored code-sheet PDF too). Every reveal, preview or download of a code sheet (staff or homeowner) is recorded in the history. Regenerating the codes withdraws the stored code sheet until a new one is generated.
+- Checkout always charges the price printed on the signed agreement; if you change a package price afterwards, contracts signed earlier keep theirs. If you change the **tax rate**, contracts signed at the old rate cannot start payment until the agreement or the rate is corrected (the contract page says so).
+- Without an email provider the pay link and welcome packet are still created; the contract page says the email could not be sent and offers the link to copy.
+
+## 9. Rollback
+
+**Code.** `deploy.ps1` always deploys a branch from GitHub, so rolling back means deploying what was live before:
+
+- **Option B** (you deployed the branch directly): `main` is untouched, so plain `deploy.ps1` (no `-Branch`) puts it back.
+- **Option A** (the branch was merged into `main`): on GitHub open the merged pull request and click **Revert** (merge the revert PR), then run `deploy.ps1` again. Without GitHub: `git checkout <commit from §0>` in the repo folder, `npm run build`, then `start-server.ps1` — and remember that the next `deploy.ps1` resets to `origin/main` again.
+
+**Database.** Normally leave it alone. The older code ignores the new collections (`documenttemplates`, `alarmsecrets`, `brandassets`, the `code_sheet` / `welcome_packet` rows in `contractdocuments`) and the new `Setting` / contract fields, so nothing has to be dropped and whatever was recorded while v2 ran stays. Restore the §1 dump **only if data was actually corrupted**, knowing that it discards everything written since the dump in the collections it restores (stop the server first, start it after):
+
+```powershell
+& "C:\Program Files\MongoDB\Tools\100\bin\mongorestore.exe" --uri "mongodb://127.0.0.1:27017/genius" --drop "C:\backups\genius-<stamp>\genius"
+```
+
+## 10. Branch clean-up (run on your laptop, not the server)
+
+The cloud session could not delete remote branches (its GitHub token only pushes to its own branch). From a clone with push rights:
+
+```bash
+git push origin --delete claude/elegant-hawking-zqCdE claude/appointment-booking-system-MSKDW claude/add-email-importance-flag-VrpH0 claude/calendly-event-mapping-fix-hb6jqp claude/email-queue-timing-ui-5opsri claude/email-templates-appointments-7PNkT claude/excel-export-reminders-toggle-0cw9x claude/fix-undefined-buyer-id-L0MYk claude/improve-ui-fix-polling-b2fFN claude/mern-appointment-booking-app-sxX2C claude/project-reminders-navigation-qv4dpp claude/serene-mayer-crxc27 claude/treasure-hill-email-updates-qwdy9g claude/upbeat-mayer-ey6obp
+```
+
+That is the twelve branches already merged into `main` plus two superseded prototypes: `claude/elegant-hawking-zqCdE` (pagination, superseded) and `claude/appointment-booking-system-MSKDW` (April 2026 prototype).
+
+**Not deleted:** `claude/compassionate-brown-3ot2wx` (unified inbox with Claude drafting, 3 commits, never opened as a PR, unmerged) and `claude/email-template-sending-0pwhpe` ("Send anyway" override, 1 commit, unmerged). Neither is contained in `main` or in `claude/relaxed-wright-y0ug2b`; deleting them makes that work unreachable. Decide on them first (status report §4.2 / §4.5). If you do want everything gone, tag the two first so the commits stay reachable, then add them to the delete command:
+
+```bash
+git fetch origin && git tag archive/inbox origin/claude/compassionate-brown-3ot2wx && git tag archive/send-anyway origin/claude/email-template-sending-0pwhpe && git push origin --tags
+```
+
+Keep: `main`, `claude/relaxed-wright-y0ug2b` (this work), `claude/gifted-johnson-naxc6c` (PR #52), `claude/new-session-rtu4uj` (Aria fix), `claude/bold-brown-61fza4` (Reviews fixes). All three kept branches are already merged into `claude/relaxed-wright-y0ug2b`.
+
+---
+
+## Appendix: the same steps on a Linux VPS (pm2 / systemd behind Caddy or nginx)
+
+Kept for a future move; everything above is the Windows path. The configuration (§5–§8) and the branch clean-up (§10) are identical.
+
+### 0. Find out how the box is set up (2 minutes)
 
 ```bash
 cd "$(dirname "$(find / -path '*/Genius-Appointment-Assistant/deploy.ps1' -o -path '*/genius*/deploy.ps1' 2>/dev/null | head -1)")" 2>/dev/null; pwd
@@ -38,8 +302,7 @@ ls -la .env && grep -E '^(NODE_ENV|APP_URL|PORT|HOST|JWT_SECRET|COOKIE_SECURE|MO
 Write down: repo path, the current commit, process manager (`pm2` name or `systemd` unit) and the user it runs as, the public URL (`APP_URL`), and whether Caddy/nginx proxies to `127.0.0.1:4000`.
 
 Node must be 20 or newer. MongoDB must be reachable at `MONGO_URL` (blank in `.env` = `mongodb://127.0.0.1:27017/genius`, the app's default).
-
-## 1. Back up before anything else
+### 1. Back up before anything else
 
 `mongodump` comes with the `mongodb-database-tools` package. The first line reads `MONGO_URL` from `.env` (quotes stripped) and falls back to the app's default when the line is missing:
 
@@ -54,8 +317,7 @@ mongodump --uri "${MONGO_URL:-mongodb://127.0.0.1:27017/genius}" --out "/root/ba
 ```bash
 cp .env "/root/.env.backup-$(date +%F-%H%M)"
 ```
-
-## 2. Get the code
+### 2. Get the code
 
 Option A (recommended): merge the branch into `main` on GitHub first (open a pull request from `claude/relaxed-wright-y0ug2b` to `main`, review, merge), then on the VPS:
 
@@ -74,8 +336,7 @@ Then install and build (the build takes about a minute):
 ```bash
 npm ci --include=dev && npm run build
 ```
-
-## 3. Update `.env`
+### 3. Update `.env`
 
 Open `.env` and set the following. Generate secrets with `openssl rand -hex 32`.
 
@@ -128,8 +389,7 @@ DOCUSIGN_PRIVATE_KEY_PATH=/etc/genius/docusign-private.pem   # outside the repo,
 DOCUSIGN_CONNECT_HMAC_KEYS=
 DOCUSIGN_REDIRECT_URI=                        # blank = APP_URL/settings
 ```
-
-## 4. Restart and verify
+### 4. Restart and verify
 
 pm2:
 
@@ -155,57 +415,7 @@ Also read the first 40 log lines for these:
 
 - `[migration] armed the monitoring account counter at 84500 (next number AK84501)` — printed once, on the first boot after this upgrade. It stores the account-number counter in the database, so the first monitoring account is `AK84501` even before anyone opens Settings (see step 5.5 to change it). Not printed again on later boots.
 - `[env] DOCUSIGN_PRIVATE_KEY_PATH could not be read (EACCES|ENOENT) — DocuSign disabled` — the key file is missing or not readable by the user that runs the app; the server still boots, with DocuSign off (Settings → Integrations → DocuSign says not configured and Grant consent / Test connection stay disabled). Fix the path or the permissions as in step 7.1 and restart.
-
-## 5. First-time configuration in the browser
-
-1. Log in as admin → **Contracts** tab → **Settings** (sub-tab).
-2. **Branding**: confirm company name, phone, email, website, colours; upload your logo if it differs from the bundled Apex one.
-3. **Packages & pricing**: check the two packages and the tax rate; edit if needed. Save.
-4. **Reminders & emails**: days before charge, failed-payment reminder days, nudges, pay link on signing, welcome packet on activation, code sheet in portal, require closed lot.
-5. **Installation defaults**: installer name, panel model, keypads, connection, app name, and the account number prefix + counter. **Do this BEFORE any agreement is signed or uploaded** (DocuSign completion, the poller and a paper upload all assign the next number). The first boot after the upgrade already armed the counter in the database at `84500` (boot log: `[migration] armed the monitoring account counter…`), so the first account will be `AK84501`, never `AK00001`, even if you postpone this step; it is still the only moment to pick a different starting point. If your monitoring centre has already issued numbers, set the counter to the last one issued (e.g. `84501` makes the next account `AK84502`) and click Save. Prefix, number of digits and counter lock once the first number is assigned — the form then answers "Account numbers have already been assigned; the account counter can no longer be changed" and only a database edit can move them.
-6. **Email provider**: choose Resend or SMTP, click Test connection, send yourself a test.
-7. **Document templates**: open the agreement template and have the billing terms approved by your legal contact before any real homeowner signs; review the welcome packet and code sheet; use Preview.
-8. **Email templates**: review wording; use Send test.
-
-## 6. Stripe (one time per mode: test, then live)
-
-1. Stripe Dashboard → Developers → API keys: copy the secret key into `STRIPE_SECRET_KEY`, restart.
-2. In the app: Contracts → Settings → Packages & pricing → **Sync prices to Stripe**. It creates the products, the monthly prices and the HST tax rate and shows the ids. Put the tax rate id in `STRIPE_TAX_RATE_ID`, restart. (CLI alternative: `npm run stripe:bootstrap -w server`.)
-3. Stripe Dashboard → Developers → Webhooks → Add endpoint `https://your-domain.example/api/webhooks/stripe` with the 13 events listed in Settings → Integrations → Stripe. Copy the signing secret into `STRIPE_WEBHOOK_SECRET`, restart.
-4. Stripe Dashboard → Settings → Emails: turn **off** Stripe's own receipts and upcoming-renewal emails (the app sends branded ones). Settings → Subscriptions and emails → Smart Retries: end in "mark the subscription unpaid".
-5. Settings → Integrations → Stripe → **Test connection** must say "catalog matches".
-
-## 7. DocuSign (one time)
-
-1. DocuSign Developer account → Apps and Keys → Add App: note the Integration Key; generate an RSA keypair; add Redirect URI `https://your-domain.example/settings`. Put the private key where the user that runs the app (step 0) can read it, outside the repo, and point `DOCUSIGN_PRIVATE_KEY_PATH` at it:
-
-   ```bash
-   sudo install -d -o <service-user> -m 700 /etc/genius && sudo install -o <service-user> -m 600 docusign-private.pem /etc/genius/docusign-private.pem
-   ```
-
-   (if the app runs as root, `/root/docusign-private.pem` with `chmod 600` is fine). If the boot log prints `[env] DOCUSIGN_PRIVATE_KEY_PATH could not be read`, the path or the permissions are wrong for that user: fix them and restart.
-2. Note your User ID (API Username) and Account ID. Fill `DOCUSIGN_*` in `.env`, restart.
-3. Settings → Integrations → DocuSign → **Grant consent** (log in as the sending user, Accept), then **Test connection**.
-4. Instant status updates: DocuSign Admin → Connect → enable HMAC, add a key, put it in `DOCUSIGN_CONNECT_HMAC_KEYS`, allow envelope-level Connect. Without it the app polls every 20 minutes.
-5. Go live: once DocuSign approves your production account, set `DOCUSIGN_ENV=prod` with the production key/user/account and repeat consent + test.
-
-## 8. End-to-end test with a test lot (Stripe test mode, DocuSign demo)
-
-1. Board → pick a lot with an email you control → open it → Alarm monitoring card → **Prepare agreement** (or Contracts → New contract; lots with a booked appointment appear under the "Appointment booked" filter).
-2. Send for signature → sign in the DocuSign email → choose a package.
-3. Within a minute the welcome email arrives with **Set up your monthly payment**; click it (no password needed), pay with card `4242 4242 4242 4242`.
-4. Contract page shows Active; the welcome packet email arrives (if enabled); the Alarm account card shows the account number and generated codes; Preview the code sheet and welcome packet PDFs.
-5. Contracts → **Clients** shows the account with documents; **Revenue** shows MRR and the payment.
-
-### Pay-link and code-sheet rules (worth knowing before the first real customer)
-
-- The welcome email carries a personal magic link per purchaser (`/portal/pay?contract=…#t=…`); it logs them straight in to the payment page, no password needed. Links are valid for **Reminders & emails → Link valid for** days (default 14). Expired, tampered or revoked links show a friendly "link expired" page with the login form.
-- The link survives the homeowner creating a password once, but any later password reset revokes it; "Send pay link" on the contract issues fresh ones.
-- "Send pay link" shows staff the password-protected page URL only. "Send & show magic links…" returns the magic links for phone support and records that in the contract history.
-- Panel codes are stored encrypted with `APP_ENCRYPTION_KEY`. Every reveal, preview or download of a code sheet (staff or homeowner) is recorded in the history. Regenerating the codes withdraws the stored code sheet until a new one is generated.
-- Without an email provider the pay link and welcome packet are still created; the contract page says the email could not be sent and offers the link to copy.
-
-## 9. Rollback
+### 9. Rollback
 
 **Code.** Which commands depends on how you got the code in step 2:
 
@@ -249,21 +459,3 @@ mongorestore --uri "${MONGO_URL:-mongodb://127.0.0.1:27017/genius}" --drop /root
 ```
 
 (`genius` = the folder `mongodump` created, named after the database in `MONGO_URL`; `--drop` replaces each collection with the dumped copy. Stop the app first, restart it after.)
-
-## 10. Branch clean-up (run on your laptop, not the VPS)
-
-The cloud session could not delete remote branches (its GitHub token only pushes to its own branch). From a clone with push rights:
-
-```bash
-git push origin --delete claude/elegant-hawking-zqCdE claude/appointment-booking-system-MSKDW claude/add-email-importance-flag-VrpH0 claude/calendly-event-mapping-fix-hb6jqp claude/email-queue-timing-ui-5opsri claude/email-templates-appointments-7PNkT claude/excel-export-reminders-toggle-0cw9x claude/fix-undefined-buyer-id-L0MYk claude/improve-ui-fix-polling-b2fFN claude/mern-appointment-booking-app-sxX2C claude/project-reminders-navigation-qv4dpp claude/serene-mayer-crxc27 claude/treasure-hill-email-updates-qwdy9g claude/upbeat-mayer-ey6obp
-```
-
-That is the twelve branches already merged into `main` plus two superseded prototypes: `claude/elegant-hawking-zqCdE` (pagination, superseded) and `claude/appointment-booking-system-MSKDW` (April 2026 prototype) are deleted.
-
-**Not deleted:** `claude/compassionate-brown-3ot2wx` (unified inbox with Claude drafting, 3 commits, never opened as a PR, unmerged) and `claude/email-template-sending-0pwhpe` ("Send anyway" override, 1 commit, unmerged). Neither is contained in `main` or in `claude/relaxed-wright-y0ug2b`; deleting them makes that work unreachable. Decide on them first (status report §4.2 / §4.5). If you do want everything gone, tag the two first so the commits stay reachable, then add them to the delete command:
-
-```bash
-git fetch origin && git tag archive/inbox origin/claude/compassionate-brown-3ot2wx && git tag archive/send-anyway origin/claude/email-template-sending-0pwhpe && git push origin --tags
-```
-
-Keep: `main`, `claude/relaxed-wright-y0ug2b` (this work), `claude/gifted-johnson-naxc6c` (PR #52), `claude/new-session-rtu4uj` (Aria fix), `claude/bold-brown-61fza4` (Reviews fixes). All three kept branches are already merged into `claude/relaxed-wright-y0ug2b`.

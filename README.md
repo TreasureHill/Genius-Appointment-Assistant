@@ -494,7 +494,7 @@ They are legal records: include the database in backups.
 ### Monitoring v2 (Apex Surveillance branding, templates, codes, pay link, analytics)
 
 Design and integration contract: `docs/alarm-monitoring-v2-design.md`.
-Deployment on a Linux VPS: `docs/vps-deploy-runbook.md`.
+Deployment on the Windows server (`deploy.ps1` / `start-server.ps1`; Linux appendix): `docs/vps-deploy-runbook.md`.
 
 - **Branding** (Contracts → Settings → Branding): company name, logo (upload
   or the bundled Apex Surveillance logo at `server/src/assets/apex-logo.png`),
