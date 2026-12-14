@@ -439,6 +439,16 @@ function contractSummary(c, { documents = [], events = [], openPayment = null, n
     package: c.package || null,
     pricing: c.pricing || null,
     signedAt: c.signedAt || null,
+    // Monitoring v2: enough for the lot card's account chip / install badge.
+    // Never the codes themselves (those are encrypted and audited elsewhere).
+    alarm: c.alarm
+      ? {
+          accountNumber: c.alarm.accountNumber || '',
+          installationStatus: c.alarm.installationStatus || 'pending',
+          installedOn: c.alarm.installedOn || null,
+          codesVersion: c.alarm.codesVersion || 0,
+        }
+      : null,
     purchasers: (c.purchasers || []).map((p) => ({
       role: p.role,
       name: p.name || '',

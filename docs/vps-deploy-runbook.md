@@ -132,7 +132,7 @@ You should see `{"ok":true,...}`, `200 image/png`, and the Apex brand JSON. The 
 2. **Branding**: confirm company name, phone, email, website, colours; upload your logo if it differs from the bundled Apex one.
 3. **Packages & pricing**: check the two packages and the tax rate; edit if needed. Save.
 4. **Reminders & emails**: days before charge, failed-payment reminder days, nudges, pay link on signing, welcome packet on activation, code sheet in portal, require closed lot.
-5. **Installation defaults**: installer name, panel model, keypads, connection, app name, account number prefix.
+5. **Installation defaults**: installer name, panel model, keypads, connection, app name, and the account number prefix + counter. Set the counter to the last number you have already issued (e.g. `84501` makes the next account `AK84502`); it locks once the first number is assigned.
 6. **Email provider**: choose Resend or SMTP, click Test connection, send yourself a test.
 7. **Document templates**: open the agreement template and have the billing terms approved by your legal contact before any real homeowner signs; review the welcome packet and code sheet; use Preview.
 8. **Email templates**: review wording; use Send test.
@@ -160,6 +160,14 @@ You should see `{"ok":true,...}`, `200 image/png`, and the Apex brand JSON. The 
 3. Within a minute the welcome email arrives with **Set up your monthly payment**; click it (no password needed), pay with card `4242 4242 4242 4242`.
 4. Contract page shows Active; the welcome packet email arrives (if enabled); the Alarm account card shows the account number and generated codes; Preview the code sheet and welcome packet PDFs.
 5. Contracts → **Clients** shows the account with documents; **Revenue** shows MRR and the payment.
+
+### Pay-link and code-sheet rules (worth knowing before the first real customer)
+
+- The welcome email carries a personal magic link per purchaser (`/portal/pay?contract=…#t=…`); it logs them straight in to the payment page, no password needed. Links are valid for **Reminders & emails → Link valid for** days (default 14). Expired, tampered or revoked links show a friendly "link expired" page with the login form.
+- The link survives the homeowner creating a password once, but any later password reset revokes it; "Send pay link" on the contract issues fresh ones.
+- "Send pay link" shows staff the password-protected page URL only. "Send & show magic links…" returns the magic links for phone support and records that in the contract history.
+- Panel codes are stored encrypted with `APP_ENCRYPTION_KEY`. Every reveal, preview or download of a code sheet (staff or homeowner) is recorded in the history. Regenerating the codes withdraws the stored code sheet until a new one is generated.
+- Without an email provider the pay link and welcome packet are still created; the contract page says the email could not be sent and offers the link to copy.
 
 ## 9. Rollback
 

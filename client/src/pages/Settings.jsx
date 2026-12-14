@@ -4,7 +4,7 @@ import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
 import { browserTimezone, calendarDays, fmtClock, fmtDateTime, isValidTimezone, timezoneOptions, tzAbbrev } from '../time';
 import { RECOMMENDED_FIRST_MESSAGE, RECOMMENDED_SYSTEM_PROMPT } from '../ariaDefaults';
-import { DocuSignCard, MonitoringBillingCard, StripeCard } from '../components/contracts/SettingsCards.jsx';
+import { DocuSignCard, MonitoringLinkCard, StripeCard } from '../components/contracts/SettingsCards.jsx';
 
 const DAY_DEFS = [
   { key: 'monday', label: 'Monday' },
@@ -1182,8 +1182,8 @@ export default function Settings() {
 
       <AriaCard aria={s.aria || {}} onSaved={load} />
 
-      {/* Alarm monitoring contracts: billing emails, Stripe, DocuSign. */}
-      <MonitoringBillingCard alarm={s.alarm || {}} onSaved={load} />
+      {/* Alarm monitoring: everything else lives on /contracts/settings. */}
+      <MonitoringLinkCard />
       <StripeCard stripe={s.stripe || {}} onSaved={load} />
       <DocuSignCard docusign={s.docusign || {}} onSaved={load} />
 

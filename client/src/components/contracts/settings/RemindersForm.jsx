@@ -1,0 +1,210 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../../../api';
+import { SIGNING_MODE_LABEL } from '../bits.jsx';
+import { ShieldIcon } from '../LotContractCard.jsx';
+import { EMAIL_RE, Field, Help, IntChips, Problems, SaveBar, Section, Switch, errDetail as errText, useReportDirty } from './shared.jsx';
+
+// Monitoring → Settings → Reminders & emails. Every cadence knob the payment
+// reminder worker and the completion tail read, with help text, plus the
+// agreement defaults (require closed lot, signing mode, internal copy).
+// PATCH /api/settings/alarm.
+
+const LIMITS = {
+  reminderDaysBefore: [1, 14],
+  maxFailedPaymentReminders: [0, 20],
+  paymentSetupNudgeDays: [1, 60],
+  paymentSetupNudgeRepeatDays: [1, 60],
+  maxPaymentSetupNudges: [0, 20],
+  payLinkTtlDays: [1, 90],
+};
+
+function fromAlarm(a) {
+  return {
+    paymentRemindersEnabled: a.paymentRemindersEnabled !== false,
+    reminderDaysBefore: String(a.reminderDaysBefore ?? 3),
+    autoSendInvoices: a.autoSendInvoices !== false,
+    sendFailedPaymentEmails: a.sendFailedPaymentEmails !== false,
+    failedPaymentReminderDays: Array.isArray(a.failedPaymentReminderDays) ? [...new Set(a.failedPaymentReminderDays.map(Number).filter(Number.isInteger))].sort((x, y) => x - y) : [1, 3, 7],
+    maxFailedPaymentReminders: String(a.maxFailedPaymentReminders ?? 3),
+    paymentSetupNudgeDays: String(a.paymentSetupNudgeDays ?? 3),
+    paymentSetupNudgeRepeatDays: String(a.paymentSetupNudgeRepeatDays ?? 4),
+    maxPaymentSetupNudges: String(a.maxPaymentSetupNudges ?? 3),
+    payLinkOnSign: a.payLinkOnSign !== false,
+    payLinkTtlDays: String(a.payLinkTtlDays ?? 14),
+    sendWelcomePacketOnActivation: a.sendWelcomePacketOnActivation !== false,
+    codeSheetInPortal: Boolean(a.codeSheetInPortal),
+    requireClosedLot: Boolean(a.requireClosedLot),
+    defaultSigningMode: a.defaultSigningMode || 'remote',
+    contractsCcEmail: a.contractsCcEmail || '',
+  };
+}
+
+const plural = (n, w) => `${n} ${w}${Number(n) === 1 ? '' : 's'}`;
+const addDays = (d, n) => new Date(d.getTime() + n * 86400000);
+const day = (d) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+function NumField({ id, label, help, form, set, k, suffix }) {
+  const [min, max] = LIMITS[k];
+  const n = Number(form[k]);
+  const bad = form[k] === '' || !Number.isInteger(n) || n < min || n > max;
+  return (
+    <Field label={label} htmlFor={id} help={help}>
+      <div className="cts-inline" style={{ flexWrap: 'nowrap' }}>
+        <input id={id} type="number" min={min} max={max} step={1} value={form[k]} onChange={(e) => set(k, e.target.value)} className="cts-small-input" aria-invalid={bad || undefined} style={{ borderColor: bad ? 'var(--danger)' : undefined }} />
+        {suffix && <span className="muted" style={{ fontSize: 13, whiteSpace: 'nowrap' }}>{suffix}</span>}
+      </div>
+    </Field>
+  );
+}
+
+export default function RemindersForm({ alarm = {}, onSaved, onDirty }) {
+  const [form, setForm] = useState(() => fromAlarm(alarm));
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const justSaved = useRef(false);
+
+  const baseline = useMemo(() => JSON.stringify(fromAlarm(alarm)), [alarm]);
+  const dirty = JSON.stringify(form) !== baseline;
+  useReportDirty(onDirty, dirty);
+  useEffect(() => {
+    if (justSaved.current) {
+      justSaved.current = false;
+      setForm(fromAlarm(alarm));
+    }
+  }, [alarm]);
+
+  const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
+
+  const problems = useMemo(() => {
+    const out = [];
+    for (const [k, [min, max]] of Object.entries(LIMITS)) {
+      const n = Number(form[k]);
+      if (form[k] === '' || !Number.isInteger(n) || n < min || n > max) out.push(`${k.replace(/([A-Z])/g, ' $1').toLowerCase()} must be a whole number from ${min} to ${max}.`);
+    }
+    if (form.failedPaymentReminderDays.length === 0 && form.sendFailedPaymentEmails) out.push('Add at least one failed-payment reminder day, or turn failed-payment emails off.');
+    if (form.failedPaymentReminderDays.length > 10) out.push('At most 10 failed-payment reminder days.');
+    if (form.contractsCcEmail && !EMAIL_RE.test(form.contractsCcEmail.trim())) out.push('The internal copy address is not a valid email.');
+    return out;
+  }, [form]);
+
+  async function save() {
+    if (problems.length) return setMsg(`Error: ${problems[0]}`);
+    setBusy(true);
+    setMsg('');
+    try {
+      const body = { ...form, contractsCcEmail: form.contractsCcEmail.trim().toLowerCase() };
+      for (const k of Object.keys(LIMITS)) body[k] = Number(form[k]);
+      await api.patch('/api/settings/alarm', body);
+      justSaved.current = true;
+      setMsg('Saved. The reminder worker picks the new cadence up on its next run.');
+      onSaved && onSaved();
+    } catch (e) {
+      setMsg(`Error: ${errText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Worked examples under each cadence, from a sample date.
+  const sample = useMemo(() => {
+    const signed = new Date();
+    signed.setHours(12, 0, 0, 0);
+    const first = Number(form.paymentSetupNudgeDays) || 0;
+    const every = Number(form.paymentSetupNudgeRepeatDays) || 0;
+    const maxN = Number(form.maxPaymentSetupNudges) || 0;
+    const nudges = [];
+    for (let i = 0; i < maxN && i < 6; i++) nudges.push(day(addDays(signed, first + i * every)));
+    const maxF = Number(form.maxFailedPaymentReminders) || 0;
+    const failed = form.failedPaymentReminderDays.slice(0, maxF).map((n) => day(addDays(signed, n)));
+    return { signed: day(signed), nudges, failed, maxN, maxF };
+  }, [form]);
+
+  return (
+    <div className="card">
+      <div className="ct-head">
+        <h2>
+          <ShieldIcon /> Reminders &amp; emails
+        </h2>
+      </div>
+      <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+        When the monitoring side emails homeowners, and how often. Each contract can also turn its own reminders and receipts off; the switches here
+        apply to all of them. Welcome, password, pay-link and cancellation emails always go out. Wording lives under Email templates.
+      </p>
+
+      <Section title="Global switches">
+        <Switch id="rm-reminders" checked={form.paymentRemindersEnabled} onChange={(v) => set('paymentRemindersEnabled', v)} label="Upcoming payment reminders" help="The amount with the tax breakdown, the charge date and the card on file, sent before each monthly charge." />
+        <Switch id="rm-invoices" checked={form.autoSendInvoices} onChange={(v) => set('autoSendInvoices', v)} label="Email a receipt after each payment" help="Invoice number, period, subtotal, tax and total, with links to the Stripe invoice and PDF." />
+        <Switch id="rm-failed" checked={form.sendFailedPaymentEmails} onChange={(v) => set('sendFailedPaymentEmails', v)} label="Email the homeowner when a payment fails" help="Staff get an internal alert either way; this is the homeowner-facing notice and the follow-ups below." />
+      </Section>
+
+      <Section title="Upcoming payment reminder">
+        <div className="cts-grid">
+          <NumField id="rm-daysBefore" k="reminderDaysBefore" label="Days before the charge" form={form} set={set} suffix="days" help="1 to 14. Stripe charges on the subscription anniversary; the reminder goes out this many days earlier, inside the sending window." />
+        </div>
+      </Section>
+
+      <Section title="Failed payments" hint="After a charge fails Stripe retries on its own schedule. These are the homeowner reminders in between, asking them to update their card in the portal.">
+        <div className="cts-grid">
+          <Field label="Reminder days after the failure" htmlFor="rm-failedDays" help="Day offsets from the failed charge. Enter a number and press Enter; 1, 3, 7 means a reminder one, three and seven days after the failure. Counters reset when a payment succeeds.">
+            <IntChips id="rm-failedDays" value={form.failedPaymentReminderDays} onChange={(v) => set('failedPaymentReminderDays', v)} min={0} max={60} ariaLabel="Failed payment reminder day offsets" />
+          </Field>
+          <NumField id="rm-maxFailed" k="maxFailedPaymentReminders" label="Maximum reminders per failure" form={form} set={set} suffix="emails" help="0 turns the follow-ups off (the first failure notice still goes out when the switch above is on)." />
+        </div>
+        <Help>
+          Example: a charge fails on {sample.signed} →{' '}
+          {sample.failed.length ? `reminders on ${sample.failed.join(', ')}${form.failedPaymentReminderDays.length > sample.maxF ? ` (capped at ${sample.maxF})` : ''}.` : 'no follow-up reminders.'}
+        </Help>
+      </Section>
+
+      <Section title="Payment set-up nudges" hint="A signed agreement whose homeowner has not set up payment yet. Each nudge repeats the pay link.">
+        <div className="cts-grid">
+          <NumField id="rm-nudgeFirst" k="paymentSetupNudgeDays" label="First nudge after" form={form} set={set} suffix="days" help="Days after signing (or after the welcome email) before the first nudge." />
+          <NumField id="rm-nudgeRepeat" k="paymentSetupNudgeRepeatDays" label="Then every" form={form} set={set} suffix="days" />
+          <NumField id="rm-nudgeMax" k="maxPaymentSetupNudges" label="Maximum nudges" form={form} set={set} suffix="emails" help="0 turns nudges off; staff can still resend the pay link by hand." />
+        </div>
+        <Help>
+          Example: signed {sample.signed} → {sample.nudges.length ? `nudges on ${sample.nudges.join(', ')}${sample.maxN > 6 ? '…' : ''}.` : 'no automatic nudges.'}
+        </Help>
+      </Section>
+
+      <Section title="Pay link" hint="A signed one-click link that logs the homeowner in and opens Stripe Checkout for their package — no password needed.">
+        <Switch id="rm-paylink" checked={form.payLinkOnSign} onChange={(v) => set('payLinkOnSign', v)} label="Include the pay link in the welcome email when the agreement is signed" help="Off = the welcome email only has the “create your password” link; payment is set up from the portal." />
+        <div className="cts-grid">
+          <NumField id="rm-ttl" k="payLinkTtlDays" label="Link valid for" form={form} set={set} suffix="days" help="1 to 90. Expired links show a friendly message and offer the login page; resending from the contract issues a fresh one." />
+        </div>
+      </Section>
+
+      <Section title="Documents">
+        <Switch id="rm-packet" checked={form.sendWelcomePacketOnActivation} onChange={(v) => set('sendWelcomePacketOnActivation', v)} label="Email the welcome packet when the first payment lands" help="Generates the PDF from the Welcome packet template and attaches it. Off = staff send it from the contract page." />
+        <Switch id="rm-codesheet" checked={form.codeSheetInPortal} onChange={(v) => set('codeSheetInPortal', v)} label="Let homeowners download their code sheet in the portal" help="The code sheet carries the panel PINs and the duress phrase. Off (default) = staff hand it over in person or by secure means." />
+      </Section>
+
+      <Section title="Agreements">
+        <Switch id="rm-closed" checked={form.requireClosedLot} onChange={(v) => set('requireClosedLot', v)} label="Only closed lots can get a monitoring agreement" help="Off = any lot with buyers qualifies (for example one with a booked appointment), so agreements can be prepared before closing." />
+        <div className="cts-grid">
+          <Field label="Default signing mode for new agreements" htmlFor="rm-mode">
+            <select id="rm-mode" value={form.defaultSigningMode} onChange={(e) => set('defaultSigningMode', e.target.value)}>
+              {Object.entries(SIGNING_MODE_LABEL).map(([k, label]) => (
+                <option key={k} value={k}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Internal copy (BCC on every contract email)" htmlFor="rm-cc" help="Also the DocuSign carbon copy and the inbox for internal alerts. Blank = the owner email in Settings.">
+            <input id="rm-cc" type="email" value={form.contractsCcEmail} onChange={(e) => set('contractsCcEmail', e.target.value)} placeholder="contracts@example.com" />
+          </Field>
+        </div>
+      </Section>
+
+      <Problems list={problems} dirty={dirty} />
+      <SaveBar busy={busy} dirty={dirty} msg={msg} onSave={save} saveLabel="Save reminder settings" disabled={problems.length > 0}>
+        {dirty && (
+          <button type="button" className="secondary" onClick={() => setForm(fromAlarm(alarm))} disabled={busy}>
+            Discard changes
+          </button>
+        )}
+      </SaveBar>
+    </div>
+  );
+}

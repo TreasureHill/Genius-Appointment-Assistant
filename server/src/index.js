@@ -17,7 +17,9 @@ const {
   migrateGeniusEmailTemplate,
   seedReviewReps,
   migrateAlarmDefaults,
+  seedDocumentTemplates,
 } = require('./scripts/seedBoot');
+const pricing = require('./services/contracts/pricing');
 const { startWorkers } = require('./workers');
 
 // Routes
@@ -39,6 +41,9 @@ const reportsRoutes = require('./routes/reports');
 const reviewsRoutes = require('./routes/reviews');
 const adminRoutes = require('./routes/admin');
 const portalRoutes = require('./routes/portal');
+const brandRoutes = require('./routes/brand');
+const contractTemplatesRoutes = require('./routes/contractTemplates');
+const contractsExtraRoutes = require('./routes/contractsExtra');
 const contractsRoutes = require('./routes/contracts');
 
 const app = express();
@@ -83,6 +88,10 @@ app.use('/api/aria', ariaRoutes);
 // routes, so it must sit OUTSIDE the admin wall below.
 app.use('/api/portal', portalRoutes);
 
+// Public brand logo (portal login page, email images, generated PDFs). Read-only
+// and cached; the upload/remove endpoints live under the authed /api/settings.
+app.use('/api/brand', brandRoutes);
+
 // Everything under /api below this line requires auth
 app.use('/api', requireAuth);
 app.use('/api/projects', projectsRoutes);
@@ -99,6 +108,10 @@ app.use('/api/calendly', calendlyRoutes);
 app.use('/api/reports', reportsRoutes);
 app.use('/api/reviews', reviewsRoutes);
 app.use('/api/admin', adminRoutes);
+// Monitoring v2 routers are mounted BEFORE routes/contracts.js: its /:id
+// routes would otherwise swallow /templates, /clients, /analytics, /webhooks…
+app.use('/api/contracts/templates', contractTemplatesRoutes);
+app.use('/api/contracts', contractsExtraRoutes);
 app.use('/api/contracts', contractsRoutes);
 
 // Serve built client in production
@@ -133,10 +146,18 @@ async function main() {
   await migrateGeniusEmailTemplate();
   await seedReviewReps();
   await migrateAlarmDefaults();
+  // Monitoring v2: editable document/email templates (inserts only the
+  // missing keys) and the package list / tax rate configured in Settings.
+  await seedDocumentTemplates();
+  await pricing.loadConfiguredPricing();
   const onListen = () => {
     console.log(`[server] listening on ${env.host || '*'}:${env.port} (${env.nodeEnv})`);
     startWorkers();
     warnOnStripeCatalog();
+    // Re-read the Settings package list once a minute so a price edit made in
+    // another process (PM2 cluster, two instances) reaches this one. One cheap
+    // query; the timer is unref()ed so it never keeps the process alive.
+    pricing.watchConfiguredPricing({ intervalMs: 60 * 1000 });
   };
   if (env.host) app.listen(env.port, env.host, onListen);
   else app.listen(env.port, onListen);

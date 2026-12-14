@@ -34,6 +34,14 @@ const { ENVELOPE_STATUSES, canAdvanceEnvelope, envelopeStatusesBelow, assertCan 
 
 const CLAIM_STALE_MS = 10 * 60 * 1000;
 
+// v2 completion-tail hook (monitoring account number, alarm defaults, panel
+// codes — services/contracts/contractDocuments.onContractCompleted). Required
+// lazily because that module reaches into other tracks' code, and injectable
+// (envelopeSync._deps) so tests with stubbed models can observe or silence it.
+const deps = {
+  onContractCompleted: (contractId, opts) => require('./contractDocuments').onContractCompleted(contractId, opts),
+};
+
 // Signer (recipient) statuses only move forward too. Declined is final.
 const SIGNER_RANK = Object.freeze({
   '': 0,
@@ -273,9 +281,11 @@ async function storeEnvelopeDocument({ contract, envelopeId, kind, filename, dat
  * Completion tail for a completed envelope (claim-guarded, idempotent):
  * package via docusign.extractPackageChoice (missing → needsAttention
  * 'package_missing' + admin_alert email), store signed PDF + certificate
- * (ContractDocument upserts with sha256), portal users, the welcome email
- * via portalTokens.inviteContractUsers (only when the package is valid), the
- * 'completed' milestone (mirrored to the lot timeline), completionDoneAt.
+ * (ContractDocument upserts with sha256), the v2 alarm tail (account number,
+ * defaults, codes — contractDocuments.onContractCompleted, never fatal),
+ * portal users, the welcome email via portalTokens.inviteContractUsers (only
+ * when the package is valid), the 'completed' milestone (mirrored to the lot
+ * timeline), completionDoneAt.
  * Paper contracts (signingMode 'paper') skip the DocuSign steps.
  *
  * A failure releases the claim and rethrows: completionDoneAt stays null so
@@ -355,6 +365,20 @@ async function completeEnvelope(contractId, { actor = 'system', actorName = '' }
           ],
         });
       }
+    }
+
+    // ---- 1b. Alarm account: number, defaults, panel codes (v2, §4.6) --------
+    // Right after the package step, before the DocuSign downloads: the account
+    // number and codes exist even while DocuSign is slow or down, and before
+    // the welcome email so it can quote the account number. Never blocks
+    // completion: onContractCompleted swallows its own failures (and steps
+    // aside without a DB connection); every step is idempotent, so a retry of
+    // the tail repeats it harmlessly, and staff can run each step by hand from
+    // the contract page.
+    try {
+      await deps.onContractCompleted(c._id, { actor, actorName });
+    } catch (err) {
+      console.warn('[contracts] alarm account tail failed', err && err.message);
     }
 
     // ---- 2. Signed PDF + certificate -----------------------------------------
@@ -848,4 +872,6 @@ module.exports = {
   // pure, exported for tests
   planEnvelopeSync,
   CLAIM_STALE_MS,
+  // test seam (v2 completion-tail hook)
+  _deps: deps,
 };

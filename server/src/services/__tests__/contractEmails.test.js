@@ -4,7 +4,9 @@ const env = require('../../config/env');
 const emails = require('../contracts/emails');
 
 // Contract email builders (pure) and sendContractEmail with its I/O stubbed
-// through emails._deps — no SMTP, no database.
+// through emails._deps — no SMTP, no database. v2: the brand layout (Apex
+// Surveillance defaults), the pay_link / welcome_packet kinds, the pay button
+// in the welcome email and the template-first rendering seam (_deps.renderEmail).
 
 const TZ = 'America/Toronto';
 const setting = {
@@ -31,6 +33,9 @@ const contract = {
 };
 const ctx = (data, over = {}) => ({ contract: { ...contract, ...over }, setting, tz: TZ, data });
 const textOf = (html) => html.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ');
+// The real seams, captured before any stub replaces them.
+const defaultEmailConfigured = emails._deps.emailConfigured;
+const defaultGetSetting = emails._deps.getSetting;
 
 group('links');
 t('setPasswordUrl puts the token in the fragment, never the query', () => {
@@ -71,7 +76,73 @@ t('welcome: package, HST breakdown, create-password button with fragment link', 
   assert.ok(r.html.includes('/portal/set-password#t=RAWTOKEN'));
   assert.ok(txt.includes('7 days'));
   assert.ok(txt.includes('attached'));
-  assert.ok(txt.includes('Genius Smart Home · a Treasure Hill company'));
+  assert.ok(txt.includes('Apex Surveillance · 1-844-420-APEX (2739) · Info@apexsurveillance.com · apexsurveillance.com'), 'brand footer');
+  assert.ok(txt.includes('Regards, Apex Surveillance'));
+  assert.ok(!txt.includes('Genius'), 'no Genius wording in a homeowner email');
+});
+t('welcome with a pay link: pay button first, password link second', () => {
+  const r = emails.welcomeSignedEmail(ctx({ actionUrl: 'https://x/portal/set-password#t=RAW', hasPassword: false, payLinkUrl: 'https://x/portal/pay?contract=1#t=MAGIC' }));
+  const html = r.html;
+  const pay = html.indexOf('Set up your monthly payment');
+  const pw = html.indexOf('Create your password');
+  assert.ok(pay > -1 && pw > -1 && pay < pw, 'pay button before the password button');
+  assert.ok(html.includes('https://x/portal/pay?contract=1#t=MAGIC'));
+  assert.ok(textOf(html).includes('no password is needed'));
+  const loggedIn = emails.welcomeSignedEmail(ctx({ actionUrl: 'https://x/portal/', hasPassword: true, payLinkUrl: 'https://x/pay#t=M' }));
+  assert.ok(textOf(loggedIn.html).includes('Log in to your account'));
+  assert.ok(!textOf(loggedIn.html).includes('Create your password'));
+});
+t('pay_link: magic link button, what happens next, TTL from settings', () => {
+  const s = { ...setting, alarm: { ...setting.alarm, payLinkTtlDays: 14 } };
+  const r = emails.payLinkEmail({ contract, setting: s, tz: TZ, data: { payLinkUrl: 'https://x/portal/pay?contract=1#t=MAGIC', recipientName: 'Jane Doe' } });
+  const txt = textOf(r.html);
+  assert.match(r.subject, /Set up your Apex Surveillance monitoring payment/);
+  assert.ok(r.html.includes('https://x/portal/pay?contract=1#t=MAGIC'));
+  assert.ok(txt.includes('Dear Jane Doe,'));
+  assert.ok(txt.includes('$37.28') && txt.includes('What happens next') && txt.includes('expires in 14 days'));
+  assert.ok(txt.includes('Apex Monitoring'));
+  // without a magic link it still works (portal pay page)
+  const fallback = emails.payLinkEmail(ctx({}));
+  assert.ok(fallback.html.includes(`/portal/pay?contract=${contract._id}`));
+});
+t('welcome_packet: attachment wording, account number, brand support line', () => {
+  const c = { ...contract, alarm: { accountNumber: 'AK00042' } };
+  const r = emails.welcomePacketEmail({ contract: c, setting, tz: TZ, data: {} });
+  const txt = textOf(r.html);
+  assert.match(r.subject, /welcome packet/);
+  assert.ok(txt.includes('welcome packet is attached'));
+  assert.ok(txt.includes('AK00042'));
+  assert.ok(txt.includes('1-844-420-APEX (2739)') && txt.includes('Info@apexsurveillance.com'));
+  assert.ok(!textOf(emails.welcomePacketEmail(ctx({})).html).includes('account number is'));
+});
+t('brandLayout: header line, contact line, regards and footer from the brand; minimal for alerts', () => {
+  const brand = emails.resolveBrand({ alarm: { brand: { companyName: 'Acme Alarms', phone: '555-0100', email: 'hi@acme.test', website: 'acme.test', primaryColor: 'nope' } } });
+  assert.strictEqual(brand.primaryColor, '#F5A800', 'bad colour falls back');
+  assert.strictEqual(brand.monitoringCentreName, 'Apex Monitoring', 'blank fields keep the defaults');
+  const html = emails.brandLayout('<p>body</p>', { brand, contract });
+  const txt = textOf(html);
+  assert.ok(txt.startsWith(' Acme Alarms body'), txt);
+  assert.ok(txt.includes('contact us at 555-0100 or hi@acme.test'));
+  assert.ok(txt.includes('Regards, Acme Alarms'));
+  assert.ok(txt.includes('Agreement GA-2026-00042 · Acme Alarms · 555-0100 · hi@acme.test · acme.test'));
+  const min = textOf(emails.brandLayout('<p>alert</p>', { brand, minimal: true }));
+  assert.ok(!min.includes('Regards') && min.includes('Acme Alarms · 555-0100'));
+  // buttons use the brand colour with a readable text colour
+  assert.ok(emails.buttonHtml('https://x', 'Go', brand).includes('background:#F5A800;color:#111111;'));
+  assert.ok(emails.buttonHtml('https://x', 'Go', { ...brand, primaryColor: '#1F4E79' }).includes('color:#FFFFFF;'));
+});
+t('tax label and rate follow the contract snapshot, then Settings', () => {
+  assert.deepStrictEqual(emails.taxInfo(contract, setting), { label: 'HST', rate: '13%' });
+  assert.deepStrictEqual(emails.taxInfo({ pricing: { taxBps: 1350 } }, { alarm: { taxLabel: 'GST' } }), { label: 'GST', rate: '13.5%' });
+  assert.deepStrictEqual(emails.taxInfo({}, { alarm: { taxBps: 500, taxLabel: 'GST' } }), { label: 'GST', rate: '5%' });
+});
+t('kind bookkeeping: pay_link is a personal-link kind with its own event type', () => {
+  assert.ok(emails.EMAIL_KINDS.includes('pay_link') && emails.EMAIL_KINDS.includes('welcome_packet'));
+  assert.ok(emails.PERSONAL_LINK_KINDS.has('pay_link'));
+  assert.strictEqual(emails.EVENT_TYPE_FOR_KIND.pay_link, 'paylink_sent');
+  assert.strictEqual(emails.EVENT_TYPE_FOR_KIND.welcome_packet, 'welcome_packet_sent');
+  assert.ok(emails.KIND_LABEL.pay_link && emails.KIND_LABEL.welcome_packet);
+  assert.strictEqual(emails.resolveRecipients({ contract, kind: 'pay_link', to: 'john@example.com', setting }).bcc, '');
 });
 t('welcome log-in variant has no password wording', () => {
   const r = emails.welcomeSignedEmail(ctx({ actionUrl: 'https://x/portal/', hasPassword: true }));
@@ -199,12 +270,40 @@ t('admin alerts go to contractsCcEmail, falling back to the owner', () => {
   assert.strictEqual(r.bcc, '');
 });
 
+group('email provider check (the real seam, env-driven)');
+t('emailConfigured follows Settings → Email provider: Resend-only sends, SMTP forced without SMTP does not', () => {
+  const saved = { smtp: env.smtp.configured, resend: env.resend.configured };
+  try {
+    env.smtp.configured = false;
+    env.resend.configured = true;
+    assert.strictEqual(defaultEmailConfigured({}), true, 'auto → Resend');
+    assert.strictEqual(defaultEmailConfigured(null), true);
+    assert.strictEqual(defaultEmailConfigured({ email: { provider: 'resend' } }), true);
+    assert.strictEqual(defaultEmailConfigured({ email: { provider: 'smtp' } }), false, 'forced SMTP with no SMTP_HOST');
+    env.smtp.configured = true;
+    env.resend.configured = false;
+    assert.strictEqual(defaultEmailConfigured({}), true, 'auto → SMTP');
+    assert.strictEqual(defaultEmailConfigured({ email: { provider: 'resend' } }), false, 'forced Resend with no key');
+    env.smtp.configured = false;
+    assert.strictEqual(defaultEmailConfigured({}), false, 'nothing configured');
+  } finally {
+    env.smtp.configured = saved.smtp;
+    env.resend.configured = saved.resend;
+  }
+});
+t('the settings read answers null at once without a database (no mongoose buffering wait)', async () => {
+  const started = Date.now();
+  assert.strictEqual(await defaultGetSetting(), null);
+  assert.ok(Date.now() - started < 500);
+});
+
 group('sendContractEmail (stubbed I/O)');
-function stub({ smtp = true, fail = false } = {}) {
+function stub({ smtp = true, fail = false, setting: s = setting, renderEmail = async () => null } = {}) {
   const calls = { sent: [], logs: [], events: [] };
   Object.assign(emails._deps, {
-    smtpConfigured: () => smtp,
-    getSetting: async () => setting,
+    emailConfigured: () => smtp,
+    getSetting: async () => s,
+    renderEmail,
     sendEmail: async (m) => {
       if (fail) throw new Error('SMTP 550 rejected');
       calls.sent.push(m);
@@ -256,13 +355,100 @@ t('never throws: SMTP failure → ok:false, failed log + email_failed event', as
   assert.strictEqual(calls.logs[0].status, 'failed');
   assert.strictEqual(calls.events[0].type, 'email_failed');
 });
-t('no SMTP / no recipient / unknown kind are reported, not thrown', async () => {
-  stub({ smtp: false });
+t('no email provider / no recipient / unknown kind are reported, not thrown', async () => {
+  const calls = stub({ smtp: false });
   assert.deepStrictEqual(await emails.sendContractEmail({ contract, kind: 'canceled' }), { ok: false, skipped: 'smtp_not_configured' });
+  assert.strictEqual(calls.logs.length, 0, 'nothing logged when no provider can send');
   stub();
   assert.deepStrictEqual(await emails.sendContractEmail({ contract: { ...contract, purchasers: [] }, kind: 'canceled' }), { ok: false, skipped: 'no_recipient' });
   const r = await emails.sendContractEmail({ contract, kind: 'nope' });
   assert.strictEqual(r.ok, false);
+});
+t('template-first: a stored template is used when it renders, the builder when it fails', async () => {
+  const calls = stub({ renderEmail: async (kind) => (kind === 'canceled' ? { subject: 'Template subject', html: '<div>from template</div>' } : null) });
+  const r = await emails.sendContractEmail({ contract, kind: 'canceled', data: { atPeriodEnd: false } });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(calls.sent[0].subject, 'Template subject');
+  assert.strictEqual(calls.sent[0].html, '<div>from template</div>');
+  assert.strictEqual(calls.events[0].meta.template, true);
+  const broken = stub({
+    renderEmail: async () => {
+      const e = new Error('Parse error on line 1');
+      e.code = 'template_invalid';
+      throw e;
+    },
+  });
+  const r2 = await emails.sendContractEmail({ contract, kind: 'canceled', data: { atPeriodEnd: false } });
+  assert.strictEqual(r2.ok, true, 'falls back to the builder');
+  assert.match(broken.sent[0].subject, /cancelled/);
+  assert.strictEqual(broken.events[0].meta.template, undefined);
+});
+t('the default template seam answers null without a database (no delay)', async () => {
+  const templates = require('../contracts/templates');
+  const prev = templates._deps.dbReady;
+  templates._deps.dbReady = () => false;
+  try {
+    const started = Date.now();
+    const r = await templates.renderEmail('welcome', { contract, setting, data: {} });
+    assert.strictEqual(r, null);
+    assert.ok(Date.now() - started < 1000);
+  } finally {
+    templates._deps.dbReady = prev;
+  }
+});
+t('sender name comes from the brand when set', async () => {
+  const branded = stub({ setting: { ...setting, alarm: { ...setting.alarm, brand: { emailFromName: 'Apex Team' } } } });
+  await emails.sendContractEmail({ contract, kind: 'canceled', data: {} });
+  assert.strictEqual(branded.sent[0].fromName, 'Apex Team');
+  const plain = stub();
+  await emails.sendContractEmail({ contract, kind: 'canceled', data: {} });
+  assert.strictEqual(plain.sent[0].fromName, undefined);
+});
+t('pay_link and welcome_packet send through the same path with their event types', async () => {
+  const calls = stub();
+  const r = await emails.sendContractEmail({ contract, kind: 'pay_link', to: 'jane@example.com', data: { payLinkUrl: 'https://x/portal/pay?contract=1#t=MAGIC' } });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(calls.sent[0].bcc, undefined, 'personal link: no internal copy');
+  assert.strictEqual(calls.events[0].type, 'paylink_sent');
+  assert.ok(!calls.logs[0].body.includes('#t=MAGIC'), 'stored copy redacted');
+  const r2 = await emails.sendContractEmail({ contract, kind: 'welcome_packet', attachments: [{ filename: 'packet.pdf', content: Buffer.from('%PDF'), contentType: 'application/pdf' }] });
+  assert.strictEqual(r2.ok, true);
+  assert.strictEqual(calls.sent[1].attachments[0].filename, 'packet.pdf');
+  assert.strictEqual(calls.sent[1].bcc, 'contracts@treasurehill.com');
+  assert.strictEqual(calls.events[1].type, 'welcome_packet_sent');
+});
+t('test sends: [Test] subject, no internal BCC, test sendGroup, plain email_sent event flagged as a test', async () => {
+  const calls = stub();
+  const r = await emails.sendContractEmail({ contract, kind: 'welcome', to: 'jane@example.com', data: { actionUrl: 'https://x/a', hasPassword: false }, force: true, test: true, actor: 'user', actorName: 'sara' });
+  assert.deepStrictEqual(r, { ok: true, messageId: '<m1@x>' });
+  assert.ok(calls.sent[0].subject.startsWith('[Test] Your Apex Surveillance alarm monitoring agreement is signed'), calls.sent[0].subject);
+  assert.strictEqual(calls.sent[0].bcc, undefined);
+  const r2 = await emails.sendContractEmail({ contract, kind: 'upcoming_payment', force: true, test: true });
+  assert.strictEqual(r2.ok, true);
+  assert.strictEqual(calls.sent[1].bcc, undefined, 'even a kind that normally BCCs the contracts inbox');
+  assert.strictEqual(calls.sent[1].to, 'jane@example.com');
+  assert.strictEqual(calls.logs[0].sendGroup, `contract:${contract._id}:welcome:test`);
+  assert.strictEqual(calls.logs[1].sendGroup, `contract:${contract._id}:upcoming_payment:test`);
+  assert.strictEqual(calls.logs[1].isReminder, false);
+  assert.ok(calls.logs[0].subject.startsWith('[Test] '));
+  assert.strictEqual(calls.events[0].type, 'email_sent', 'never invite_sent');
+  assert.strictEqual(calls.events[1].type, 'email_sent', 'never reminder_sent');
+  assert.deepStrictEqual([calls.events[0].meta.test, calls.events[0].meta.forced, calls.events[0].meta.kind], [true, true, 'welcome']);
+  assert.match(calls.events[0].message, /^Test: Welcome email sent to jane@example\.com$/);
+  assert.strictEqual(calls.events[0].actorName, 'sara');
+  // a real send is unchanged
+  await emails.sendContractEmail({ contract, kind: 'upcoming_payment' });
+  assert.strictEqual(calls.sent[2].bcc, 'contracts@treasurehill.com');
+  assert.ok(!calls.sent[2].subject.startsWith('[Test]'));
+  assert.strictEqual(calls.logs[2].sendGroup, `contract:${contract._id}:upcoming_payment`);
+  assert.strictEqual(calls.logs[2].isReminder, true);
+  assert.strictEqual(calls.events[2].type, 'reminder_sent');
+  assert.strictEqual(calls.events[2].meta.test, undefined);
+  // a failed test send is still an email_failed event, labelled as a test
+  const failing = stub({ fail: true });
+  await emails.sendContractEmail({ contract, kind: 'canceled', data: {}, force: true, test: true });
+  assert.strictEqual(failing.events[0].type, 'email_failed');
+  assert.match(failing.events[0].message, /^Test: Cancellation email to .* failed: /);
 });
 t('sendAdminAlert works without a contract', async () => {
   const calls = stub();

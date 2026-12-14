@@ -6,6 +6,7 @@ import Tile from '../components/Tile.jsx';
 import MultiSelect from '../components/MultiSelect.jsx';
 import ContractsChart from '../components/contracts/ContractsChart.jsx';
 import NewContractModal from '../components/contracts/NewContractModal.jsx';
+import MonitoringNav from '../components/contracts/MonitoringNav.jsx';
 import { ContractStatusBadge, PACKAGE_LABEL, downloadFile, fmtMoney } from '../components/contracts/bits.jsx';
 import { errText, fmtDay, fmtDayIn, plural } from '../components/contracts/fmt.js';
 import '../components/contracts/ct-admin.css';
@@ -226,6 +227,7 @@ export default function Contracts() {
 
   return (
     <div>
+      <MonitoringNav />
       <div className="page-head">
         <div>
           <h1 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -272,7 +274,7 @@ export default function Contracts() {
             ))}
           </ul>
           <div style={{ marginTop: 4 }}>
-            <Link to="/settings#monitoring-billing">Open Settings</Link>
+            <Link to="/contracts/settings?tab=integrations">Open monitoring settings</Link>
           </div>
         </div>
       )}
@@ -525,7 +527,8 @@ export default function Contracts() {
         </div>
       )}
       <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
-        Email switches, package prices and the Stripe / DocuSign connections are in <Link to="/settings#monitoring-billing">Settings</Link>.
+        Branding, package prices, reminders, templates and the Stripe / DocuSign connections are in{' '}
+        <Link to="/contracts/settings">Monitoring settings</Link>.
       </div>
 
       {newOpen && (

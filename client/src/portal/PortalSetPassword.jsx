@@ -1,25 +1,18 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api';
-import { usePortalAuth, errText } from './portalAuth.jsx';
+import { PortalAuthFrame } from './PortalShell.jsx';
+import { usePortalAuth, useBrand, usePortalTitle, errText, readHashToken, stripHash } from './portalAuth.jsx';
 
 const MIN_PASSWORD_LENGTH = 10; // server: portalTokens.MIN_PASSWORD_LENGTH
 
-// The one-time token arrives in the URL fragment (#t=…), which browsers never
-// send to a server, so it stays out of access logs and Referer headers.
-function readHashToken() {
-  try {
-    const m = /(?:^#|&)t=([^&]+)/.exec(window.location.hash || '');
-    return m ? decodeURIComponent(m[1]) : '';
-  } catch {
-    return '';
-  }
-}
-
 // mode "set" (welcome invite) or "reset" (forgot password). The server lets
 // either page accept either kind of link, so an old invite still works here.
+// The one-time token arrives in the URL fragment (#t=…), which browsers never
+// send to a server, so it stays out of access logs and Referer headers.
 export default function PortalSetPassword({ mode = 'set' }) {
   const { setPassword } = usePortalAuth();
+  const brand = useBrand();
   const nav = useNavigate();
   // Read once, before the effect below strips it from the address bar.
   const [token] = useState(readHashToken);
@@ -32,17 +25,12 @@ export default function PortalSetPassword({ mode = 'set' }) {
   const [busy, setBusy] = useState(false);
 
   const isReset = mode === 'reset';
-
-  useEffect(() => {
-    document.title = `${isReset ? 'Reset password' : 'Create your password'} · Genius Smart Home`;
-  }, [isReset]);
+  usePortalTitle(isReset ? 'Reset password' : 'Create your password');
 
   // Take the token out of the URL (history, bookmarks, screen shares) as soon
   // as we hold it in memory.
   useEffect(() => {
-    if (window.location.hash) {
-      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
-    }
+    stripHash();
   }, []);
 
   useEffect(() => {
@@ -93,73 +81,49 @@ export default function PortalSetPassword({ mode = 'set' }) {
   const title = isReset ? 'Choose a new password' : 'Create your password';
 
   return (
-    <div className="login-page">
-      <form className="login-card portal-auth-card" onSubmit={submit}>
-        <div className="portal-auth-brand">
-          <span className="portal-mark" aria-hidden="true">G</span>
-          Genius Smart Home
-        </div>
-        <h1>{phase === 'expired' ? 'This link has expired' : title}</h1>
+    <PortalAuthFrame onSubmit={submit} label={title}>
+      <h1>{phase === 'expired' ? 'This link has expired' : title}</h1>
 
-        {phase === 'checking' && <div className="sub">Checking your link…</div>}
+      {phase === 'checking' && <div className="sub">Checking your link…</div>}
 
-        {phase === 'expired' && (
-          <>
-            <div className="sub">
-              Links in our emails work once and only for a limited time. Request a new one and we'll email it to you.
-            </div>
-            <Link to="/portal/forgot" className="btn-link portal-wide-link">
-              Request a new link
-            </Link>
-            <div className="portal-auth-links">
-              <Link to="/portal/login">Already have a password? Log in</Link>
-            </div>
-          </>
-        )}
+      {phase === 'expired' && (
+        <>
+          <div className="sub">Links in our emails work once and only for a limited time. Request a new one and we'll email it to you.</div>
+          <Link to="/portal/forgot" className="btn-link portal-wide-link">
+            Request a new link
+          </Link>
+          <div className="portal-auth-links">
+            <Link to="/portal/login">Already have a password? Log in</Link>
+          </div>
+        </>
+      )}
 
-        {phase === 'ready' && (
-          <>
-            <div className="sub">
-              {emailMasked ? (
-                <>
-                  Setting the password for <strong>{emailMasked}</strong>.
-                </>
-              ) : (
-                'Choose a password for your Genius Smart Home account.'
-              )}
-            </div>
-            <label htmlFor="portal-new-password">New password</label>
-            <input
-              id="portal-new-password"
-              type="password"
-              autoComplete="new-password"
-              value={pw}
-              onChange={(e) => setPw(e.target.value)}
-              minLength={MIN_PASSWORD_LENGTH}
-              autoFocus
-              required
-            />
-            <div className="portal-hint muted">At least {MIN_PASSWORD_LENGTH} characters.</div>
-            <label htmlFor="portal-new-password2">Confirm password</label>
-            <input
-              id="portal-new-password2"
-              type="password"
-              autoComplete="new-password"
-              value={pw2}
-              onChange={(e) => setPw2(e.target.value)}
-              required
-            />
-            {err && (
-              <div className="error" role="alert">
-                {err}
-              </div>
+      {phase === 'ready' && (
+        <>
+          <div className="sub">
+            {emailMasked ? (
+              <>
+                Setting the password for <strong>{emailMasked}</strong>.
+              </>
+            ) : (
+              `Choose a password for your ${brand.companyName} account.`
             )}
-            <button type="submit" disabled={busy} className="portal-wide">
-              {busy ? 'Saving…' : isReset ? 'Save new password' : 'Create password and continue'}
-            </button>
-          </>
-        )}
-      </form>
-    </div>
+          </div>
+          <label htmlFor="portal-new-password">New password</label>
+          <input id="portal-new-password" type="password" autoComplete="new-password" value={pw} onChange={(e) => setPw(e.target.value)} minLength={MIN_PASSWORD_LENGTH} autoFocus required />
+          <div className="portal-hint muted">At least {MIN_PASSWORD_LENGTH} characters.</div>
+          <label htmlFor="portal-new-password2">Confirm password</label>
+          <input id="portal-new-password2" type="password" autoComplete="new-password" value={pw2} onChange={(e) => setPw2(e.target.value)} required />
+          {err && (
+            <div className="error" role="alert">
+              {err}
+            </div>
+          )}
+          <button type="submit" disabled={busy} className="portal-wide">
+            {busy ? 'Saving…' : isReset ? 'Save new password' : 'Create password and continue'}
+          </button>
+        </>
+      )}
+    </PortalAuthFrame>
   );
 }

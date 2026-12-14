@@ -15,7 +15,9 @@ import {
   packageLine,
 } from './bits.jsx';
 import { EVENT_ACTOR_LABEL, ROLE_LABEL, copyText, errText, fmtDay, fmtDayIn, openAfter, plural, waitText, todayInput } from './fmt.js';
+import { InstallBadge } from './AlarmAccountCard.jsx';
 import './ct-admin.css';
+import './ct-account.css';
 
 // "Alarm monitoring" card on the lot page. What it shows follows the lot's
 // closing flag and its current contract (GET /api/lots/:id → `contract`, the
@@ -55,22 +57,201 @@ function Field({ label, children }) {
   );
 }
 
+// ContractEvent.type → [label, icon, tone]. The label is the fallback when an
+// event carries no message and the small tag under each line; the tone
+// colours the icon (ok / err / warn / primary). Mirrors
+// server/src/models/ContractEvent.js CONTRACT_EVENT_TYPES, v2 types included.
+export const EVENT_META = {
+  created: ['Agreement prepared', 'file'],
+  updated: ['Updated', 'edit'],
+  sent: ['Sent for signature', 'send'],
+  resent: ['Signing email resent', 'send'],
+  delivered: ['Opened by a signer', 'mail'],
+  recipient_signed: ['Signer signed', 'pen'],
+  completed: ['Agreement completed', 'check', 'ok'],
+  declined: ['Declined', 'x', 'err'],
+  voided: ['Envelope voided', 'x', 'warn'],
+  regenerated: ['New agreement prepared', 'file'],
+  paper_signed: ['Paper copy recorded', 'pen', 'ok'],
+  documents_stored: ['Documents stored', 'file'],
+  document_uploaded: ['Document uploaded', 'upload'],
+  package_set: ['Package set', 'tag'],
+  package_missing: ['Package missing', 'alert', 'err'],
+  invite_sent: ['Portal invite sent', 'mail'],
+  portal_login: ['Portal login', 'user'],
+  password_set: ['Portal password set', 'lock'],
+  checkout_started: ['Checkout started', 'card'],
+  checkout_completed: ['Checkout completed', 'card', 'ok'],
+  checkout_expired: ['Checkout expired', 'card', 'warn'],
+  subscription_status: ['Subscription status changed', 'card'],
+  activated: ['Monitoring activated', 'check', 'ok'],
+  payment_succeeded: ['Payment received', 'card', 'ok'],
+  payment_failed: ['Payment failed', 'card', 'err'],
+  payment_refunded: ['Payment refunded', 'card', 'warn'],
+  reminder_sent: ['Payment reminder sent', 'bell'],
+  card_expiry_notice: ['Card expiry notice sent', 'card', 'warn'],
+  nudge_sent: ['Payment set-up nudge sent', 'bell'],
+  invoice_emailed: ['Receipt emailed', 'mail'],
+  email_sent: ['Email sent', 'mail'],
+  email_failed: ['Email failed', 'mail', 'err'],
+  canceled: ['Monitoring cancelled', 'x', 'err'],
+  reconcile_fix: ['Stripe sync correction', 'refresh', 'warn'],
+  admin_action: ['Staff action', 'user'],
+  alert: ['Alert', 'alert', 'err'],
+  note: ['Note', 'edit'],
+  // v2: alarm account, codes, documents, pay link
+  account_assigned: ['Account number assigned', 'hash', 'primary'],
+  codes_generated: ['Panel codes generated', 'key', 'primary'],
+  codes_regenerated: ['Panel codes regenerated', 'key', 'warn'],
+  codes_viewed: ['Panel codes revealed', 'eye', 'warn'],
+  document_generated: ['Document generated', 'file', 'primary'],
+  paylink_sent: ['Payment link sent', 'link', 'primary'],
+  system_updated: ['Alarm account updated', 'sliders'],
+  installed: ['System installed', 'tool', 'ok'],
+  welcome_packet_sent: ['Welcome packet sent', 'packet', 'ok'],
+  settings_changed: ['Monitoring settings changed', 'sliders'],
+};
+
+const EVENT_ICONS = {
+  file: (
+    <>
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+      <path d="M14 3v5h5" />
+    </>
+  ),
+  edit: <path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" />,
+  send: (
+    <>
+      <path d="M22 2L11 13" />
+      <path d="M22 2l-7 20-4-9-9-4z" />
+    </>
+  ),
+  mail: (
+    <>
+      <rect x="3" y="5" width="18" height="14" rx="2" />
+      <path d="M3 7l9 6 9-6" />
+    </>
+  ),
+  pen: <path d="M3 21l3.5-.9L19 7.6a2 2 0 0 0 0-2.8l-.8-.8a2 2 0 0 0-2.8 0L3.9 16.5z" />,
+  check: <path d="M20 6L9 17l-5-5" />,
+  x: <path d="M18 6L6 18M6 6l12 12" />,
+  upload: (
+    <>
+      <path d="M12 15V3" />
+      <path d="M7 8l5-5 5 5" />
+      <path d="M4 21h16" />
+    </>
+  ),
+  tag: (
+    <>
+      <path d="M20.6 13.4L13.4 20.6a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8z" />
+      <circle cx="7" cy="7" r="1.5" />
+    </>
+  ),
+  alert: (
+    <>
+      <path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
+      <path d="M12 9v4M12 17h.01" />
+    </>
+  ),
+  user: (
+    <>
+      <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+      <circle cx="12" cy="7" r="4" />
+    </>
+  ),
+  lock: (
+    <>
+      <rect x="4" y="11" width="16" height="10" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+    </>
+  ),
+  card: (
+    <>
+      <rect x="2" y="5" width="20" height="14" rx="2" />
+      <path d="M2 10h20M6 15h4" />
+    </>
+  ),
+  bell: (
+    <>
+      <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+      <path d="M13.7 21a2 2 0 0 1-3.4 0" />
+    </>
+  ),
+  refresh: (
+    <>
+      <path d="M21 12a9 9 0 1 1-2.6-6.4" />
+      <path d="M21 3v6h-6" />
+    </>
+  ),
+  hash: <path d="M4 9h16M4 15h16M10 3L8 21M16 3l-2 18" />,
+  key: (
+    <>
+      <circle cx="7.5" cy="15.5" r="4.5" />
+      <path d="M10.7 12.3L21 2M16 7l3 3M13 10l3 3" />
+    </>
+  ),
+  eye: (
+    <>
+      <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z" />
+      <circle cx="12" cy="12" r="3" />
+    </>
+  ),
+  link: (
+    <>
+      <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7" />
+      <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7" />
+    </>
+  ),
+  sliders: (
+    <>
+      <path d="M4 6h8M16 6h4M4 12h2M10 12h10M4 18h10M18 18h2" />
+      <circle cx="14" cy="6" r="2" />
+      <circle cx="8" cy="12" r="2" />
+      <circle cx="16" cy="18" r="2" />
+    </>
+  ),
+  tool: <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />,
+  packet: (
+    <>
+      <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+      <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+    </>
+  ),
+};
+
+export function EventIcon({ name, size = 14 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {EVENT_ICONS[name] || EVENT_ICONS.file}
+    </svg>
+  );
+}
+
+export const eventLabel = (type) => (EVENT_META[type] ? EVENT_META[type][0] : String(type || '').replace(/_/g, ' '));
+
 export function EventList({ events, tz, limit }) {
   const list = limit ? (events || []).slice(0, limit) : events || [];
   if (!list.length) return <div className="muted" style={{ fontSize: 13 }}>No history yet.</div>;
   return (
     <div className="ct-events">
-      {list.map((e) => (
-        <div key={e._id} className="timeline-item">
-          <div style={{ flex: 1 }}>
-            <div className="ct-event-msg">{e.message || e.type.replace(/_/g, ' ')}</div>
-            <div className="ct-event-meta">
-              {fmtDateTime(e.createdAt, tz)} · {EVENT_ACTOR_LABEL[e.actor] || e.actor}
-              {e.actorName ? ` (${e.actorName})` : ''} · {e.type.replace(/_/g, ' ')}
+      {list.map((e) => {
+        const [label, icon, tone] = EVENT_META[e.type] || [String(e.type || '').replace(/_/g, ' '), 'file', ''];
+        return (
+          <div key={e._id} className="timeline-item">
+            <span className={`ct-event-icon${tone ? ` is-${tone}` : ''}`} aria-hidden="true">
+              <EventIcon name={icon} />
+            </span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div className="ct-event-msg">{e.message || label}</div>
+              <div className="ct-event-meta">
+                {fmtDateTime(e.createdAt, tz)} · {EVENT_ACTOR_LABEL[e.actor] || e.actor}
+                {e.actorName ? ` (${e.actorName})` : ''} · <span className="ct-event-type">{label}</span>
+              </div>
             </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -287,6 +468,16 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
             <button onClick={() => markClosed(true)} disabled={!!busy || !closingDate}>
               Mark closed &amp; prepare agreement
             </button>
+            {alarm && alarm.requireClosedLot === false && (lot.buyers || []).some((b) => b && b.name) && (
+              <button
+                className="secondary"
+                onClick={() => setModal(true)}
+                disabled={!!busy}
+                title="Monitoring settings do not require a closed lot: start the agreement now, e.g. after a booked appointment"
+              >
+                Prepare agreement without closing
+              </button>
+            )}
           </div>
         </div>
       </>
@@ -320,6 +511,15 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
         </Field>
         <Field label="Signing">{SIGNING_MODE_LABEL[c.signingMode] || c.signingMode}</Field>
         <Field label="Package">{c.package ? packageLine(c.package, c.pricing) : <span className="muted">chosen when signing</span>}</Field>
+        {c.alarm && (c.alarm.accountNumber || c.alarm.installationStatus) && (
+          <Field label="Monitoring account">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {c.alarm.accountNumber ? <span className="ct-acct-chip">{c.alarm.accountNumber}</span> : <span className="muted">not assigned yet</span>}
+              <InstallBadge status={c.alarm.installationStatus} />
+              {c.alarm.installedOn ? <span className="muted" style={{ fontSize: 12 }}>{fmtDay(c.alarm.installedOn)}</span> : null}
+            </span>
+          </Field>
+        )}
         {closing.closed && <Field label="Closing">{fmtDay(closing.closingDate)}</Field>}
         {c.signedAt && <Field label="Signed">{fmtDay(c.signedAt)}</Field>}
       </div>
@@ -597,6 +797,12 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
         </h2>
         {c && <ContractStatusBadge status={c.status} />}
         {c && c.needsAttention === 'package_missing' && <span className="badge err">package missing</span>}
+        {c && c.alarm && c.alarm.accountNumber && (
+          <span className="ct-acct-chip" title="Monitoring account number">
+            {c.alarm.accountNumber}
+          </span>
+        )}
+        {c && c.alarm && c.alarm.installationStatus === 'installed' && <InstallBadge status="installed" />}
         {!c && closing.closed && <span className="badge closed">Closed</span>}
         <div style={{ flex: 1 }} />
         {c && (

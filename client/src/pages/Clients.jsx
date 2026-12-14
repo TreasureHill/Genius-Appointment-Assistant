@@ -1,0 +1,1196 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { api } from '../api';
+import { useTimezone } from '../timezone.jsx';
+import { fmtDateTime } from '../time';
+import Tile from '../components/Tile.jsx';
+import MultiSelect from '../components/MultiSelect.jsx';
+import MonitoringNav, { MonIcon, UnavailableCard, apiUnavailable } from '../components/contracts/MonitoringNav.jsx';
+import { ContractStatusBadge, PACKAGE_LABEL, downloadFile, fmtMoney } from '../components/contracts/bits.jsx';
+import { copyText, errText, fmtDay, fmtDayIn, plural } from '../components/contracts/fmt.js';
+import '../components/contracts/ct-admin.css';
+import '../components/contracts/ct-monitoring.css';
+
+// Clients: every homeowner monitoring account in one place (design §5
+// Clients, API §4.7 GET /api/contracts/clients). A client is a contract whose
+// agreement has been signed: it has (or is getting) an account number, codes
+// and documents. Same conventions as Contracts.jsx — filters live in the URL,
+// tiles apply a filter (and list exactly what they count), `refreshKey`
+// reloads after an action — plus per-row document slots (download /
+// generate), a codes Reveal modal (confirm → audited reveal → values dropped
+// after 60 s) and an actions menu (Open · Send pay link · Send welcome
+// packet). Tile numbers come from the server's `summary` over the whole
+// filter; the loaded page is only a fallback for an older server.
+
+const PAGE_SIZE = 50;
+const REVEAL_SECONDS = 60;
+
+// Same status codes as the Contracts page, limited to the post-signature
+// lifecycle (a client exists once the agreement is signed).
+const STATUS_CHIPS = [
+  { value: '', label: 'All' },
+  { value: 'awaiting_payment', label: 'Awaiting payment' },
+  { value: 'active', label: 'Active' },
+  { value: 'past_due,unpaid', label: 'Past due' },
+  { value: 'canceled', label: 'Cancelled' },
+];
+const INSTALL_META = {
+  pending: { label: 'Not installed', badge: 'pending' },
+  scheduled: { label: 'Install scheduled', badge: 'contacted' },
+  installed: { label: 'Installed', badge: 'ok' },
+};
+const INSTALL_OPTIONS = [
+  ['', 'Installation: any'],
+  ['pending', 'Not installed'],
+  ['scheduled', 'Install scheduled'],
+  ['installed', 'Installed'],
+];
+// The four document slots per client, in the order they are produced.
+// `alias` is the kind the download route accepts when the row carries no id;
+// `generate` is the kind POST /documents/generate takes.
+const DOC_KINDS = [
+  { key: 'signed', label: 'Signed agreement', icon: 'fileSigned', alias: 'signed', file: 'signed', generate: '' },
+  { key: 'certificate', label: 'Signing certificate', icon: 'certificate', alias: 'certificate', file: 'certificate', generate: '' },
+  { key: 'codeSheet', label: 'Code sheet', icon: 'key', alias: 'code_sheet', file: 'code-sheet', generate: 'code_sheet' },
+  { key: 'welcomePacket', label: 'Welcome packet', icon: 'packet', alias: 'welcome_packet', file: 'welcome-packet', generate: 'welcome_packet' },
+];
+// Signed statuses (a client): the server's default list for GET /clients
+// (analytics.DEFAULT_CLIENT_STATUSES). Sent explicitly to the contracts CSV
+// export, which otherwise exports drafts and unsigned agreements too.
+const CLIENT_STATUSES = 'awaiting_payment,active,past_due,unpaid,canceled';
+const LIVE_STATUSES = ['awaiting_payment', 'active', 'past_due', 'unpaid'];
+// Statuses with a Stripe subscription (server BILLING_LIVE): the documents
+// tile counts these only, since the welcome packet is generated on activation.
+const BILLING_LIVE = ['active', 'past_due', 'unpaid'];
+// Filters a tile replaces (so a tile always shows exactly what it counts).
+const TILE_KEYS = ['status', 'installation', 'docs', 'page'];
+
+const stop = (e) => e.stopPropagation();
+
+function homeowners(r) {
+  return (r.purchasers || []).filter((p) => p && (p.name || p.email));
+}
+function homeownerNames(r) {
+  const names = homeowners(r)
+    .map((p) => p.name)
+    .filter(Boolean);
+  if (names.length) return names.join(' and ');
+  const first = homeowners(r)[0];
+  return (first && first.email) || r.number || '—';
+}
+function recipients(r) {
+  return homeowners(r).filter((p) => p.email);
+}
+function packageLabel(r) {
+  return r.packageLabel || (r.package && PACKAGE_LABEL[r.package]) || r.package || '';
+}
+// documents.<key> is {id, createdAt} | null in the contract; tolerate a bare
+// id string or `true` from an older server.
+function docOf(r, key) {
+  const d = r.documents && r.documents[key];
+  if (!d) return null;
+  if (typeof d === 'object') return d;
+  return typeof d === 'string' ? { id: d } : {};
+}
+function docUrl(r, kind, doc) {
+  const id = doc && (doc.id || doc._id);
+  return `/api/contracts/${r._id}/documents/${id || kind.alias}`;
+}
+// Pay links in a send-pay-link answer. The server sends `urls: [{ email, url }]`
+// (one per signer with an email); design §4.7 wrote `url`, so a single `url`
+// is accepted as well.
+function payLinksOf(res) {
+  if (!res) return [];
+  if (Array.isArray(res.urls)) return res.urls.filter((u) => u && u.url).map((u) => ({ email: u.email || '', url: String(u.url) }));
+  return res.url ? [{ email: '', url: String(res.url) }] : [];
+}
+const num = (v) => Number(v) || 0;
+
+// Tile numbers from client rows (pure), in the shape of the server's
+// `summary` (analytics.clientsSummary) so both paths render the same tiles.
+// Used only when the server sends no summary (an older build).
+function computeTiles(items) {
+  const s = { total: 0, withAccount: 0, installed: 0, scheduled: 0, awaitingInstall: 0, awaitingPayment: 0, active: 0, pastDue: 0, documentsMissing: 0 };
+  for (const r of items || []) {
+    const a = r.alarm || {};
+    s.total += 1;
+    if (a.accountNumber) s.withAccount += 1;
+    const st = a.installationStatus || 'pending';
+    if (st === 'installed') s.installed += 1;
+    else {
+      if (st === 'scheduled') s.scheduled += 1;
+      if (LIVE_STATUSES.includes(r.status)) s.awaitingInstall += 1;
+    }
+    if (r.status === 'awaiting_payment') s.awaitingPayment += 1;
+    if (r.status === 'active') s.active += 1;
+    if (r.status === 'past_due' || r.status === 'unpaid') s.pastDue += 1;
+    if (BILLING_LIVE.includes(r.status) && (!docOf(r, 'codeSheet') || !docOf(r, 'welcomePacket'))) s.documentsMissing += 1;
+  }
+  return s;
+}
+
+function SortTh({ label, k, sort, onSort, title, className }) {
+  const active = sort === k || sort === `-${k}`;
+  const desc = sort === `-${k}`;
+  return (
+    <th title={title} className={className} aria-sort={active ? (desc ? 'descending' : 'ascending') : undefined}>
+      <button
+        type="button"
+        className="btn-link"
+        style={{ padding: 0, border: 'none', background: 'none', font: 'inherit', color: 'inherit', textTransform: 'inherit', letterSpacing: 'inherit', boxShadow: 'none' }}
+        onClick={() => onSort(active && !desc ? `-${k}` : k)}
+      >
+        {label}
+        {active ? (desc ? ' ↓' : ' ↑') : ''}
+      </button>
+    </th>
+  );
+}
+
+function CopyButton({ text, label = 'Copy' }) {
+  const [state, setState] = useState('');
+  async function go() {
+    const ok = await copyText(String(text == null ? '' : text));
+    setState(ok ? 'done' : 'fail');
+    setTimeout(() => setState(''), 1600);
+  }
+  return (
+    <button type="button" className={`ct-copy${state === 'done' ? ' is-done' : ''}`} onClick={go} aria-label={label}>
+      <MonIcon name={state === 'done' ? 'check' : 'copy'} />
+      {state === 'done' ? 'Copied' : state === 'fail' ? 'Copy failed' : label}
+    </button>
+  );
+}
+
+// Dialog focus (both modals): remember what was focused, focus the card so
+// its title is announced, keep Tab inside the card, close on Escape and give
+// focus back on close. The latest onClose is read through a ref, so a handler
+// the parent creates inline does not re-run the effect (and re-focus the card
+// on every parent render).
+const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+function useDialogFocus(cardRef, onClose, { closeDisabled = false } = {}) {
+  const latest = useRef({ onClose, closeDisabled });
+  latest.current = { onClose, closeDisabled };
+  useEffect(() => {
+    const opener = document.activeElement;
+    const card = cardRef.current;
+    if (card) card.focus({ preventScroll: true });
+    function onKey(e) {
+      if (e.key === 'Escape') {
+        if (!latest.current.closeDisabled) {
+          e.preventDefault();
+          latest.current.onClose();
+        }
+        return;
+      }
+      if (e.key !== 'Tab' || !card) return;
+      const els = [...card.querySelectorAll(FOCUSABLE)];
+      if (!els.length) {
+        e.preventDefault();
+        card.focus();
+        return;
+      }
+      const first = els[0];
+      const last = els[els.length - 1];
+      const active = document.activeElement;
+      if (!card.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && (active === first || active === card)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      if (opener && opener !== document.body && document.contains(opener) && typeof opener.focus === 'function') opener.focus({ preventScroll: true });
+    };
+  }, [cardRef]);
+}
+
+// Per-row actions. The menu renders in a portal (fixed position) so the
+// table's horizontal scroll box never clips it; clicks inside it must not
+// reach the row's onClick (React events bubble through portals).
+function RowMenu({ row, busy, onAction }) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState({ top: 0, right: 0 });
+  const btnRef = useRef(null);
+  const popRef = useRef(null);
+  const anchorRef = useRef(null); // the button's rect when the menu opened
+  const canPay = row.status === 'awaiting_payment';
+  const canPacket = LIVE_STATUSES.includes(row.status);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    function onDown(e) {
+      if ((popRef.current && popRef.current.contains(e.target)) || (btnRef.current && btnRef.current.contains(e.target))) return;
+      setOpen(false);
+    }
+    function onKey(e) {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+        if (btnRef.current) btnRef.current.focus();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const items = popRef.current ? [...popRef.current.querySelectorAll('[role="menuitem"]:not(:disabled)')] : [];
+        if (!items.length) return;
+        e.preventDefault();
+        const i = items.indexOf(document.activeElement);
+        const next = e.key === 'ArrowDown' ? (i + 1) % items.length : (i - 1 + items.length) % items.length;
+        items[next].focus();
+      }
+    }
+    const close = () => setOpen(false);
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    const first = popRef.current && popRef.current.querySelector('[role="menuitem"]:not(:disabled)');
+    if (first) first.focus({ preventScroll: true }); // a focus scroll would close the menu
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [open]);
+
+  // Place the menu once it has a height: below the button, or above it when
+  // it would run past the bottom of the viewport (rows near the end of the
+  // page), and never off the top. Runs before paint, so nothing jumps.
+  useLayoutEffect(() => {
+    if (!open || !popRef.current || !anchorRef.current) return;
+    const r = anchorRef.current;
+    const h = popRef.current.offsetHeight;
+    const margin = 8;
+    let top = r.bottom + 4;
+    if (top + h > window.innerHeight - margin) top = r.top - 4 - h;
+    if (top < margin) top = Math.max(margin, window.innerHeight - h - margin);
+    setPos({ top, right: Math.max(margin, window.innerWidth - r.right) });
+  }, [open]);
+
+  function toggle() {
+    if (!open && btnRef.current) {
+      const r = btnRef.current.getBoundingClientRect();
+      anchorRef.current = r;
+      setPos({ top: r.bottom + 4, right: Math.max(8, window.innerWidth - r.right) });
+    }
+    setOpen((o) => !o);
+  }
+  // Focus goes back to the Actions button before an action opens a dialog,
+  // so the dialog can return it there on close (the menu item unmounts).
+  function pick(action) {
+    setOpen(false);
+    if (btnRef.current) btnRef.current.focus({ preventScroll: true });
+    onAction(action, row);
+  }
+
+  const items = [
+    { key: 'open', icon: 'external', label: 'Open contract' },
+    { key: 'sep' },
+    { key: 'paylink', icon: 'send', label: 'Send pay link', disabled: !canPay, hint: canPay ? (row.payLink && row.payLink.sentCount ? `sent ${row.payLink.sentCount}×` : '') : 'payment set up' },
+    { key: 'packet', icon: 'mail', label: 'Send welcome packet', disabled: !canPacket, hint: canPacket ? (docOf(row, 'welcomePacket') ? 'stored copy' : 'generates first') : 'not signed' },
+  ];
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        className="secondary ct-iconbtn"
+        onClick={toggle}
+        disabled={!!busy}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`Actions for ${row.number}`}
+        title="Actions"
+      >
+        <MonIcon name="more" /> Actions
+      </button>
+      {open &&
+        createPortal(
+          <div ref={popRef} className="ct-menu-pop" role="menu" aria-label={`Actions for ${row.number}`} style={{ top: pos.top, right: pos.right }} onClick={stop}>
+            {items.map((it) =>
+              it.key === 'sep' ? (
+                <div key="sep" className="ct-menu-sep" role="separator" />
+              ) : (
+                <button key={it.key} type="button" role="menuitem" className="ct-menu-item" disabled={it.disabled} onClick={() => pick(it.key)}>
+                  <MonIcon name={it.icon} />
+                  {it.label}
+                  {it.hint ? <span className="ct-menu-hint">{it.hint}</span> : null}
+                </button>
+              )
+            )}
+          </div>,
+          document.body
+        )}
+    </>
+  );
+}
+
+// "Send pay link" / "Send welcome packet": who gets the email and what it
+// does, then one click. Errors stay in the dialog so the user can retry.
+// (Exported, like RevealCodesModal, so other monitoring screens can reuse it.)
+export function ConfirmSendModal({ row, action, busy, error, tz, onConfirm, onClose }) {
+  const isPay = action === 'paylink';
+  const to = recipients(row);
+  const packet = docOf(row, 'welcomePacket');
+  const cardRef = useRef(null);
+  useDialogFocus(cardRef, onClose, { closeDisabled: busy });
+  return (
+    <div className="modal-overlay" onClick={() => !busy && onClose()}>
+      <div
+        className="card ct-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ct-confirm-title"
+        aria-describedby="ct-confirm-desc"
+        tabIndex={-1}
+        ref={cardRef}
+        onClick={stop}
+        style={{ maxWidth: 520 }}
+      >
+        <div className="ct-head">
+          <h2 id="ct-confirm-title">
+            <MonIcon name={isPay ? 'send' : 'mail'} size={18} /> {isPay ? 'Send pay link' : 'Send welcome packet'}
+          </h2>
+          <div style={{ flex: 1 }} />
+          <button type="button" className="secondary small" onClick={onClose} disabled={busy} aria-label="Close">
+            Close
+          </button>
+        </div>
+        <p id="ct-confirm-desc" className="muted" style={{ fontSize: 13, marginTop: 0 }}>
+          {isPay
+            ? `Emails a one-click “Set up your payment” link for ${row.number}${packageLabel(row) ? ` (${packageLabel(row)})` : ''}. The link opens the payment page without a password and expires after the period set in Monitoring settings.`
+            : `Emails the welcome packet PDF for ${row.number}. ${packet ? 'The stored packet is attached.' : 'The packet is generated and stored first, then attached.'}`}
+        </p>
+        <div className="ct-label">Recipients</div>
+        {to.length ? (
+          <ul className="ct-confirm-list">
+            {to.map((p) => (
+              <li key={p.email}>
+                {p.name ? <strong>{p.name}</strong> : null}
+                {p.name ? ' · ' : ''}
+                {p.email}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <div className="error">No purchaser has an email address. Add one on the contract first.</div>
+        )}
+        {isPay && row.payLink && row.payLink.lastSentAt && (
+          <div className="muted" style={{ fontSize: 12 }}>
+            Last sent {fmtDateTime(row.payLink.lastSentAt, tz)}
+            {row.payLink.sentCount ? ` · ${plural(row.payLink.sentCount, 'time')} so far` : ''}
+          </div>
+        )}
+        {error && (
+          <div className="error" role="alert">
+            {error}
+          </div>
+        )}
+        <div className="ct-actions" style={{ marginTop: 12 }}>
+          <button type="button" onClick={onConfirm} disabled={busy || !to.length}>
+            {busy ? 'Sending…' : isPay ? 'Send pay link' : 'Send packet'}
+          </button>
+          <button type="button" className="secondary" onClick={onClose} disabled={busy}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Reveal the alarm codes for one client. Opens masked; the "Reveal codes"
+// click performs the audited POST /alarm/codes/reveal (codes_viewed on the
+// server) and shows the values for 60 s. When the countdown ends the values
+// are dropped from component state, not just masked (Show again = another
+// audited reveal). `row` needs _id, number, purchasers and (optionally)
+// alarm.accountNumber / alarm.usersCount / codesVersion.
+export function RevealCodesModal({ row, onClose }) {
+  const [codes, setCodes] = useState(null);
+  const [shown, setShown] = useState(false); // revealed at least once while open
+  const [err, setErr] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [left, setLeft] = useState(REVEAL_SECONDS);
+  const boxRef = useRef(null);
+  const account = (row.alarm && row.alarm.accountNumber) || '';
+  const usersCount = Math.max(1, num(row.alarm && row.alarm.usersCount));
+
+  useDialogFocus(boxRef, onClose);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setErr('');
+    try {
+      const r = await api.post(`/api/contracts/${row._id}/alarm/codes/reveal`);
+      const c = (r && r.codes) || r || null;
+      const ok = Boolean(c && (c.passcode || c.pins || c.duressPhrase));
+      setCodes(ok ? c : null);
+      if (ok) setShown(true);
+      else setErr('The server returned no codes.');
+      setLeft(REVEAL_SECONDS);
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [row._id]);
+
+  // One tick per second while the codes are visible; at zero the plaintext
+  // leaves component state.
+  useEffect(() => {
+    if (!codes) return undefined;
+    if (left <= 0) {
+      setCodes(null);
+      return undefined;
+    }
+    const t = setTimeout(() => setLeft((l) => l - 1), 1000);
+    return () => clearTimeout(t);
+  }, [codes, left]);
+
+  const visible = Boolean(codes);
+  const pins = (codes && codes.pins) || [];
+  const allText = visible
+    ? [
+        `${account || row.number} — ${homeownerNames(row)}`,
+        `Passcode: ${codes.passcode || ''}`,
+        `Duress phrase: ${codes.duressPhrase || ''}`,
+        `Duress PIN: ${codes.duressPin || ''}`,
+        ...pins.map((p, i) => `${p.name || `User ${i + 1}`} (${p.type === 'main' ? 'main' : 'user'}): ${p.pin || ''}`),
+      ].join('\n')
+    : '';
+  // Rows before a reveal: the row carries only a count of PIN holders, so the
+  // masked table shows the main user plus one line per additional user.
+  const pinRows = visible ? pins : Array.from({ length: usersCount }, (_, i) => ({ name: i === 0 ? 'Main user' : `User ${i + 1}`, type: i === 0 ? 'main' : 'user' }));
+  const show = (v) => (visible ? v || '—' : '••••');
+  const cta = loading ? 'Decrypting…' : err ? 'Try again' : shown ? 'Show again' : 'Reveal codes';
+
+  return (
+    <div className="modal-overlay ct-reveal" onClick={onClose}>
+      <div className="card ct-dialog" role="dialog" aria-modal="true" aria-labelledby="ct-reveal-title" tabIndex={-1} ref={boxRef} onClick={stop}>
+        <div className="ct-head">
+          <h2 id="ct-reveal-title">
+            <MonIcon name="key" size={18} /> Alarm codes{account ? ` · ${account}` : ''}
+          </h2>
+          <div style={{ flex: 1 }} />
+          <button type="button" className="secondary small" onClick={onClose} aria-label="Close">
+            Close
+          </button>
+        </div>
+        <div className="muted" style={{ fontSize: 13 }}>
+          {homeownerNames(row)} · {row.number}
+          {row.codesVersion ? ` · codes version ${row.codesVersion}` : ''}
+        </div>
+
+        <div className="ct-reveal-grid">
+          <div className="ct-code-box">
+            <div className="ct-label">Passcode (verbal)</div>
+            <div className="ct-code-row">
+              <div className={`ct-code-value${visible ? '' : ' is-hidden'}`}>{show(codes && codes.passcode)}</div>
+              {visible && <CopyButton text={codes.passcode} />}
+            </div>
+            <div className="muted" style={{ fontSize: 11.5 }}>
+              What the homeowner says to the monitoring centre to confirm an alarm is false.
+            </div>
+          </div>
+          <div className="ct-code-box is-duress">
+            <div className="ct-label">Duress phrase</div>
+            <div className="ct-code-row">
+              <div className={`ct-code-value${visible ? '' : ' is-hidden'}`}>{show(codes && codes.duressPhrase)}</div>
+              {visible && <CopyButton text={codes.duressPhrase} />}
+            </div>
+            <div className="muted" style={{ fontSize: 11.5 }}>
+              Sounds like a cancel but silently requests police dispatch.
+            </div>
+          </div>
+        </div>
+
+        <table className="compact-table ct-pins">
+          <thead>
+            <tr>
+              <th>User</th>
+              <th>Type</th>
+              <th className="ct-num">PIN</th>
+              <th>
+                <span className="ct-sr-only">Copy</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {pinRows.map((p, i) => (
+              <tr key={`${p.name || ''}-${i}`}>
+                <td>{p.name || `User ${i + 1}`}</td>
+                <td>
+                  <span className={`badge ${p.type === 'main' ? 'scheduled' : 'pending'}`}>{p.type === 'main' ? 'Main' : 'User'}</span>
+                </td>
+                <td className="ct-num ct-pin">{show(p.pin)}</td>
+                <td className="ct-num">{visible && <CopyButton text={p.pin} />}</td>
+              </tr>
+            ))}
+            <tr>
+              <td>Duress PIN</td>
+              <td>
+                <span className="badge err">Duress</span>
+              </td>
+              <td className="ct-num ct-pin">{show(codes && codes.duressPin)}</td>
+              <td className="ct-num">{visible && <CopyButton text={codes.duressPin} />}</td>
+            </tr>
+          </tbody>
+        </table>
+
+        {err && (
+          <div className="error" role="alert">
+            {err}
+          </div>
+        )}
+
+        {visible ? (
+          <>
+            <div className={`ct-countdown${left <= 10 ? ' is-low' : ''}`} aria-hidden="true">
+              <span style={{ width: `${(100 * left) / REVEAL_SECONDS}%` }} />
+            </div>
+            <div className="ct-actions" style={{ marginTop: 8 }}>
+              <div className="muted" style={{ fontSize: 12, flex: 1 }} role="status">
+                Hidden again in {left} s. This reveal is recorded in the contract history.
+              </div>
+              <CopyButton text={allText} label="Copy all" />
+            </div>
+          </>
+        ) : (
+          <div className="ct-actions" style={{ marginTop: 12 }}>
+            <div className="muted" style={{ fontSize: 12, flex: 1 }} role="status">
+              {shown
+                ? 'Hidden again. Showing the codes once more is recorded in the contract history.'
+                : 'The codes are stored encrypted. Revealing them is recorded in the contract history under your name, and they hide again after 60 seconds.'}
+            </div>
+            <button type="button" className={shown ? 'secondary' : ''} onClick={load} disabled={loading}>
+              <MonIcon name="eye" /> {cta}
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function Clients() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const { timezone: tz } = useTimezone();
+  const [projects, setProjects] = useState([]);
+  const [summary, setSummary] = useState(null); // GET /api/contracts/summary (counts, testMode)
+  const [pop, setPop] = useState(null); // GET /clients?limit=1 for the chosen projects: its `summary` feeds the tiles
+  const [rows, setRows] = useState(null);
+  const [listErr, setListErr] = useState(null);
+  const [loadingRows, setLoadingRows] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState(null); // { kind: 'ok'|'err', text, links?: [{ email, url }] }
+  const [reveal, setReveal] = useState(null);
+  const [confirm, setConfirm] = useState(null); // { row, action: 'paylink'|'packet' }
+  const [confirmErr, setConfirmErr] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [qDraft, setQDraft] = useState(searchParams.get('q') || '');
+
+  const f = useMemo(
+    () => ({
+      status: searchParams.get('status') || '',
+      project: searchParams.get('project') || '',
+      q: searchParams.get('q') || '',
+      installation: searchParams.get('installation') || '',
+      docs: searchParams.get('docs') || '',
+      sort: searchParams.get('sort') || '',
+      page: Number(searchParams.get('page')) || 1,
+    }),
+    [searchParams]
+  );
+
+  const setParams = useCallback(
+    (patch, { keepPage = false } = {}) => {
+      const next = new URLSearchParams(searchParams);
+      for (const [k, v] of Object.entries(patch)) {
+        if (v == null || v === '' || (k === 'page' && Number(v) <= 1)) next.delete(k);
+        else next.set(k, String(v));
+      }
+      if (!keepPage && !('page' in patch)) next.delete('page');
+      setSearchParams(next, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  function applyTile(patch) {
+    const clear = Object.fromEntries(TILE_KEYS.map((k) => [k, '']));
+    const isSame = Object.keys(patch).length > 0 && Object.entries(patch).every(([k, v]) => String(f[k] || '') === String(v));
+    setParams(isSame ? clear : { ...clear, ...patch });
+  }
+
+  const listQs = useMemo(() => {
+    const p = new URLSearchParams();
+    for (const k of ['status', 'project', 'q', 'installation', 'docs', 'sort']) if (f[k]) p.set(k, f[k]);
+    return p;
+  }, [f]);
+  const hasFilters = Boolean(f.status || f.q || f.installation || f.docs || f.project);
+  // The contracts CSV export knows status / project / search / sort only.
+  const exportBlocked = f.installation
+    ? 'The CSV export cannot filter by installation yet — clear that filter to export.'
+    : f.docs
+      ? 'The CSV export cannot filter by documents yet — clear the Documents missing tile to export.'
+      : '';
+
+  useEffect(() => {
+    api
+      .get('/api/projects')
+      .then((r) => setProjects(Array.isArray(r) ? r : []))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    const qs = f.project ? `?projects=${encodeURIComponent(f.project)}` : '';
+    api
+      .get(`/api/contracts/summary${qs}`)
+      .then((s) => live && setSummary(s))
+      .catch(() => live && setSummary(null));
+    return () => {
+      live = false;
+    };
+  }, [f.project, refreshKey]);
+
+  // Tile numbers: the server's `summary` over every client of the chosen
+  // projects (one row requested; only the summary is used). An older server
+  // without a summary falls back to the loaded page.
+  useEffect(() => {
+    let live = true;
+    const p = new URLSearchParams({ limit: '1', page: '1' });
+    if (f.project) p.set('project', f.project);
+    api
+      .get(`/api/contracts/clients?${p.toString()}`)
+      .then((r) => live && setPop(r && Array.isArray(r.items) ? r : null))
+      .catch(() => live && setPop(null));
+    return () => {
+      live = false;
+    };
+  }, [f.project, refreshKey]);
+
+  useEffect(() => {
+    let live = true;
+    setLoadingRows(true);
+    const p = new URLSearchParams(listQs);
+    p.set('page', String(f.page));
+    p.set('limit', String(PAGE_SIZE));
+    api
+      .get(`/api/contracts/clients?${p.toString()}`)
+      .then((r) => {
+        if (!live) return;
+        setRows(r && Array.isArray(r.items) ? r : { items: [], total: 0, page: 1, pages: 1 });
+        setListErr(null);
+      })
+      .catch((e) => live && setListErr(e))
+      .finally(() => live && setLoadingRows(false));
+    return () => {
+      live = false;
+    };
+  }, [listQs, f.page, refreshKey]);
+
+  // Debounced search box → URL.
+  useEffect(() => {
+    if (qDraft === f.q) return undefined;
+    const t = setTimeout(() => setParams({ q: qDraft.trim() }), 350);
+    return () => clearTimeout(t);
+  }, [qDraft]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const refresh = () => setRefreshKey((k) => k + 1);
+  function clearFilters() {
+    setQDraft('');
+    setParams({ status: '', q: '', installation: '', docs: '', project: '' });
+  }
+
+  // Run one action with a busy key; success messages may carry a URL (pay link).
+  async function run(key, fn, okText, { reload = true } = {}) {
+    setBusy(key);
+    setMsg(null);
+    try {
+      const r = await fn();
+      if (okText) setMsg({ kind: 'ok', text: typeof okText === 'function' ? okText(r) : okText, links: payLinksOf(r) });
+      if (reload) refresh();
+      return r;
+    } catch (e) {
+      setMsg({ kind: 'err', text: errText(e) });
+      return null;
+    } finally {
+      setBusy('');
+    }
+  }
+
+  const download = (r, kind, doc) => run(`doc-${r._id}-${kind.key}`, () => downloadFile(docUrl(r, kind, doc), `${r.number}-${kind.file}.pdf`), null, { reload: false });
+  const generate = (r, kind) =>
+    run(`gen-${r._id}-${kind.key}`, () => api.post(`/api/contracts/${r._id}/documents/generate`, { kind: kind.generate, store: true }), `${kind.label} generated and stored for ${r.number}.`);
+
+  // The contracts CSV (every page of the table). The export has no default
+  // status filter of its own, so the signed statuses are sent unless a chip
+  // is chosen; otherwise drafts and unsigned agreements would be exported.
+  async function exportCsv() {
+    if (exportBlocked) return;
+    setExporting(true);
+    setMsg(null);
+    try {
+      const p = new URLSearchParams(listQs);
+      if (!f.status) p.set('status', CLIENT_STATUSES);
+      await downloadFile(`/api/contracts/export.csv?${p.toString()}`, 'monitoring-clients.csv');
+    } catch (e) {
+      setMsg({ kind: 'err', text: errText(e) });
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  function onRowAction(action, r) {
+    if (action === 'open') navigate(`/contracts/${r._id}`);
+    else {
+      setConfirmErr('');
+      setConfirm({ row: r, action });
+    }
+  }
+
+  async function confirmSend() {
+    if (!confirm) return;
+    const { row: r, action } = confirm;
+    const key = `${action}-${r._id}`;
+    setBusy(key);
+    setConfirmErr('');
+    setMsg(null);
+    try {
+      if (action === 'paylink') {
+        const res = await api.post(`/api/contracts/${r._id}/send-pay-link`, {});
+        const links = payLinksOf(res);
+        const sent = res && typeof res.sent === 'number' ? res.sent : null;
+        const to = links.map((l) => l.email).filter(Boolean).join(', ') || recipients(r).map((p) => p.email).join(', ');
+        if (!links.length) {
+          const why = res && res.skipped ? String(res.skipped).replace(/_/g, ' ') : 'no signer with an email address';
+          setMsg({ kind: 'err', text: `No pay link was issued for ${r.number} (${why}).` });
+        } else if (sent === 0) {
+          setMsg({ kind: 'err', text: `The pay link for ${r.number} was created but the email could not be sent — copy the link and send it yourself.`, links });
+        } else {
+          setMsg({ kind: 'ok', text: `Pay link sent for ${r.number} (${to}).`, links });
+        }
+      } else {
+        await api.post(`/api/contracts/${r._id}/send-welcome-packet`, {});
+        setMsg({ kind: 'ok', text: `Welcome packet sent for ${r.number}.` });
+      }
+      setConfirm(null);
+      refresh();
+    } catch (e) {
+      setConfirmErr(errText(e));
+    } finally {
+      setBusy('');
+    }
+  }
+
+  // Tiles: the server's summary over every client of the chosen projects; an
+  // older server without one gets numbers from the loaded page instead.
+  const tileSummary = pop && pop.summary && typeof pop.summary === 'object' ? pop.summary : null;
+  const pageItems = rows ? rows.items : [];
+  const pageTiles = useMemo(() => computeTiles(pageItems), [pageItems]);
+  const tiles = tileSummary || pageTiles;
+  const scopeHint = tileSummary ? '' : 'on this page';
+  // Not installed and nothing scheduled: exactly what installation=pending lists.
+  const notInstalled = Math.max(0, num(tiles.total) - num(tiles.installed) - num(tiles.scheduled));
+  const counts = (summary && summary.counts) || {};
+  const accounts = summary
+    ? (counts.awaiting_payment || 0) + (counts.active || 0) + (counts.past_due || 0) + (counts.unpaid || 0)
+    : num(tiles.awaitingPayment) + num(tiles.active) + num(tiles.pastDue);
+  const awaitingPayment = summary ? counts.awaiting_payment || 0 : num(tiles.awaitingPayment);
+  const stale = (summary && summary.awaitingPayment && summary.awaitingPayment.staleCount) || 0;
+  const testMode = Boolean(summary && summary.testMode);
+
+  const items = (rows && rows.items) || [];
+  const projectOptions = projects.map((p) => ({ value: p._id, label: p.name }));
+  const selectedProjects = f.project ? f.project.split(',') : [];
+  const unavailable = listErr && apiUnavailable(listErr);
+
+  return (
+    <div>
+      <MonitoringNav
+        actions={
+          <>
+            <button type="button" className="secondary" onClick={refresh} disabled={loadingRows} title="Reload the list">
+              <MonIcon name="refresh" /> {loadingRows ? 'Loading…' : 'Refresh'}
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={exportCsv}
+              disabled={exporting || !!unavailable || !!exportBlocked}
+              title={exportBlocked || 'The table below with its status, project and search filters, every page'}
+            >
+              <MonIcon name="download" /> {exporting ? 'Exporting…' : 'Export CSV'}
+            </button>
+          </>
+        }
+      />
+
+      <div className="page-head">
+        <div>
+          <h1 className="ct-title">
+            Clients
+            {testMode && (
+              <span className="ct-test-mode" title="Stripe is using a test key: no real money moves">
+                TEST MODE
+              </span>
+            )}
+          </h1>
+          <div className="ct-sub">
+            Every homeowner with a signed monitoring agreement: installation, subscription status, documents and alarm codes. Open a client for the
+            full account.
+          </div>
+        </div>
+      </div>
+
+      {msg && (
+        <div className={`ct-msg ${msg.kind}`} role={msg.kind === 'err' ? 'alert' : 'status'}>
+          <MonIcon name={msg.kind === 'err' ? 'alert' : 'check'} />
+          <span>{msg.text}</span>
+          {Array.isArray(msg.links) &&
+            msg.links.map((l) => <CopyButton key={l.url} text={l.url} label={msg.links.length > 1 && l.email ? `Copy link · ${l.email}` : 'Copy link'} />)}
+          <button type="button" className="secondary small" onClick={() => setMsg(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="tiles ct-kpis">
+        <Tile
+          label="Accounts"
+          value={accounts}
+          hint={summary ? `${counts.canceled || 0} cancelled` : scopeHint || undefined}
+          active={!f.status && !f.installation && !f.docs}
+          onClick={() => applyTile({})}
+          title="Signed agreements that are awaiting payment, active or past due"
+        />
+        <Tile
+          label="Installed"
+          value={num(tiles.installed)}
+          hint={scopeHint || undefined}
+          accent={tiles.installed ? 'ok' : ''}
+          active={f.installation === 'installed'}
+          onClick={() => applyTile({ installation: 'installed' })}
+          title="Systems marked installed — click to list them"
+        />
+        <Tile
+          label="Awaiting install"
+          value={notInstalled}
+          hint={tiles.scheduled ? `+ ${plural(tiles.scheduled, 'install')} scheduled` : scopeHint || 'none scheduled'}
+          accent={notInstalled ? 'warn' : ''}
+          active={f.installation === 'pending'}
+          onClick={() => applyTile({ installation: 'pending' })}
+          title="Not installed and no installation scheduled — click to list them (scheduled installs are counted in the hint)"
+        />
+        <Tile
+          label="Awaiting payment"
+          value={awaitingPayment}
+          hint={stale ? `${stale} signed over 7 days ago` : undefined}
+          accent={stale ? 'warn' : ''}
+          active={f.status === 'awaiting_payment'}
+          onClick={() => applyTile({ status: 'awaiting_payment' })}
+          title="Signed, payment not set up: send the pay link"
+        />
+        <Tile
+          label="Documents missing"
+          value={num(tiles.documentsMissing)}
+          hint={tiles.documentsMissing ? 'code sheet or welcome packet not stored' : scopeHint || 'all generated'}
+          accent={tiles.documentsMissing ? 'warn' : ''}
+          active={f.docs === 'missing'}
+          onClick={() => applyTile({ status: BILLING_LIVE.join(','), docs: 'missing' })}
+          title="Billing accounts (active, past due, unpaid) without a stored code sheet or welcome packet — click to list them"
+        />
+      </div>
+
+      <div className="toolbar">
+        <input placeholder="Search name, email, phone, contract #, lot, address…" value={qDraft} onChange={(e) => setQDraft(e.target.value)} style={{ flex: 1, minWidth: 220 }} aria-label="Search clients" />
+        <div style={{ minWidth: 200 }}>
+          <MultiSelect value={selectedProjects} onChange={(v) => setParams({ project: v.join(',') })} options={projectOptions} placeholder="All projects" allLabel="All projects" />
+        </div>
+        <select value={f.installation} onChange={(e) => setParams({ installation: e.target.value })} style={{ width: 'auto' }} aria-label="Installation">
+          {INSTALL_OPTIONS.map(([v, l]) => (
+            <option key={v || 'any'} value={v}>
+              {l}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="toolbar" style={{ marginTop: 0 }}>
+        <div className="chip-group" role="group" aria-label="Status">
+          {STATUS_CHIPS.map((c) => (
+            <button key={c.value || 'all'} type="button" className={`chip${f.status === c.value ? ' active' : ''}`} aria-pressed={f.status === c.value} onClick={() => setParams({ status: c.value })}>
+              {c.label}
+            </button>
+          ))}
+        </div>
+        {f.docs === 'missing' && (
+          <button type="button" className="chip active" aria-pressed="true" onClick={() => applyTile({})} title="Remove the documents filter">
+            Documents missing <MonIcon name="x" size={12} />
+          </button>
+        )}
+        {hasFilters && (
+          <button type="button" className="secondary small" onClick={clearFilters}>
+            Clear filters
+          </button>
+        )}
+        <div style={{ flex: 1 }} />
+        <div className="muted" style={{ fontSize: 12 }} aria-live="polite">
+          {rows ? plural(rows.total, 'client') : ''}
+          {loadingRows ? ' · loading…' : ''}
+        </div>
+      </div>
+
+      {listErr && unavailable && <UnavailableCard what="The clients list" error={listErr} onRetry={refresh} busy={loadingRows} />}
+      {listErr && !unavailable && (
+        <div className="card alert alert-err" role="alert" style={{ padding: '12px 16px' }}>
+          <strong>The clients list could not be loaded.</strong>
+          <div className="muted" style={{ fontSize: 13 }}>
+            {errText(listErr)}
+          </div>
+          <button type="button" className="secondary small" style={{ marginTop: 8 }} onClick={refresh} disabled={loadingRows}>
+            {loadingRows ? 'Retrying…' : 'Try again'}
+          </button>
+        </div>
+      )}
+
+      {!listErr && (
+        <div className="card ct-table-wrap" style={{ padding: 0 }}>
+          <table className="compact-table ct-clients-table">
+            <thead>
+              <tr>
+                <th>Homeowner</th>
+                <SortTh label="Property" k="lot" sort={f.sort} onSort={(v) => setParams({ sort: v })} />
+                <th>Account</th>
+                <SortTh label="Package" k="package" sort={f.sort} onSort={(v) => setParams({ sort: v })} />
+                <SortTh label="Status" k="status" sort={f.sort} onSort={(v) => setParams({ sort: v })} />
+                <SortTh label="Next charge" k="nextCharge" sort={f.sort} onSort={(v) => setParams({ sort: v })} />
+                <th title="Signed agreement · signing certificate · code sheet · welcome packet">Documents</th>
+                <th>Codes</th>
+                <th>
+                  <span className="ct-sr-only">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((r) => {
+                const a = r.alarm || {};
+                const im = INSTALL_META[a.installationStatus] || INSTALL_META.pending;
+                const address = (r.property && r.property.address) || r.address || '';
+                const lotNumber = (r.lot && r.lot.lotNumber) || (r.property && r.property.lotNumber) || '';
+                const emails = homeowners(r).filter((p) => p.email);
+                const codesVersion = Number(r.codesVersion || (a.codesVersion != null ? a.codesVersion : 0)) || 0;
+                return (
+                  <tr key={r._id} onClick={() => navigate(`/contracts/${r._id}`)} style={{ cursor: 'pointer' }}>
+                    <td style={{ maxWidth: 240 }}>
+                      <Link to={`/contracts/${r._id}`} onClick={stop} style={{ fontWeight: 600 }}>
+                        {homeownerNames(r)}
+                      </Link>
+                      {emails.map((p) => (
+                        <div key={p.email} className="ct-cell-sub ct-ellipsis" title={p.email}>
+                          {p.email}
+                        </div>
+                      ))}
+                      <div className="ct-cell-sub">{r.number}</div>
+                    </td>
+                    <td style={{ maxWidth: 240 }}>
+                      {address ? (
+                        <div className="ct-ellipsis" title={address}>
+                          {address}
+                        </div>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                      <div className="ct-cell-sub">
+                        {r.project && r.project.name ? r.project.name : ''}
+                        {r.project && r.project.name && lotNumber ? ' · ' : ''}
+                        {r.lot && r.lot._id ? (
+                          <Link to={`/lots/${r.lot._id}`} onClick={stop}>
+                            Lot {r.lot.lotNumber}
+                          </Link>
+                        ) : lotNumber ? (
+                          `Lot ${lotNumber}`
+                        ) : (
+                          ''
+                        )}
+                      </div>
+                    </td>
+                    <td className="nowrap">
+                      {a.accountNumber ? <span className="ct-mono ct-account">{a.accountNumber}</span> : <span className="muted">not assigned</span>}
+                      <div style={{ marginTop: 3 }}>
+                        <span className={`badge ${im.badge}`}>{im.label}</span>
+                      </div>
+                      {a.installedOn && <div className="ct-cell-sub">since {fmtDay(a.installedOn)}</div>}
+                    </td>
+                    <td>
+                      {packageLabel(r) || <span className="muted">—</span>}
+                      {r.totalCents != null && <div className="ct-cell-sub nowrap">{fmtMoney(r.totalCents)}/mo incl. tax</div>}
+                    </td>
+                    <td>
+                      <ContractStatusBadge status={r.status} />
+                      {r.needsAttention && (
+                        <div>
+                          <span className="badge err" style={{ marginTop: 3 }}>
+                            {String(r.needsAttention).replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                      )}
+                      {r.cancelAtPeriodEnd && <div className="ct-cell-sub">ends at period end</div>}
+                    </td>
+                    <td className="nowrap">
+                      {r.nextChargeAt ? fmtDayIn(r.nextChargeAt, tz) : <span className="muted">{r.status === 'awaiting_payment' ? 'after setup' : '—'}</span>}
+                    </td>
+                    <td onClick={stop}>
+                      <div className="ct-docs">
+                        {DOC_KINDS.map((k) => {
+                          const doc = docOf(r, k.key);
+                          if (doc) {
+                            const key = `doc-${r._id}-${k.key}`;
+                            return (
+                              <button
+                                key={k.key}
+                                type="button"
+                                className="ct-doc"
+                                title={`${k.label}${doc.createdAt ? ` · stored ${fmtDayIn(doc.createdAt, tz)}` : ''} · download`}
+                                aria-label={`Download ${k.label.toLowerCase()} for ${r.number}`}
+                                disabled={busy === key}
+                                onClick={() => download(r, k, doc)}
+                              >
+                                <MonIcon name={k.icon} />
+                              </button>
+                            );
+                          }
+                          if (k.generate) {
+                            const key = `gen-${r._id}-${k.key}`;
+                            return (
+                              <button
+                                key={k.key}
+                                type="button"
+                                className="ct-doc is-generate"
+                                title={`${k.label} not generated yet — generate and store it`}
+                                aria-label={`Generate ${k.label.toLowerCase()} for ${r.number}`}
+                                disabled={busy === key}
+                                onClick={() => generate(r, k)}
+                              >
+                                <MonIcon name={k.icon} />
+                                <span>{busy === key ? 'Generating…' : 'Generate'}</span>
+                              </button>
+                            );
+                          }
+                          return (
+                            <span key={k.key} className="ct-doc is-missing" title={`${k.label}: not available`} role="img" aria-label={`${k.label} not available`}>
+                              <MonIcon name={k.icon} />
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </td>
+                    <td onClick={stop}>
+                      {codesVersion > 0 ? (
+                        <div className="ct-codes">
+                          <button
+                            type="button"
+                            className="secondary ct-iconbtn"
+                            onClick={() => setReveal(r)}
+                            title="Open the alarm codes for this client (revealing them is recorded in the contract history)"
+                          >
+                            <MonIcon name="eye" /> Reveal
+                          </button>
+                          <span className="ct-version" title="Codes version">
+                            v{codesVersion}
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          not generated
+                        </span>
+                      )}
+                    </td>
+                    <td onClick={stop} className="nowrap">
+                      <RowMenu row={r} busy={busy.endsWith(`-${r._id}`) ? busy : ''} onAction={onRowAction} />
+                    </td>
+                  </tr>
+                );
+              })}
+              {rows == null && loadingRows && (
+                <tr>
+                  <td colSpan={9} className="muted" style={{ textAlign: 'center', padding: 18 }}>
+                    Loading clients…
+                  </td>
+                </tr>
+              )}
+              {rows && items.length === 0 && (
+                <tr>
+                  <td colSpan={9} style={{ textAlign: 'center', padding: '22px 18px' }}>
+                    {hasFilters ? (
+                      <span className="muted">No clients match these filters.</span>
+                    ) : (
+                      <>
+                        <strong>No clients yet.</strong>
+                        <div className="muted" style={{ marginTop: 4, maxWidth: 560, marginLeft: 'auto', marginRight: 'auto' }}>
+                          A homeowner appears here as soon as their monitoring agreement is signed (through DocuSign or an uploaded signed copy). They
+                          then get an account number, alarm codes and documents. Prepare agreements from the <Link to="/contracts">Contracts</Link> tab.
+                        </div>
+                      </>
+                    )}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {rows && rows.pages > 1 && (
+        <div className="pagination">
+          <div className="muted" style={{ fontSize: 12 }}>
+            {plural(rows.total, 'client')}
+          </div>
+          <div style={{ flex: 1 }} />
+          <button type="button" className="secondary" disabled={f.page <= 1 || loadingRows} onClick={() => setParams({ page: f.page - 1 })}>
+            ‹ Prev
+          </button>
+          <span className="muted" style={{ fontSize: 12, padding: '0 6px' }}>
+            Page {rows.page} of {rows.pages}
+          </span>
+          <button type="button" className="secondary" disabled={f.page >= rows.pages || loadingRows} onClick={() => setParams({ page: f.page + 1 })}>
+            Next ›
+          </button>
+        </div>
+      )}
+
+      <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
+        Account numbers, codes and documents are created when an agreement completes. Open a client to edit installation details, PIN holders and the call
+        list; branding, pricing, reminders and document templates are in <Link to="/contracts/settings">Monitoring settings</Link>.
+      </div>
+
+      {reveal && <RevealCodesModal row={reveal} onClose={() => setReveal(null)} />}
+      {confirm && (
+        <ConfirmSendModal
+          row={confirm.row}
+          action={confirm.action}
+          tz={tz}
+          busy={busy === `${confirm.action}-${confirm.row._id}`}
+          error={confirmErr}
+          onConfirm={confirmSend}
+          onClose={() => {
+            if (busy) return;
+            setConfirm(null);
+            setConfirmErr('');
+          }}
+        />
+      )}
+    </div>
+  );
+}

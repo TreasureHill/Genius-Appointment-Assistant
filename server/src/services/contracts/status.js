@@ -164,6 +164,12 @@ const ACTION_GUARDS = Object.freeze({
   // payment must be closable (billing.cancelWithoutSubscription).
   cancel: (c) => ['awaiting_payment', 'active', 'past_due', 'unpaid'].includes(st(c)),
   sync_stripe: (c) => Boolean(c && c.billing && c.billing.customerId),
+  // Monitoring v2 — the alarm account. A live contract (not dead, not replaced)
+  // can get its account number and panel codes at any stage; the welcome
+  // packet goes out once the agreement is signed.
+  assign_account: (c) => Boolean(c) && c.isCurrent !== false && !['declined', 'voided', 'canceled'].includes(st(c)),
+  generate_codes: (c) => Boolean(c) && c.isCurrent !== false && !['declined', 'voided', 'canceled'].includes(st(c)),
+  send_welcome_packet: (c) => ['awaiting_payment', 'active', 'past_due', 'unpaid'].includes(st(c)),
 });
 
 function canPerform(action, contract) {

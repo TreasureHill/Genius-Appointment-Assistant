@@ -1,16 +1,23 @@
 // The alarm monitoring agreement PDF (pdfkit, US Letter, Helvetica). No
 // DocuSign template: DocuSign places its tabs on the anchor strings we draw.
 //
-// Owner: DocuSign track (tests: contractPdf.test.js).
+// Owner: DocuSign track (tests: contractPdf.test.js); v2 text templating:
+// S2a.
 //
-// Content (plan): title "Genius Smart Home — Alarm Monitoring Agreement" +
-// contract number + terms version; property box (Project / Model / Lot /
-// Address / Closing); purchasers (templateRender.joinNames); equipment text
-// verbatim from the addendum ($980 "included in your APS addendum", not
-// billed); the two package lines each with its radio anchor at the left and
-// pricing.describeQuote(); billing TERMS; one signature block per signer with
-// \gsigN\ \gnamN\ \gdatN\. Anchors: white, 6pt Helvetica, one text() call,
-// lineBreak:false, and only for signers that exist.
+// Content: title + contract number + terms version + brand line; property
+// box (Project / Model / Lot / Address / Closing); purchasers
+// (templateRender.joinNames); the text sections (equipment wording verbatim
+// from the addendum, $980 "included in your APS addendum", not billed); the
+// two package lines each with its radio anchor at the left and
+// pricing.describeQuote(); the numbered billing terms; one signature block
+// per signer with \gsigN\ \gnamN\ \gdatN\. Anchors: white, 6pt Helvetica,
+// one text() call, lineBreak:false, and only for signers that exist.
+//
+// v2: the title, the text sections and the terms come from the 'agreement'
+// DocumentTemplate (templates.getTemplate → agreementTextFromTemplate) with
+// the constants below as the fallback when the template is missing, disabled
+// or broken. The property box, package lines (anchors), signature blocks and
+// footer are fixed — a template cannot move or remove a DocuSign anchor.
 
 const PDFDocument = require('pdfkit');
 const env = require('../../config/env');
@@ -19,7 +26,9 @@ const { allQuotes, describeQuote, fmtCad } = require('./pricing');
 const { joinNames } = require('../templateRender');
 
 // Placeholder billing terms — Treasure Hill legal must approve before go-live.
-// Bump Setting.alarm.termsVersion whenever this changes.
+// Bump Setting.alarm.termsVersion whenever this changes. Built-in fallback
+// only (the 'agreement' template is what normally prints); builtinTerms(ctx)
+// swaps the tax and company wording for the configured values.
 const TERMS = [
   'PLACEHOLDER — pending legal review.',
   'Monitoring is month-to-month. Your first monthly charge is made when you set up payment after signing, then on the same day each month.',
@@ -29,15 +38,61 @@ const TERMS = [
   'Monitoring may be cancelled by written notice to Genius Smart Home.',
 ];
 
+// TERMS with the configured tax rate / label and legal name (pure).
+function builtinTerms(ctx) {
+  const terms = TERMS.slice();
+  const p = (ctx && ctx.pricing) || {};
+  const b = (ctx && ctx.brand) || {};
+  if (p.taxRate && p.taxLabel) terms[2] = `Prices are shown before ${p.taxRate} ${p.taxLabel}, which is added to each charge.`;
+  if (b.legalName) terms[5] = `Monitoring may be cancelled by written notice to ${String(b.legalName).replace(/\.$/, '')}.`;
+  return terms;
+}
+
 // Word for word from the "Security / ALARMMON" line of the Treasure Hill
-// Sales Contract Addendum, so the purchaser recognises what they already
-// bought. The one-time price is NOT billed here (see EQUIPMENT_PRICE_NOTE).
+// Sales Contract Addendum (the equipment part), so the purchaser recognises
+// what they already bought. The package choice and the monthly prices are
+// NOT hard-coded: packageChoiceText() prints the CONFIGURED packages
+// (Settings → Packages & pricing), the same way the default template's
+// {{packages}} / {{pricing.packagesLine}} do, so a price change never leaves
+// a stale number in the agreement. The one-time price is NOT billed here (see
+// EQUIPMENT_PRICE_NOTE).
 const EQUIPMENT_TEXT =
-  'Alarm System - Includes 1 keypad (standard or smart touchscreen), alarm control panel, 3 door contacts, and 2 interior motion sensors. System includes professional rough-in, installation, and training. Choose between Basic Monitoring (no app functionality) or Smart Monitoring with mobile app control and notifications. Both options include monitoring, which is for $24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring.';
+  'Alarm System - Includes 1 keypad (standard or smart touchscreen), alarm control panel, 3 door contacts, and 2 interior motion sensors. System includes professional rough-in, installation, and training.';
 const EQUIPMENT_PRICE_NOTE =
   'The one-time alarm system price ($980.00) is included in your Agreement of Purchase and Sale addendum and is not billed under this agreement. This agreement covers the monthly monitoring only.';
 
+// "A or B", "A, B or C".
+const joinOr = (items) => (items.length <= 1 ? items[0] || '' : `${items.slice(0, -1).join(', ')} or ${items[items.length - 1]}`);
+
+/**
+ * "Choose between Basic Monitoring (…) or Smart Monitoring (…). Monitoring is
+ * billed monthly under this agreement at $24.99/month for Basic Monitoring or
+ * $32.99/month for Smart Monitoring, plus HST." from the configured packages
+ * (pure given the quotes; '' when there are none).
+ * @param {Array<ReturnType<import('./pricing').quote>>} [quotes] default pricing.allQuotes()
+ * @param {string} [taxLabel] default the quotes' tax label
+ */
+function packageChoiceText(quotes, taxLabel) {
+  let list = quotes;
+  if (!Array.isArray(list)) {
+    try {
+      list = allQuotes();
+    } catch (err) {
+      console.warn('[contracts] package list unavailable for the agreement text:', err.message);
+      list = [];
+    }
+  }
+  list = list.filter(Boolean);
+  if (!list.length) return '';
+  const choice = joinOr(list.map((q) => `${q.label}${q.desc ? ` (${q.desc})` : ''}`));
+  const prices = joinOr(list.map((q) => `${fmtCad(q.unitCents)}/month for ${q.label}`));
+  const tax = String(taxLabel || list[0].taxLabel || 'HST').trim();
+  return `Choose between ${choice}. Monitoring is billed monthly under this agreement at ${prices}, plus ${tax}.`;
+}
+
 const TITLE = 'Genius Smart Home — Alarm Monitoring Agreement';
+const BRAND_LINE = 'Genius Smart Home, a Treasure Hill company';
+const TAX_LINE = 'HST is 13% and is added to each monthly charge.';
 const MARGIN = 54;
 const INK = '#111111';
 const MUTED = '#555555';
@@ -46,17 +101,120 @@ const RULE = '#BBBBBB';
 const SIGNATURE_BLOCK_HEIGHT = 150;
 
 /**
+ * The agreement wording from a template (pure apart from Handlebars):
+ *   "# Title"        → title (first one wins)
+ *   "## Heading"     → starts a text section (heading + paragraphs)
+ *   plain lines      → paragraphs of the current section (adjacent lines join;
+ *                      before any "##" they are intro paragraphs under the title)
+ *   "> text"         → small muted note paragraph
+ *   "1. text"        → numbered billing term (the "##" heading above the first
+ *                      term becomes termsHeading)
+ *   [[tags]], "---"  → ignored (position markers for the fixed parts)
+ * @param {{body?: string}} template
+ * @param {object} ctx  templates.buildContext output
+ * @returns {{title: string, intro: Array<{text, muted}>, sections: Array<{heading, paragraphs: Array<{text, muted}>}>,
+ *   paragraphs: string[], terms: string[], termsHeading: string}}
+ * @throws contractError('template_invalid') when the body does not compile
+ */
+function agreementTextFromTemplate(template, ctx) {
+  const out = { title: '', intro: [], sections: [], paragraphs: [], terms: [], termsHeading: '' };
+  const body = template && template.body;
+  if (!body) return out;
+  const text = require('./templates').renderText(body, ctx || {});
+  let section = null;
+  let para = [];
+  const target = () => (section ? section.paragraphs : out.intro);
+  const flush = () => {
+    if (!para.length) return;
+    const t = para.join(' ').replace(/\s+/g, ' ').trim();
+    para = [];
+    if (t) target().push({ text: t, muted: false });
+  };
+  for (const raw of String(text).replace(/\r\n?/g, '\n').split('\n')) {
+    const line = raw.trim();
+    if (!line) {
+      flush();
+      continue;
+    }
+    let m;
+    if ((m = /^##\s+(.+)$/.exec(line))) {
+      flush();
+      section = { heading: m[1].trim(), paragraphs: [] };
+      out.sections.push(section);
+      continue;
+    }
+    if ((m = /^#\s+(.+)$/.exec(line))) {
+      flush();
+      if (!out.title) out.title = m[1].trim();
+      continue;
+    }
+    if (/^\[\[.+\]\]$/.test(line) || /^-{3,}$/.test(line)) {
+      flush();
+      continue;
+    }
+    if ((m = /^\d{1,3}[.)]\s+(.+)$/.exec(line))) {
+      flush();
+      out.terms.push(m[1].trim());
+      if (section && !out.termsHeading) out.termsHeading = section.heading;
+      continue;
+    }
+    if ((m = /^>\s?(.*)$/.exec(line))) {
+      flush();
+      const t = m[1].trim();
+      if (t) target().push({ text: t, muted: true });
+      continue;
+    }
+    para.push(line);
+  }
+  flush();
+  out.sections = out.sections.filter((sec) => sec.paragraphs.length);
+  out.paragraphs = out.sections.flatMap((sec) => sec.paragraphs.map((p) => p.text));
+  return out;
+}
+
+// Built-in fallback wording: the addendum sentence, the configured package
+// choice and prices, then the muted one-time-price note.
+const DEFAULT_SECTIONS = (ctx) => [
+  {
+    heading: 'Alarm system',
+    paragraphs: [
+      { text: `${EQUIPMENT_TEXT} ${packageChoiceText(undefined, ctx && ctx.pricing && ctx.pricing.taxLabel)}`.trim(), muted: false },
+      { text: EQUIPMENT_PRICE_NOTE, muted: true },
+    ],
+  },
+];
+
+function brandLineFor(brand) {
+  if (!brand || !brand.legalName) return BRAND_LINE;
+  return [brand.legalName + (brand.address ? `, ${brand.address}` : ''), brand.phone, brand.email].filter(Boolean).join('  ·  ');
+}
+
+/**
  * Plain data for the PDF (pure).
  * @param {object} contract  AlarmContract (doc or lean)
- * @param {{termsVersion?: string, signers?: import('./signers').SignerSpec[]}} [opts]
- *        signers default to buildSigners(contract.purchasers, {mode: contract.signingMode})
+ * @param {{termsVersion?: string, signers?: import('./signers').SignerSpec[], template?: {body?: string}|null,
+ *   ctx?: object, generatedAt?: Date}} [opts]
+ *        signers default to buildSigners(contract.purchasers, {mode: contract.signingMode});
+ *        template + ctx (templates.buildContext) supply the wording — without
+ *        them (or when the template is broken) the constants are used
  * @returns {{number, termsVersion, property:{projectName,model,lotNumber,address,closingDate},
  *   purchaserNames: string, purchasers: Array<{name,email}>, packages: Array<ReturnType<import('./pricing').quote>>,
- *   signers: import('./signers').SignerSpec[], terms: string[], generatedAt: Date}}
+ *   signers: import('./signers').SignerSpec[], title: string, brandLine: string, taxLine: string,
+ *   intro: Array<{text, muted}>, sections: Array<{heading, paragraphs}>, terms: string[], termsHeading: string, generatedAt: Date}}
  * @throws no_signer_email (via buildSigners) when no purchaser can sign
  */
 function agreementData(contract, opts = {}) {
   const c = contract || {};
+  let text = null;
+  if (opts.template && opts.template.body) {
+    try {
+      text = agreementTextFromTemplate(opts.template, opts.ctx || {});
+    } catch (err) {
+      console.warn('[contracts] agreement template unusable, using the built-in wording:', err.message);
+    }
+  }
+  const ctx = opts.ctx || {};
+  const taxLine = ctx.pricing && ctx.pricing.taxLabel && ctx.pricing.taxRate ? `${ctx.pricing.taxLabel} is ${ctx.pricing.taxRate} and is added to each monthly charge.` : TAX_LINE;
   const signers =
     opts.signers ||
     buildSigners(c.purchasers || [], {
@@ -81,7 +239,14 @@ function agreementData(contract, opts = {}) {
     purchasers,
     packages: allQuotes().map((q) => ({ ...q, line: describeQuote(q.package) })),
     signers,
-    terms: TERMS.slice(),
+    title: (text && text.title) || TITLE,
+    brandLine: brandLineFor(ctx.brand),
+    taxLine,
+    intro: text ? text.intro : [],
+    sections: text && text.sections.length ? text.sections : DEFAULT_SECTIONS(ctx),
+    terms: text && text.terms.length ? text.terms : builtinTerms(ctx),
+    termsHeading: (text && text.termsHeading) || 'Billing terms',
+    terms_source: text && text.terms.length ? 'template' : 'builtin',
     hstNumber: (env.hst && env.hst.registrationNumber) || '',
     generatedAt: opts.generatedAt || new Date(),
   };
@@ -213,7 +378,7 @@ function buildAgreementPdf(data, { compress = true } = {}) {
       margin: MARGIN,
       compress,
       bufferPages: true,
-      info: { Title: 'Genius Alarm Monitoring Agreement', Author: 'Genius Smart Home', Subject: data.number || '' },
+      info: { Title: data.title || TITLE, Author: (data.brandLine || BRAND_LINE).split(/[,·]/)[0].trim(), Subject: data.number || '' },
     });
     const chunks = [];
     doc.on('data', (c) => chunks.push(c));
@@ -221,7 +386,7 @@ function buildAgreementPdf(data, { compress = true } = {}) {
     doc.on('error', reject);
     try {
       // ---- Title -------------------------------------------------------------
-      doc.font('Helvetica-Bold').fontSize(16).fillColor(INK).text(TITLE, MARGIN, MARGIN);
+      doc.font('Helvetica-Bold').fontSize(16).fillColor(INK).text(data.title || TITLE, MARGIN, MARGIN, { width: contentWidth(doc) });
       doc.moveDown(0.2);
       const meta = [
         data.number ? `Agreement no. ${data.number}` : 'Draft agreement',
@@ -229,8 +394,12 @@ function buildAgreementPdf(data, { compress = true } = {}) {
         `Prepared ${fmtDate(data.generatedAt)}`,
       ].filter(Boolean);
       para(doc, meta.join('   ·   '), { size: 9, color: MUTED });
-      para(doc, 'Genius Smart Home, a Treasure Hill company', { size: 9, color: MUTED });
+      para(doc, data.brandLine || BRAND_LINE, { size: 9, color: MUTED });
       doc.moveDown(0.6);
+      for (const p of data.intro || []) {
+        para(doc, p.text, p.muted ? { size: 9, color: MUTED } : {});
+        doc.moveDown(0.4);
+      }
 
       // ---- Property -----------------------------------------------------------
       heading(doc, 'Property');
@@ -243,18 +412,22 @@ function buildAgreementPdf(data, { compress = true } = {}) {
       }
       if (!(data.purchasers || []).length) para(doc, '—');
 
-      // ---- Equipment ----------------------------------------------------------
-      heading(doc, 'Alarm system');
-      para(doc, EQUIPMENT_TEXT);
-      doc.moveDown(0.4);
-      para(doc, EQUIPMENT_PRICE_NOTE, { size: 9, color: MUTED });
+      // ---- Text sections (equipment wording …) --------------------------------
+      for (const section of data.sections || DEFAULT_SECTIONS(null)) {
+        heading(doc, section.heading);
+        for (const p of section.paragraphs || []) {
+          ensureSpace(doc, 30);
+          para(doc, p.text, p.muted ? { size: 9, color: MUTED } : {});
+          doc.moveDown(0.4);
+        }
+      }
 
       // ---- Package choice -----------------------------------------------------
       heading(doc, 'Choose your monitoring package');
       const primary = (data.signers || [])[0];
       para(
         doc,
-        `${primary ? `${primary.name} (Purchaser 1)` : 'Purchaser 1'} selects one package when signing. HST is 13% and is added to each monthly charge.`,
+        `${primary ? `${primary.name} (Purchaser 1)` : 'Purchaser 1'} selects one package when signing. ${data.taxLine || TAX_LINE}`,
         { size: 9, color: MUTED }
       );
       doc.moveDown(0.5);
@@ -262,7 +435,7 @@ function buildAgreementPdf(data, { compress = true } = {}) {
       for (const q of data.packages || []) packageLine(doc, q, anchorFor[q.package]);
 
       // ---- Billing terms ------------------------------------------------------
-      heading(doc, 'Billing terms');
+      heading(doc, data.termsHeading || 'Billing terms');
       (data.terms || []).forEach((line, i) => {
         ensureSpace(doc, 24);
         para(doc, `${i + 1}.  ${line}`);
@@ -306,30 +479,71 @@ function buildAgreementPdf(data, { compress = true } = {}) {
   });
 }
 
+// Lazy requires keep this module (and its tests) free of Mongo; nothing here
+// touches the database unless it is connected.
+function dbReady() {
+  const mongoose = require('mongoose');
+  return Boolean(mongoose.connection && mongoose.connection.readyState === 1);
+}
+
+async function loadSetting() {
+  if (!dbReady()) return null;
+  try {
+    const s = await require('../../models/Setting').getSingleton();
+    return s && typeof s.toObject === 'function' ? s.toObject() : s;
+  } catch (err) {
+    console.warn('[contracts] settings unavailable for the agreement PDF:', err.message);
+    return null;
+  }
+}
+
+// The 'agreement' template (stored or default); null when disabled or the
+// template store fails → the built-in wording.
+async function loadAgreementTemplate() {
+  try {
+    const t = await require('./templates').getTemplate('agreement');
+    return t && t.enabled ? t : null;
+  } catch (err) {
+    console.warn('[contracts] agreement template unavailable, using the built-in wording:', err.message);
+    return null;
+  }
+}
+
 /**
  * Convenience: agreementData(contract, {termsVersion: contract.termsVersion ||
- * Setting.alarm.termsVersion}) → buildAgreementPdf. Used by the preview route
- * and envelopeSync.sendContract.
+ * Setting.alarm.termsVersion, template: the 'agreement' template, ctx}) →
+ * buildAgreementPdf. Used by the preview route and envelopeSync.sendContract.
  * @param {object} contract
- * @param {{signers?: import('./signers').SignerSpec[], termsVersion?: string}} [opts]
+ * @param {{signers?: import('./signers').SignerSpec[], termsVersion?: string, setting?: object,
+ *   template?: object|null}} [opts]  template:null forces the built-in wording
  * @returns {Promise<Buffer>}
  */
 async function renderAgreementForContract(contract, opts = {}) {
-  let termsVersion = opts.termsVersion || (contract && contract.termsVersion) || '';
-  if (!termsVersion) {
-    // Lazy require: keeps this module (and its tests) free of Mongo.
-    const Setting = require('../../models/Setting');
-    const setting = await Setting.getSingleton();
-    termsVersion = (setting.alarm && setting.alarm.termsVersion) || '';
+  const c = contract && typeof contract.toObject === 'function' ? contract.toObject() : contract || {};
+  let termsVersion = opts.termsVersion || c.termsVersion || '';
+  let setting = opts.setting || null;
+  if (!setting && !termsVersion) setting = await loadSetting();
+  if (!termsVersion) termsVersion = (setting && setting.alarm && setting.alarm.termsVersion) || '';
+  if (!setting) setting = (await loadSetting()) || {};
+  const template = opts.template === undefined ? await loadAgreementTemplate() : opts.template;
+  let ctx = null;
+  try {
+    ctx = require('./templates').buildContext({ contract: c, setting });
+  } catch (err) {
+    console.warn('[contracts] agreement context failed, using the built-in wording:', err.message);
   }
-  return buildAgreementPdf(agreementData(contract, { termsVersion, signers: opts.signers }));
+  return buildAgreementPdf(agreementData(c, { termsVersion, signers: opts.signers, template, ctx }));
 }
 
 module.exports = {
   ANCHORS,
   TERMS,
+  TITLE,
   EQUIPMENT_TEXT,
   EQUIPMENT_PRICE_NOTE,
+  packageChoiceText,
+  builtinTerms,
+  agreementTextFromTemplate,
   agreementData,
   buildAgreementPdf,
   renderAgreementForContract,

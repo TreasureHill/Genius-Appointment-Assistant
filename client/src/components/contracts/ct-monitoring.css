@@ -1,0 +1,649 @@
+/* Monitoring v2 shared styles (track C1): the monitoring sub-navigation, the
+   Clients dashboard (document slots, codes reveal, row menu) and the Revenue
+   page (KPI grid, SVG charts, aging tiles). Sibling of ct-admin.css —
+   imported by MonitoringNav, Clients, Revenue and AnalyticsCharts. Reuses
+   .card / .tiles / .badge / .chip / .toolbar / .compact-table / .rv-chart. */
+:root {
+  --ct-mrr: var(--primary);
+  --ct-mrr-soft: rgba(79, 70, 229, 0.12);
+  --ct-collected: var(--primary);
+  --ct-act: var(--ok);
+  --ct-churn: var(--danger);
+  --ct-mix-1: var(--primary);
+  --ct-mix-2: #0f766e;
+  --ct-mix-3: #b45309;
+  --ct-mix-4: #64748b;
+}
+
+/* ---------------------------------------------------------------------------
+   Sub-navigation (Contracts · Clients · Revenue · Settings)
+   ------------------------------------------------------------------------- */
+.ct-nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.ct-nav {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-xs);
+  max-width: 100%;
+}
+.ct-nav-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 13px;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.ct-nav-tab svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.ct-nav-tab:hover {
+  background: var(--accent);
+  color: var(--text);
+  text-decoration: none;
+}
+.ct-nav-tab.active {
+  background: var(--primary-soft);
+  color: var(--primary-dark);
+  box-shadow: inset 0 0 0 1px #c7d2fe;
+}
+.ct-nav-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+@media (max-width: 700px) {
+  .ct-nav {
+    width: 100%;
+    overflow-x: auto;
+  }
+  .ct-nav-tab {
+    padding: 7px 10px;
+  }
+}
+
+/* Inline icon helper (stroke icons, currentColor). */
+.ct-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  vertical-align: -3px;
+}
+button .ct-icon,
+.btn-link .ct-icon {
+  margin-right: 2px;
+}
+
+/* "Not available yet" strip for a v2 endpoint the server does not serve. */
+.ct-unavailable {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 12px 16px;
+}
+.ct-unavailable-icon {
+  color: var(--warn);
+  flex: none;
+  margin-top: 1px;
+}
+.ct-unavailable-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+/* Page header line with an optional TEST MODE badge next to the title. */
+.ct-title {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ct-sub {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* Status / success message row with an optional copy button. */
+.ct-msg {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 6px 0 12px;
+  font-size: 13px;
+}
+.ct-msg.ok {
+  color: var(--ok);
+  font-weight: 500;
+}
+.ct-msg.err {
+  color: var(--danger);
+}
+
+/* Visually hidden, read by screen readers (column header for the actions column). */
+.ct-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Right-aligned numbers in tables. */
+.ct-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+th.ct-num {
+  text-align: right;
+}
+.ct-total td {
+  font-weight: 600;
+  background: var(--panel-subtle);
+}
+.ct-total:hover td {
+  background: var(--panel-subtle);
+}
+
+/* ---------------------------------------------------------------------------
+   Clients table
+   ------------------------------------------------------------------------- */
+/* `table.` lifts the specificity above ct-admin.css's
+   `.ct-table-wrap .compact-table { min-width: 1100px }`, which would otherwise
+   win on source order (ct-monitoring.css is bundled before ct-admin.css). */
+.ct-table-wrap table.ct-clients-table {
+  min-width: 1180px;
+}
+.ct-clients-table td {
+  vertical-align: top;
+}
+.ct-cell-sub {
+  color: var(--muted);
+  font-size: 11.5px;
+  margin-top: 2px;
+}
+.ct-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ct-account {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+
+/* Four document slots: present (solid, downloads), missing-generated (dashed,
+   generates) and missing (muted, disabled). */
+.ct-docs {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.ct-doc {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: #fff;
+  color: var(--primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: none;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.ct-doc svg {
+  width: 15px;
+  height: 15px;
+}
+.ct-doc:hover:not(:disabled) {
+  background: var(--primary-soft);
+  border-color: #c7d2fe;
+  color: var(--primary-dark);
+  box-shadow: none;
+}
+.ct-doc.is-missing {
+  color: var(--muted-light);
+  border-style: dashed;
+  background: transparent;
+  cursor: default;
+}
+.ct-doc.is-missing:hover {
+  background: transparent;
+  border-color: var(--border-strong);
+  color: var(--muted-light);
+}
+.ct-doc.is-generate {
+  color: var(--muted);
+  border-style: dashed;
+  background: var(--panel-subtle);
+}
+.ct-doc.is-generate:hover:not(:disabled) {
+  color: var(--primary);
+  border-color: #c7d2fe;
+  background: var(--primary-softer);
+}
+.ct-doc:disabled {
+  opacity: 0.55;
+  cursor: progress;
+  transform: none;
+}
+.ct-doc.is-missing:disabled {
+  cursor: not-allowed;
+  opacity: 0.8;
+}
+
+/* Codes cell */
+.ct-codes {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.ct-codes .ct-version {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Small icon-only / icon+text buttons in table cells. */
+button.ct-iconbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+button.ct-iconbtn svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Row actions menu (rendered in a portal so the table's scroll box never clips it). */
+.ct-menu-pop {
+  position: fixed;
+  z-index: 1200;
+  min-width: 220px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-lg);
+  padding: 5px;
+}
+.ct-menu-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  box-shadow: none;
+  cursor: pointer;
+}
+.ct-menu-item svg {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+  flex: none;
+}
+.ct-menu-item:hover:not(:disabled),
+.ct-menu-item:focus-visible {
+  background: var(--primary-softer);
+  color: var(--primary-dark);
+  box-shadow: none;
+}
+.ct-menu-item:hover:not(:disabled) svg,
+.ct-menu-item:focus-visible svg {
+  color: var(--primary);
+}
+.ct-menu-item:disabled {
+  color: var(--muted-light);
+  cursor: not-allowed;
+  opacity: 1;
+}
+.ct-menu-item .ct-menu-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted-light);
+  font-weight: 400;
+}
+.ct-menu-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 2px;
+}
+
+/* ---------------------------------------------------------------------------
+   Dialogs (confirm send, codes reveal)
+   ------------------------------------------------------------------------- */
+/* The card is focused when a dialog opens (its title is announced, Tab stays
+   inside); the container itself is not a control, so no ring on it. */
+.ct-dialog:focus {
+  outline: none;
+}
+.ct-reveal .card {
+  max-width: 560px;
+}
+.ct-reveal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+  margin: 12px 0;
+}
+.ct-code-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-subtle);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.ct-code-box.is-duress {
+  border-color: rgba(220, 38, 38, 0.35);
+  background: linear-gradient(180deg, var(--danger-soft) 0%, #fff 70%);
+}
+.ct-code-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ct-code-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.ct-code-value.is-hidden {
+  color: var(--muted-light);
+  letter-spacing: 3px;
+}
+.ct-pins td.ct-pin {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 2px;
+}
+.ct-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  background: #fff;
+  color: var(--text-soft);
+  border: 1px solid var(--border-strong);
+  box-shadow: none;
+  flex: none;
+}
+.ct-copy svg {
+  width: 13px;
+  height: 13px;
+}
+.ct-copy:hover:not(:disabled) {
+  background: var(--accent);
+  box-shadow: none;
+}
+.ct-copy.is-done {
+  color: var(--ok);
+  border-color: #a7f3d0;
+}
+.ct-countdown {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  overflow: hidden;
+  margin: 6px 0 2px;
+}
+.ct-countdown > span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #818cf8, var(--primary));
+  border-radius: inherit;
+  transition: width 1s linear;
+}
+.ct-countdown.is-low > span {
+  background: linear-gradient(90deg, #fbbf24, var(--warn));
+}
+
+/* ---------------------------------------------------------------------------
+   Revenue page
+   ------------------------------------------------------------------------- */
+.tiles.ct-kpis {
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 12px;
+}
+.ct-kpis .tile {
+  padding: 14px 16px;
+}
+.ct-kpis .tile .value {
+  font-size: 22px;
+}
+.ct-delta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-weight: 600;
+}
+.ct-delta.up {
+  color: var(--ok);
+}
+.ct-delta.down {
+  color: var(--danger);
+}
+
+/* Two-column card grid for the charts; one column below 1100 px. */
+.ct-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.ct-two-col > .card {
+  margin-bottom: 0;
+  min-width: 0;
+}
+@media (max-width: 1100px) {
+  .ct-two-col {
+    grid-template-columns: 1fr;
+  }
+}
+.ct-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.ct-card-head h3 {
+  margin: 0;
+}
+.ct-card-head .ct-sub {
+  font-size: 12px;
+}
+
+/* Chart series (on top of .rv-chart from styles.css). */
+.ct-achart .seg-collected {
+  fill: var(--ct-collected);
+}
+.ct-achart .seg-failed {
+  fill: var(--ct-failed);
+}
+.ct-achart .seg-act {
+  fill: var(--ct-act);
+}
+.ct-achart .seg-churn {
+  fill: var(--ct-churn);
+}
+.ct-achart .ct-line {
+  fill: none;
+  stroke: var(--ct-mrr);
+  stroke-width: 2.2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.ct-achart .ct-area {
+  fill: var(--ct-mrr-soft);
+  stroke: none;
+}
+.ct-achart .ct-dot {
+  fill: #fff;
+  stroke: var(--ct-mrr);
+  stroke-width: 2;
+}
+.ct-achart .rv-slot.is-hover .ct-dot {
+  fill: var(--ct-mrr);
+}
+.ct-achart .rv-slot.is-hover .seg-collected,
+.ct-achart .rv-slot.is-hover .seg-failed,
+.ct-achart .rv-slot.is-hover .seg-act,
+.ct-achart .rv-slot.is-hover .seg-churn {
+  filter: brightness(0.92);
+}
+.ct-achart .ct-hover-line {
+  stroke: var(--border-strong);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.ct-achart .bar-hit {
+  fill: transparent;
+  outline: none;
+  cursor: default;
+}
+.ct-achart .bar-hit:focus-visible {
+  stroke: var(--primary);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 2;
+}
+.ct-chart-empty {
+  color: var(--muted);
+  font-size: 13px;
+  padding: 24px 0;
+  text-align: center;
+}
+.rv-legend .ct-legend-line {
+  width: 14px;
+  height: 0;
+  border-top: 2.5px solid var(--ct-mrr);
+  border-radius: 0;
+  background: transparent;
+  display: inline-block;
+  margin-right: 5px;
+  vertical-align: 2px;
+}
+
+/* Past-due aging tiles: four buckets, colour deepens with age. */
+.ct-aging {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+.ct-aging-tile {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--panel-subtle);
+  min-width: 0;
+}
+.ct-aging-tile .ct-label {
+  margin-bottom: 4px;
+}
+.ct-aging-tile .ct-aging-value {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
+  font-variant-numeric: tabular-nums;
+}
+.ct-aging-tile.has-amount.age-1 {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+.ct-aging-tile.has-amount.age-2 {
+  background: #fff7ed;
+  border-color: #fed7aa;
+}
+.ct-aging-tile.has-amount.age-3 {
+  background: #fef2f2;
+  border-color: #fecaca;
+}
+.ct-aging-tile.has-amount.age-4 {
+  background: var(--danger-soft);
+  border-color: #fca5a5;
+}
+@media (max-width: 700px) {
+  .ct-aging {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Package-mix horizontal bars reuse .ct-bar-row; the swatch keys the legend. */
+.ct-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+  margin-right: 7px;
+  vertical-align: -1px;
+  flex: none;
+}
+
+/* Inline confirm modal body */
+.ct-confirm-list {
+  margin: 6px 0 10px;
+  padding-left: 18px;
+  font-size: 13px;
+}
+.ct-confirm-list li {
+  margin: 2px 0;
+}
+
+@media (max-width: 900px) {
+  .ct-nav-row {
+    margin-bottom: 14px;
+  }
+  .tiles.ct-kpis {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  }
+}

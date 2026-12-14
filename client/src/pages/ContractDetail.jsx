@@ -5,6 +5,8 @@ import { useTimezone } from '../timezone.jsx';
 import { fmtDateTime } from '../time';
 import Tile from '../components/Tile.jsx';
 import ContractSendModal from '../components/contracts/ContractSendModal.jsx';
+import AlarmAccountCard, { downloadDocument } from '../components/contracts/AlarmAccountCard.jsx';
+import MonitoringNav from '../components/contracts/MonitoringNav.jsx';
 import { EventList, ShieldIcon } from '../components/contracts/LotContractCard.jsx';
 import {
   BillingBadge,
@@ -15,7 +17,6 @@ import {
   PaymentBadge,
   SIGNING_MODE_LABEL,
   SignerBadge,
-  downloadFile,
   fmtMoney,
   packageLine,
 } from '../components/contracts/bits.jsx';
@@ -31,6 +32,9 @@ import '../components/contracts/ct-admin.css';
 const POLL_MS = 10_000;
 const POLL_FOR_MS = 180_000;
 const HISTORY_PAGE = 25;
+// Stored-document labels, plus the v2 generated kinds (code sheet, welcome
+// packet) that the Alarm account card produces.
+const DOC_KIND_LABEL = { ...DOCUMENT_KIND_LABEL, code_sheet: 'Code sheet', welcome_packet: 'Welcome packet' };
 
 function Field({ label, children }) {
   return (
@@ -129,6 +133,7 @@ export default function ContractDetail() {
   const [notesDirty, setNotesDirty] = useState(false);
   const [pkg, setPkg] = useState({ package: '', note: '' });
   const [upload, setUpload] = useState({ file: null, note: '' });
+  const [dlBusy, setDlBusy] = useState(''); // document id being downloaded
   const [historyShown, setHistoryShown] = useState(HISTORY_PAGE);
   const [polling, setPolling] = useState(false);
   const pollRef = useRef({ timer: null, until: 0 });
@@ -308,12 +313,17 @@ export default function ContractDetail() {
     if (!confirm(kind === 'receipt' ? `Email the receipt for ${pay.number || 'this payment'} again?` : 'Email the failed-payment notice again?')) return;
     act(`pay-${pay._id}`, () => post(`payments/${pay._id}/email`, { kind }), kind === 'receipt' ? 'Receipt emailed.' : 'Notice emailed.');
   }
+  // downloadDocument keeps the server's sentence on the error (a stale code
+  // sheet is refused with a reason), where download.js keeps only the code.
   async function download(doc) {
     setMsg('');
+    setDlBusy(doc._id);
     try {
-      await downloadFile(`/api/contracts/${id}/documents/${doc._id}`, doc.filename || `${c.number}-${doc.kind}.pdf`);
+      await downloadDocument(`/api/contracts/${id}/documents/${doc._id}`, doc.filename || `${c.number}-${doc.kind}.pdf`);
     } catch (err) {
       setMsg(`Error: ${errText(err)}`);
+    } finally {
+      setDlBusy('');
     }
   }
   function uploadDoc(ev) {
@@ -345,6 +355,7 @@ export default function ContractDetail() {
 
   return (
     <div>
+      <MonitoringNav />
       <div className="page-head">
         <div>
           <Link to="/contracts" className="muted" style={{ fontSize: 13 }}>
@@ -556,7 +567,8 @@ export default function ContractDetail() {
         <h2 style={{ marginTop: 0 }}>Documents</h2>
         {documents.length === 0 ? (
           <div className="muted" style={{ fontSize: 13 }}>
-            Nothing stored yet. The unsigned agreement is stored when it is sent; the signed copy and certificate when signing completes.
+            Nothing stored yet. The unsigned agreement is stored when it is sent; the signed copy and certificate when signing completes; the code
+            sheet and welcome packet when they are generated from the Alarm account card below.
           </div>
         ) : (
           <div className="ct-table-wrap">
@@ -572,30 +584,53 @@ export default function ContractDetail() {
                 </tr>
               </thead>
               <tbody>
-                {documents.map((doc) => (
-                  <tr key={doc._id}>
-                    <td>
-                      <strong>{DOCUMENT_KIND_LABEL[doc.kind] || doc.kind}</strong>
-                      <div className="muted" style={{ fontSize: 11 }}>
-                        {doc.filename}
-                        {doc.note ? ` · ${doc.note}` : ''}
-                      </div>
-                    </td>
-                    <td>{doc.source === 'docusign' ? 'DocuSign' : doc.source === 'upload' ? `Upload${doc.uploadedBy ? ` (${doc.uploadedBy})` : ''}` : 'Generated'}</td>
-                    <td className="nowrap">{fmtBytes(doc.size)}</td>
-                    <td>
-                      <span className="ct-mono" title={doc.sha256}>
-                        {(doc.sha256 || '').slice(0, 12)}
-                      </span>
-                    </td>
-                    <td className="nowrap">{fmtDateTime(doc.createdAt, tz)}</td>
-                    <td>
-                      <button className="secondary small" onClick={() => download(doc)}>
-                        Download
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {documents.map((doc) => {
+                  // A stored code sheet is a reveal of the panel codes (audited by
+                  // the server) and is refused once it predates the current codes.
+                  const codeSheet = doc.kind === 'code_sheet';
+                  const stale = codeSheet && d.codeSheetStale === true;
+                  return (
+                    <tr key={doc._id}>
+                      <td>
+                        <strong>{DOC_KIND_LABEL[doc.kind] || doc.kind}</strong>
+                        {stale && (
+                          <span className="badge err" style={{ marginLeft: 6 }} title="Made before the current panel codes; regenerate it from the Alarm account card">
+                            out of date
+                          </span>
+                        )}
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {doc.filename}
+                          {doc.note ? ` · ${doc.note}` : ''}
+                          {codeSheet && !stale ? ' · contains the panel codes; downloads are recorded in the history' : ''}
+                        </div>
+                      </td>
+                      <td>{doc.source === 'docusign' ? 'DocuSign' : doc.source === 'upload' ? `Upload${doc.uploadedBy ? ` (${doc.uploadedBy})` : ''}` : 'Generated'}</td>
+                      <td className="nowrap">{fmtBytes(doc.size)}</td>
+                      <td>
+                        <span className="ct-mono" title={doc.sha256}>
+                          {(doc.sha256 || '').slice(0, 12)}
+                        </span>
+                      </td>
+                      <td className="nowrap">{fmtDateTime(doc.createdAt, tz)}</td>
+                      <td>
+                        <button
+                          className="secondary small"
+                          onClick={() => download(doc)}
+                          disabled={stale || !!dlBusy}
+                          title={
+                            stale
+                              ? 'The stored code sheet predates the current panel codes; regenerate it from the Alarm account card'
+                              : codeSheet
+                                ? 'Contains the panel codes; the download is recorded in the history'
+                                : undefined
+                          }
+                        >
+                          {dlBusy === doc._id ? 'Downloading…' : 'Download'}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -720,6 +755,11 @@ export default function ContractDetail() {
           </div>
         </div>
       )}
+
+      {/* Alarm account (v2): account number, installation, system, PIN holders,
+          call list, panel codes, generated documents and the magic pay link.
+          Every action answers with a detail payload, applied like the others. */}
+      {signed && <AlarmAccountCard detail={d} tz={tz} onUpdated={apply} />}
 
       {/* Payments */}
       {signed && (

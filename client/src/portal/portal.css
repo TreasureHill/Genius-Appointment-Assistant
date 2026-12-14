@@ -382,3 +382,216 @@
     font-size: 16px;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   v2 branding (docs/alarm-monitoring-v2-design.md §5 Portal). The brand's
+   colours arrive as CSS variables on the page root (portalAuth.brandVars on
+   .portal-root / .portal-login); these are the Apex Surveillance defaults so
+   the first paint is already branded. --portal-accent-ink is the text colour
+   that stays readable on the accent (dark on amber, white on navy);
+   --portal-accent-text a darker shade for links on white.
+   --------------------------------------------------------------------------- */
+.portal-root,
+.portal-login {
+  --portal-accent: #f5a800;
+  --portal-accent-ink: #0b0b0b;
+  --portal-accent-hover: #dd9700;
+  --portal-accent-text: #7a5400;
+  --portal-accent-soft: rgba(245, 168, 0, 0.16);
+  --portal-dark: #0b0b0b;
+  --portal-dark-2: #333333;
+}
+
+/* Brand bar */
+.portal-top {
+  background: linear-gradient(180deg, var(--portal-dark-2) 0%, var(--portal-dark) 100%);
+  border-bottom: 2px solid var(--portal-accent);
+}
+.portal-logo-plate {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  background: #fff;
+  border-radius: 8px;
+  padding: 3px 7px;
+  height: 34px;
+}
+.portal-logo {
+  display: block;
+  width: auto;
+  max-width: 150px;
+  object-fit: contain;
+}
+.portal-brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+  min-width: 0;
+}
+.portal-brand-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.portal-brand-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.7);
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+.portal-user.muted {
+  color: rgba(255, 255, 255, 0.78);
+}
+.portal-top button.secondary {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+.portal-top button.secondary:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.4);
+}
+.portal-top .btn-link.portal-top-login {
+  background: var(--portal-accent);
+  color: var(--portal-accent-ink);
+  border-color: var(--portal-accent);
+}
+
+/* Accent on primary actions; secondary / danger buttons keep their look. */
+.portal-main button:not(.secondary):not(.danger),
+.portal-auth-card button:not(.secondary):not(.danger) {
+  background: var(--portal-accent);
+  color: var(--portal-accent-ink);
+  border-color: var(--portal-accent);
+  box-shadow: var(--shadow-xs);
+}
+.portal-main button:not(.secondary):not(.danger):hover,
+.portal-auth-card button:not(.secondary):not(.danger):hover {
+  background: var(--portal-accent-hover);
+  border-color: var(--portal-accent-hover);
+}
+.portal-main .btn-link.portal-cta,
+.portal-auth-card .portal-wide-link {
+  background: var(--portal-accent);
+  color: var(--portal-accent-ink);
+  border-color: var(--portal-accent);
+}
+.portal-main .btn-link.portal-cta:hover,
+.portal-auth-card .portal-wide-link:hover {
+  background: var(--portal-accent-hover);
+  border-color: var(--portal-accent-hover);
+  color: var(--portal-accent-ink);
+}
+.portal-main a:not(.btn-link),
+.portal-auth-card a:not(.btn-link) {
+  color: var(--portal-accent-text);
+}
+.portal-main a:not(.btn-link):hover,
+.portal-auth-card a:not(.btn-link):hover {
+  color: var(--portal-dark);
+  text-decoration: underline;
+}
+.portal-main .btn-link:not(.portal-cta) {
+  color: var(--portal-accent-text);
+}
+.portal-main input:focus,
+.portal-main select:focus,
+.portal-auth-card input:focus {
+  border-color: var(--portal-accent);
+  box-shadow: 0 0 0 3px var(--portal-accent-soft);
+}
+.portal-main input[type="checkbox"],
+.portal-auth-card input {
+  accent-color: var(--portal-accent);
+}
+.portal-root :focus-visible,
+.portal-login :focus-visible {
+  box-shadow: 0 0 0 3px var(--portal-accent-soft);
+}
+.portal-progress span {
+  background: var(--portal-accent);
+}
+
+/* Auth pages on the dark brand background */
+.login-page.portal-login {
+  background: radial-gradient(1200px 600px at 50% -10%, var(--portal-dark-2) 0%, transparent 60%), linear-gradient(180deg, var(--portal-dark-2) 0%, var(--portal-dark) 100%);
+}
+.portal-auth-brand {
+  align-items: center;
+}
+.portal-auth-name {
+  font-weight: 700;
+  color: var(--text);
+}
+.portal-auth-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+
+/* Note strips (pay-link session, hints) */
+.portal-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--portal-accent);
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, var(--portal-accent-soft) 0%, #fff 70%);
+  box-shadow: var(--shadow-sm);
+}
+.portal-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.portal-center {
+  min-height: 60vh;
+}
+
+/* Account tile + "Your system" card */
+.portal-tiles {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+.portal-account-num {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 1px;
+  font-weight: 700;
+}
+.portal-kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px 16px;
+}
+.portal-kv .k {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.portal-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 700px) {
+  .portal-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .portal-brand-title {
+    display: none;
+  }
+  .portal-logo {
+    max-width: 110px;
+  }
+}

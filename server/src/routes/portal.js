@@ -13,6 +13,7 @@ const { httpErrorFor, contractError } = require('../services/contracts/errors');
 const { PACKAGES } = require('../services/contracts/pricing');
 const { canPerform, CONTRACT_STATUS_META } = require('../services/contracts/status');
 const portalTokens = require('../services/contracts/portalTokens');
+const paylink = require('../services/contracts/paylink');
 const emails = require('../services/contracts/emails');
 const billing = require('../services/contracts/billing');
 const { logContractEvent } = require('../services/contracts/eventLogger');
@@ -24,15 +25,17 @@ const { logContractEvent } = require('../services/contracts/eventLogger');
 //
 // Owner: portal track. Endpoints (plan "Routes"): POST /auth/login,
 // /auth/set-password, /auth/forgot, /auth/reset, /auth/logout,
-// /auth/token-info (POST, token in the body); GET /me, GET /contracts/:id,
-// POST /contracts/:id/checkout, POST /contracts/:id/billing-portal,
-// GET /contracts/:id/checkout-status, GET /contracts/:id/documents/:kind,
-// PATCH /contracts/:id/reminders.
+// /auth/token-info (POST, token in the body), /auth/paylink (the magic
+// "set up your payment" link, v2); GET /brand (public branding for the login
+// page); GET /me, GET /contracts/:id, POST /contracts/:id/checkout,
+// POST /contracts/:id/billing-portal, GET /contracts/:id/checkout-status,
+// GET /contracts/:id/documents/:kind, PATCH /contracts/:id/reminders.
 //
 // What a homeowner never sees: Stripe / DocuSign ids, staff notes, other
 // purchasers' email addresses or phone numbers, event history, unsigned
-// drafts. Responses are built field by field (publicContract) rather than by
-// stripping a full document, so a new model field can't leak by accident.
+// drafts, panel codes. Responses are built field by field (publicContract)
+// rather than by stripping a full document, so a new model field can't leak
+// by accident.
 const router = express.Router();
 
 // Homeowners get our wording, never an upstream one: an error without a known
@@ -119,12 +122,36 @@ function ownsContract(user, id) {
   return (user.contracts || []).some((c) => idStr(c) === s.toLowerCase());
 }
 
-// Only these two documents are ever served to a homeowner.
+// The documents a homeowner may download. `ref` = where the contract keeps
+// the ContractDocument id (newest row of the kind is the fallback); `gate` =
+// the Setting.alarm switch that must be on (the code sheet holds the panel
+// codes, so it is off by default: Setting.alarm.codeSheetInPortal).
 const PORTAL_DOCUMENT_KINDS = Object.freeze({
-  agreement_signed: { ref: 'signed', suffix: 'signed' },
-  certificate: { ref: 'certificate', suffix: 'certificate' },
+  agreement_signed: { ref: ['documents', 'signed'], suffix: 'signed', label: 'Signed agreement' },
+  certificate: { ref: ['documents', 'certificate'], suffix: 'certificate', label: 'Certificate of completion' },
+  welcome_packet: { ref: ['alarm', 'documents', 'welcomePacket'], suffix: 'welcome-packet', label: 'Welcome packet' },
+  code_sheet: { ref: ['alarm', 'documents', 'codeSheet'], suffix: 'code-sheet', label: 'Code sheet', gate: 'codeSheetInPortal' },
 });
-const isPortalDocumentKind = (kind) => Object.prototype.hasOwnProperty.call(PORTAL_DOCUMENT_KINDS, kind);
+
+/** May this kind be served, given the Settings? (pure; no setting = gated kinds off) */
+function isPortalDocumentKind(kind, setting = null) {
+  if (!Object.prototype.hasOwnProperty.call(PORTAL_DOCUMENT_KINDS, kind)) return false;
+  const gate = PORTAL_DOCUMENT_KINDS[kind].gate;
+  if (!gate) return true;
+  return Boolean(setting && setting.alarm && setting.alarm[gate] === true);
+}
+
+/** The kinds the portal lists right now (pure). */
+function portalDocumentKinds(setting = null) {
+  return Object.keys(PORTAL_DOCUMENT_KINDS).filter((k) => isPortalDocumentKind(k, setting));
+}
+
+// The ContractDocument id the contract points at for a kind, or null.
+function documentRef(c, kind) {
+  let v = c;
+  for (const p of PORTAL_DOCUMENT_KINDS[kind].ref) v = v ? v[p] : null;
+  return v || null;
+}
 
 // Where to send someone right after they set a password or log in: the pay
 // page of the first contract still waiting for its first payment.
@@ -133,8 +160,52 @@ function nextPathFor(contracts) {
   return c ? `/portal/pay?contract=${idStr(c)}` : '/portal';
 }
 
+// Branding shown to homeowners (login page, header, support line). The
+// schema defaults (Apex Surveillance) fill anything Settings leaves out, so
+// the portal is never unbranded; only these fields are public.
+const PUBLIC_BRAND_FIELDS = ['companyName', 'tagline', 'phone', 'email', 'website', 'primaryColor', 'darkColor', 'portalTitle'];
+const BRAND_FALLBACK = Object.freeze({
+  companyName: 'Apex Surveillance',
+  tagline: 'Professional alarm monitoring',
+  phone: '1-844-420-APEX (2739)',
+  email: 'Info@apexsurveillance.com',
+  website: 'apexsurveillance.com',
+  primaryColor: '#F5A800',
+  darkColor: '#0B0B0B',
+  portalTitle: 'Homeowner portal',
+});
+let brandDefaultsCache = null;
+function brandDefaults() {
+  if (brandDefaultsCache) return brandDefaultsCache;
+  try {
+    const b = new Setting().toObject().alarm.brand;
+    brandDefaultsCache = { ...BRAND_FALLBACK, ...Object.fromEntries(PUBLIC_BRAND_FIELDS.filter((k) => b && b[k] != null).map((k) => [k, b[k]])) };
+  } catch {
+    brandDefaultsCache = { ...BRAND_FALLBACK };
+  }
+  return brandDefaultsCache;
+}
+
+/** The public brand block for /brand and /me (pure given the setting). */
+function publicBrand(setting) {
+  const d = brandDefaults();
+  const b = (setting && setting.alarm && setting.alarm.brand) || {};
+  const out = {};
+  for (const k of PUBLIC_BRAND_FIELDS) {
+    const v = b[k];
+    out[k] = v == null ? d[k] : String(v);
+  }
+  // Never an unnamed company or an unreadable accent.
+  if (!out.companyName.trim()) out.companyName = d.companyName;
+  if (!/^#[0-9a-f]{6}$/i.test(out.primaryColor)) out.primaryColor = d.primaryColor;
+  if (!/^#[0-9a-f]{6}$/i.test(out.darkColor)) out.darkColor = d.darkColor;
+  out.logoUrl = '/api/brand/logo';
+  return out;
+}
+
 function contractSummary(c) {
   const b = c.billing || {};
+  const alarm = c.alarm || {};
   return {
     id: idStr(c),
     number: c.number,
@@ -154,6 +225,10 @@ function contractSummary(c) {
     needsAttention: c.needsAttention || '',
     signedAt: c.signedAt || null,
     nextChargeAt: ['active', 'past_due'].includes(c.status) && !b.cancelAtPeriodEnd ? b.currentPeriodEnd || null : null,
+    // v2: the monitoring account (codes stay admin-side; see the documents gate).
+    accountNumber: alarm.accountNumber || '',
+    installationStatus: alarm.installationStatus || 'pending',
+    installedOn: alarm.installedOn || null,
   };
 }
 
@@ -183,6 +258,7 @@ function publicPayment(p) {
 function publicContract(c, { payments = [], documents = [], setting = null } = {}) {
   const b = c.billing || {};
   const alarm = (setting && setting.alarm) || {};
+  const system = (c.alarm && c.alarm.system) || {};
   return {
     ...contractSummary(c),
     signingMode: c.signingMode,
@@ -203,6 +279,13 @@ function publicContract(c, { payments = [], documents = [], setting = null } = {
       missedOpenCents: b.missedOpenCents || 0,
       lastFailureMessage: ['past_due', 'unpaid'].includes(c.status) ? b.lastFailureMessage || '' : '',
     },
+    // The installed system, as printed in the welcome packet (no codes here).
+    system: {
+      panelModel: system.panelModel || '',
+      keypads: system.keypads || '',
+      connection: system.connection || '',
+      appName: system.appName || '',
+    },
     reminders: {
       enabled: !c.reminders || c.reminders.enabled !== false,
       daysBefore: Number(alarm.reminderDaysBefore) || 3,
@@ -217,8 +300,8 @@ function publicContract(c, { payments = [], documents = [], setting = null } = {
     paymentsConfigured: Boolean(env.stripe.billable),
     payments: payments.filter((p) => p.status !== 'draft').map(publicPayment),
     documents: documents
-      .filter((d) => isPortalDocumentKind(d.kind))
-      .map((d) => ({ kind: d.kind, filename: d.filename, size: d.size, createdAt: d.createdAt })),
+      .filter((d) => isPortalDocumentKind(d.kind, setting))
+      .map((d) => ({ kind: d.kind, label: PORTAL_DOCUMENT_KINDS[d.kind].label, filename: d.filename, size: d.size, createdAt: d.createdAt })),
   };
 }
 
@@ -248,24 +331,29 @@ async function loadOwnedContract(req, { lean = true } = {}) {
 
 // First successful login per contract → portal.firstLoginAt + one
 // 'portal_login' event (not one per login: that would flood the timeline).
-async function recordLogin(user) {
+// Returns the ids of the contracts whose first login was just recorded.
+async function recordLogin(user, { via = 'password' } = {}) {
   const now = new Date();
   await PortalUser.updateOne({ _id: user._id }, { $set: { lastLoginAt: now, failedLogins: 0, lockedUntil: null } });
   const ids = user.contracts || [];
-  if (!ids.length) return;
+  if (!ids.length) return [];
+  const recorded = [];
   const firsts = await AlarmContract.find({ _id: { $in: ids }, 'portal.firstLoginAt': null }).select('_id lot project number').lean();
   for (const c of firsts) {
     const r = await AlarmContract.updateOne({ _id: c._id, 'portal.firstLoginAt': null }, { $set: { 'portal.firstLoginAt': now } });
     if (r.modifiedCount > 0) {
+      recorded.push(String(c._id));
       await logContractEvent({
         contract: c,
         type: 'portal_login',
         actor: 'homeowner',
         actorName: user.email,
-        message: `${user.email} logged in to the homeowner portal for the first time`,
+        message: `${user.email} logged in to the homeowner portal for the first time${via === 'paylink' ? ' (payment link)' : ''}`,
+        meta: { via },
       });
     }
   }
+  return recorded;
 }
 
 async function contractsFor(user) {
@@ -278,8 +366,19 @@ const invalidCredentials = (res) =>
   res.status(401).json({ error: 'invalid_credentials', message: 'The email or password is incorrect.' });
 
 // ---------------------------------------------------------------------------
-// Public auth routes
+// Public routes
 // ---------------------------------------------------------------------------
+
+// Branding for the login page and the portal header (no session needed).
+router.get('/brand', async (req, res) => {
+  try {
+    const setting = await loadSetting();
+    res.set('Cache-Control', 'public, max-age=300');
+    return res.json(publicBrand(setting));
+  } catch (err) {
+    return sendError(res, err);
+  }
+});
 
 router.post('/auth/login', ...loginLimits, async (req, res) => {
   const email = normEmail(req.body && req.body.email);
@@ -325,6 +424,44 @@ router.post('/auth/token-info', ...tokenLimits, async (req, res) => {
     if (!r.valid) return res.json({ valid: false });
     return res.json({ valid: true, purpose: r.purpose, emailMasked: r.emailMasked });
   } catch (err) {
+    return sendError(res, err);
+  }
+});
+
+// The magic "set up your payment" link (paylink.js): the pay page posts the
+// token from its URL fragment here, gets a normal portal session back and
+// carries on to checkout. Expired / tampered / revoked links are a 401 with a
+// homeowner-readable message; the page then offers the login form.
+router.post('/auth/paylink', ...tokenLimits, async (req, res) => {
+  const token = req.body && req.body.token;
+  if (typeof token !== 'string' || !token.trim()) {
+    return res.status(400).json({ error: 'validation_failed', message: 'This payment link is incomplete. Please open it from your email again.', field: 'token' });
+  }
+  try {
+    const { user, contractId } = await paylink.verifyPayLink(token.trim());
+    const firsts = await recordLogin(user, { via: 'paylink' });
+    if (!firsts.includes(contractId)) {
+      await logContractEvent({
+        contract: contractId,
+        type: 'portal_login',
+        actor: 'homeowner',
+        actorName: user.email,
+        message: `${user.email} opened the payment link`,
+        meta: { via: 'paylink' },
+        mirror: false,
+      });
+    }
+    startPortalSession(res, user);
+    return res.json({ ok: true, email: user.email, name: user.name || '', next: `/portal/pay?contract=${encodeURIComponent(contractId)}` });
+  } catch (err) {
+    if (err && err.code === 'invalid_token') {
+      return res.status(401).json({
+        error: 'invalid_token',
+        message: err.message || 'This payment link is invalid or has expired.',
+        hint: 'Log in with your email and password to continue, or use "Forgot password" to get a new link.',
+        next: '/portal/login',
+      });
+    }
     return sendError(res, err);
   }
 });
@@ -420,11 +557,14 @@ router.get('/me', async (req, res) => {
     const user = req.portalUser;
     const [setting, contracts] = await Promise.all([loadSetting(), contractsFor(user)]);
     const owner = (setting && setting.owner) || {};
+    const brand = publicBrand(setting);
     return res.json({
       email: user.email,
       name: user.name,
       timezone: resolveScheduleTimezone(setting),
-      support: { name: owner.name || 'Genius Smart Home', email: owner.email || '', phone: owner.phone || '' },
+      // Support contact = the monitoring brand, falling back to the owner.
+      support: { name: brand.companyName, email: brand.email || owner.email || '', phone: brand.phone || owner.phone || '' },
+      brand,
       contracts: contracts.map(contractSummary),
     });
   } catch (err) {
@@ -435,13 +575,13 @@ router.get('/me', async (req, res) => {
 router.get('/contracts/:id', async (req, res) => {
   try {
     const c = await loadOwnedContract(req);
-    const [payments, documents, setting] = await Promise.all([
+    const setting = await loadSetting();
+    const [payments, documents] = await Promise.all([
       ContractPayment.find({ contract: c._id }).sort({ periodStart: -1, invoiceCreatedAt: -1 }).limit(120).lean(),
-      ContractDocument.find({ contract: c._id, kind: { $in: Object.keys(PORTAL_DOCUMENT_KINDS) } })
+      ContractDocument.find({ contract: c._id, kind: { $in: portalDocumentKinds(setting) } })
         .select('-data')
         .sort({ createdAt: -1 })
         .lean(),
-      loadSetting(),
     ]);
     // Newest of each kind only (an older envelope's copy stays admin-side).
     const seen = new Set();
@@ -519,13 +659,41 @@ router.get('/contracts/:id/checkout-status', async (req, res) => {
 router.get('/contracts/:id/documents/:kind', async (req, res) => {
   try {
     const kind = String(req.params.kind || '');
-    if (!isPortalDocumentKind(kind)) throw contractError('not_found', 'Not found');
+    // Unknown kinds are refused before any query; gated kinds check Settings
+    // only once the contract is known to be this homeowner's.
+    if (!Object.prototype.hasOwnProperty.call(PORTAL_DOCUMENT_KINDS, kind)) throw contractError('not_found', 'Not found');
     const c = await loadOwnedContract(req);
-    const ref = c.documents && c.documents[PORTAL_DOCUMENT_KINDS[kind].ref];
+    const setting = PORTAL_DOCUMENT_KINDS[kind].gate ? await loadSetting() : null;
+    if (!isPortalDocumentKind(kind, setting)) throw contractError('not_found', 'Not found');
+    const ref = documentRef(c, kind);
     const doc = ref
       ? await ContractDocument.findOne({ _id: ref, contract: c._id, kind }).lean()
       : await ContractDocument.findOne({ contract: c._id, kind }).sort({ createdAt: -1 }).lean();
     if (!doc || !doc.data) throw contractError('not_found', 'This document is not available yet');
+    if (kind === 'code_sheet') {
+      // A sheet printed before the codes were regenerated is withdrawn (the
+      // admin side deletes it; this is the belt to that suspender), and every
+      // time a person sees the codes it is audited — the homeowner included.
+      const alarm = c.alarm || {};
+      const madeAt = (alarm.documents && alarm.documents.codeSheetGeneratedAt) || doc.updatedAt || doc.createdAt;
+      if (alarm.codesGeneratedAt && madeAt && new Date(madeAt) < new Date(alarm.codesGeneratedAt)) {
+        throw contractError('not_found', 'This document is not available yet');
+      }
+      try {
+        const codes = require('../services/contracts/codes');
+        if (typeof codes.auditCodesViewed === 'function') {
+          await codes.auditCodesViewed(c, {
+            actor: 'homeowner',
+            actorName: req.portalUser.email,
+            via: 'portal',
+            version: alarm.codesVersion || 1,
+            meta: { documentId: String(doc._id) },
+          });
+        }
+      } catch (err) {
+        console.warn('[portal] code sheet view audit failed:', err.message);
+      }
+    }
     const buf = Buffer.isBuffer(doc.data) ? doc.data : Buffer.from(doc.data.buffer || doc.data);
     const filename = `${c.number}-${PORTAL_DOCUMENT_KINDS[kind].suffix}.pdf`.replace(/[^A-Za-z0-9._-]/g, '_');
     res.setHeader('Content-Type', 'application/pdf');
@@ -568,11 +736,13 @@ router.helpers = {
   sendError,
   ownsContract,
   isPortalDocumentKind,
+  portalDocumentKinds,
   PORTAL_DOCUMENT_KINDS,
   nextPathFor,
   contractSummary,
   publicContract,
   publicPayment,
+  publicBrand,
   looksLikeEmail,
 };
 

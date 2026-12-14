@@ -31,6 +31,54 @@ const { logContractEvent } = require('./eventLogger');
 // lazily so a cycle can never hand us a half-initialised export object.
 const emails = () => require('./emails');
 
+// Activation hook (design §4.6 / §4.9): the first time a contract goes active,
+// generate + email the welcome packet (services/contracts/contractDocuments,
+// another track's module) when Setting.alarm.sendWelcomePacketOnActivation is
+// on. Fire-and-forget and never throws: a missing module, a settings read
+// failure or a PDF error is a console warning, never a failed webhook.
+// Skipped without a live Mongo connection (there is nowhere to store the
+// packet; this also keeps the in-memory model tests out of mongoose's
+// 10 s buffering). Swappable through _hooks for tests.
+const hooks = {
+  onActivated: async (contractId, { actor = 'stripe', actorName = '' } = {}) => {
+    if (mongoose.connection.readyState !== 1) return { ok: false, skipped: 'no_db' };
+    const setting = await require('../../models/Setting').getSingleton();
+    if (setting && setting.alarm && setting.alarm.sendWelcomePacketOnActivation === false) return { ok: false, skipped: 'disabled' };
+    let docs;
+    try {
+      docs = require('./contractDocuments');
+    } catch (err) {
+      console.warn('[contracts] welcome packet not sent: contractDocuments module unavailable', err.message);
+      return { ok: false, skipped: 'not_available' };
+    }
+    if (typeof docs.sendWelcomePacket !== 'function') return { ok: false, skipped: 'not_available' };
+    return docs.sendWelcomePacket(String(contractId), { actor, actorName });
+  },
+};
+function fireActivated(contractId, opts) {
+  setImmediate(() => {
+    Promise.resolve()
+      .then(() => hooks.onActivated(contractId, opts))
+      .then((r) => {
+        if (r && r.error) console.warn('[contracts] welcome packet on activation failed', String(contractId), r.error);
+      })
+      .catch((err) => console.warn('[contracts] welcome packet on activation failed', String(contractId), err.message));
+  });
+}
+
+// A payment landed: the failed-payment reminder cadence starts over on the
+// next failure (workers/paymentReminderWorker). Fire-and-forget safe.
+async function resetFailedNotices(contractId) {
+  try {
+    await AlarmContract.updateOne(
+      { _id: contractId, 'reminders.failedNoticeCount': { $gt: 0 } },
+      { $set: { 'reminders.failedNoticeCount': 0, 'reminders.failedNoticeForFailureAt': null } }
+    );
+  } catch (err) {
+    console.warn('[contracts] could not reset the failed-payment reminder counter', String(contractId), err.message);
+  }
+}
+
 const SUBSCRIPTION_EXPAND = ['default_payment_method'];
 // A Checkout Session is reused while it has more than this left.
 const SESSION_REUSE_MARGIN_MS = 5 * 60 * 1000;
@@ -111,6 +159,7 @@ async function afterBillingWrite(contractId, { actor = 'stripe', actorName = '',
   const base = { contract: c, actor, actorName, fromStatus: r.from, toStatus: r.to };
   if (r.to === 'active' && !(await ContractEvent.exists({ contract: c._id, type: 'activated' }))) {
     await logContractEvent({ ...base, type: 'activated', message: 'Monitoring active: first payment received' });
+    fireActivated(c._id, { actor, actorName });
     return r;
   }
   if (r.to === 'canceled') {
@@ -270,7 +319,7 @@ async function createCheckoutForContract(contract, portalUser) {
     }
   }
 
-  const { prices, taxRateId } = await assertCatalog();
+  const { prices, taxRateId } = await assertCatalog({ package: c.package });
   const customerId = await ensureCustomer(s, c);
   const nowMs = Date.now();
   const params = buildCheckoutSessionParams({ contract: c, customerId, priceId: prices[c.package], taxRateId, nowMs });
@@ -689,6 +738,7 @@ async function applyInvoice(s, invoiceId, { actor = 'stripe', eventType = '', co
     await syncSubscription(await loadContract(c._id), await retrieveSubscription(s, subId), { actor });
   }
   if (eventType === 'invoice.paid' && payment.status === 'paid' && payment.amountPaidCents > 0) {
+    await resetFailedNotices(c._id);
     await sendReceiptForPayment(payment._id, { actor });
   }
   if (eventType === 'invoice.payment_failed' && payment.status === 'open') {
@@ -916,6 +966,7 @@ async function reconcileContract(contractOrId, { actor = 'stripe_reconciler' } =
       else continue;
       const change = await logPaymentChange(c, payment, prev, { actor });
       // A webhook we never got: send the email it would have sent, if recent.
+      if (change.becamePaid) await resetFailedNotices(c._id);
       if (change.becamePaid && payment.paidAt && now - new Date(payment.paidAt).getTime() < RECONCILE_EMAIL_WINDOW_MS) {
         await sendReceiptForPayment(payment._id, { actor });
       }
@@ -1344,6 +1395,7 @@ module.exports = {
   applyStripeEvent,
   reconcileContract,
   recomputeBillingAggregates,
+  afterBillingWrite,
   sendReceiptForPayment,
   // Stripe-track extras (reconciler, admin "Email failure notice", tests)
   sendFailureForPayment,
@@ -1354,7 +1406,9 @@ module.exports = {
   isAmountMismatch,
   computeAggregates,
   // internal steps, exported for the stubbed-client tests
-  _internal: { refundInvoice, invoiceIdForPaymentIntent, findContract },
+  _internal: { refundInvoice, invoiceIdForPaymentIntent, findContract, resetFailedNotices },
+  // activation hook seam (welcome packet); tests swap it
+  _hooks: hooks,
   getSubscriptionId,
   getPeriodEnd,
   getPeriodStart,

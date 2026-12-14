@@ -13,6 +13,7 @@ const env = require('../config/env');
 const { contractError, sendError, httpErrorFor } = require('../services/contracts/errors');
 const { assertCan, ACTION_GUARDS } = require('../services/contracts/status');
 const { logContractEvent } = require('../services/contracts/eventLogger');
+const { resolveScheduleTimezone, DEFAULT_TIMEZONE } = require('../services/sendWindow');
 const metrics = require('../services/contracts/metrics');
 const envelopeSync = require('../services/contracts/envelopeSync');
 const agreementPdf = require('../services/contracts/agreementPdf');
@@ -21,6 +22,9 @@ const billing = require('../services/contracts/billing');
 const stripeClient = require('../services/contracts/stripeClient');
 const portalTokens = require('../services/contracts/portalTokens');
 const emails = require('../services/contracts/emails');
+const codes = require('../services/contracts/codes');
+const alarmAccount = require('../services/contracts/alarmAccount');
+const contractDocuments = require('../services/contracts/contractDocuments');
 
 // Admin API for alarm monitoring contracts, mounted at /api/contracts AFTER
 // the requireAuth wall (req.user = admin claims; req.user.username for logs).
@@ -32,6 +36,24 @@ const emails = require('../services/contracts/emails');
 // /:id/set-package, /:id/resend-invite, /:id/send-reminder,
 // /:id/payment-link, /:id/purchasers/:index/contact, /:id/cancel, /:id/sync-stripe,
 // /:id/payments/:paymentId/email, GET /:id/documents/:kind.
+//
+// v2 (docs/alarm-monitoring-v2-design.md §4.7, track S2b): GET /candidate-lots
+// (lot picker: closed | appointment | all), PATCH /:id/alarm (system, users,
+// call list, installation), POST /:id/alarm/assign-account,
+// POST /:id/alarm/codes/generate, POST /:id/alarm/codes/reveal (audited),
+// POST /:id/documents/generate, GET /:id/documents/code-sheet.pdf and
+// welcome-packet.pdf (inline previews, ?store=1 keeps a copy),
+// POST /:id/send-welcome-packet, POST /:id/send-pay-link. Panel codes are
+// returned ONLY by the generate / reveal endpoints, never in detail() or lists;
+// every time a person sees them (reveal, code sheet preview, stored code sheet
+// download) a codes_viewed event is logged. A stored code sheet older than the
+// current codes is refused (and a regenerate withdraws it, see codes.saveCodes).
+// Pay-link answers carry the magic token only with an explicit, audited
+// { reveal: true }. The alarm actions have their own status guards
+// (ALARM_ACTION_GUARDS, merged into detail().actions): no account numbers or
+// welcome packets for dead / replaced / unsigned agreements.
+// Modules shipped by other tracks (templates, paylink) are required lazily:
+// while they are missing the routes answer 503 not_available.
 //
 // Every error goes through services/contracts/errors.sendError, which maps
 // err.code → HTTP status (CONTRACT_ERROR_HTTP, the same idea as
@@ -67,20 +89,53 @@ const DOCUMENT_ALIASES = {
   agreement_signed: 'agreement_signed',
 };
 const DOCUMENT_REF = { agreement_unsigned: 'unsigned', agreement_signed: 'signed', certificate: 'certificate' };
-const DOCUMENT_SUFFIX = { agreement_unsigned: 'unsigned', agreement_signed: 'signed', certificate: 'certificate' };
+const DOCUMENT_SUFFIX = {
+  agreement_unsigned: 'unsigned',
+  agreement_signed: 'signed',
+  certificate: 'certificate',
+  code_sheet: 'code-sheet',
+  welcome_packet: 'welcome-packet',
+};
+// v2 generated homeowner documents: stored copies are referenced from
+// alarm.documents.* (contractDocuments.storeGeneratedDocument).
+const ALARM_DOCUMENT_ALIASES = {
+  code_sheet: 'code_sheet',
+  'code-sheet': 'code_sheet',
+  welcome_packet: 'welcome_packet',
+  'welcome-packet': 'welcome_packet',
+};
+const ALARM_DOCUMENT_REF = { code_sheet: 'codeSheet', welcome_packet: 'welcomePacket' };
 
 const who = (req) => (req.user && req.user.username) || '';
 const str = (v, max = 200) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').trim().slice(0, max);
+// Own-key lookup for request-controlled keys ('constructor', 'toString' must not resolve).
+const own = (obj, key) => (typeof key === 'string' && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined);
 
 // Wrap a handler so every throw becomes a mapped JSON error.
 const handle = (fn) => async (req, res) => {
   try {
     await fn(req, res);
   } catch (err) {
-    if (!res.headersSent) sendError(res, err);
-    else res.destroy();
+    if (res.headersSent) return res.destroy();
+    // v2: a module another track ships (document templates, pay links) is not
+    // installed yet — a clear 503 rather than the generic upstream_error.
+    if (err && err.code === 'not_available') {
+      return res.status(503).json({ error: 'not_available', message: err.message || 'This feature is not available yet' });
+    }
+    return sendError(res, err);
   }
 };
+
+// Other tracks' optional modules: the page shows "setup needed" instead of a
+// dead button while one is missing.
+function moduleAvailable(name) {
+  try {
+    require.resolve(`../services/contracts/${name}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function loadContract(id) {
   if (!mongoose.isValidObjectId(id)) throw contractError('not_found', 'Contract not found');
@@ -178,6 +233,80 @@ function actionsFor(c) {
   return out;
 }
 
+// v2 alarm actions and their status guards (same idea as status.ACTION_GUARDS,
+// kept here until they move into the shared module). A dead (declined /
+// voided / cancelled) or replaced agreement gets no account number or codes
+// (that would burn the sequence for nothing); the welcome packet ("your
+// system is installed, connected and monitored") goes only to a signed
+// agreement that is paying or about to.
+const DEAD_STATUSES = ['declined', 'voided', 'canceled'];
+const liveContract = (c) => Boolean(c) && c.isCurrent !== false && !DEAD_STATUSES.includes(c.status);
+const ALARM_ACTION_GUARDS = Object.freeze({
+  assign_account: (c) => liveContract(c),
+  generate_codes: (c) => liveContract(c),
+  send_welcome_packet: (c) => Boolean(c) && ['awaiting_payment', 'active', 'past_due', 'unpaid'].includes(c.status),
+});
+
+function alarmActionsFor(c) {
+  const out = {};
+  for (const [name, guard] of Object.entries(ALARM_ACTION_GUARDS)) out[name] = Boolean(guard(c));
+  return out;
+}
+
+// Throws invalid_state (409) when the alarm action is not allowed right now.
+function assertAlarmCan(action, c) {
+  const guard = ALARM_ACTION_GUARDS[action];
+  if (!guard) throw new Error(`Unknown alarm action "${action}"`);
+  if (guard(c)) return;
+  const why = !c || c.isCurrent === false ? 'has been replaced' : `is ${String(c.status || 'draft').replace(/_/g, ' ')}`;
+  throw contractError('invalid_state', `Cannot ${action.replace(/_/g, ' ')}: this agreement ${why}`);
+}
+
+const toDate = (v) => {
+  if (!v) return null;
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
+/**
+ * A stored code sheet is stale when it was made before the current codes
+ * (alarm.documents.codeSheetGeneratedAt, else the row's own timestamp, is
+ * older than alarm.codesGeneratedAt). Pure; exported for tests.
+ */
+function codeSheetIsStale(doc, contract) {
+  const a = (contract && contract.alarm) || {};
+  const codesAt = toDate(a.codesGeneratedAt);
+  if (!doc || !codesAt) return false;
+  const madeAt = toDate((a.documents && a.documents.codeSheetGeneratedAt) || doc.updatedAt || doc.createdAt);
+  return Boolean(madeAt) && madeAt < codesAt;
+}
+
+/**
+ * Alarm bookkeeping flags for the detail payload (pure; exported for tests):
+ *  - codesSet: codes exist (version > 0)
+ *  - codesStale: the PIN holders (alarm.users) were edited after the codes
+ *    were drawn — the PINs no longer match the people; regenerate
+ *  - codeSheetStale: the stored code sheet predates the current codes
+ * `events` are the contract's ContractEvents (newest first, as detail loads
+ * them): a system_updated event whose meta.fields includes 'users' after
+ * codesGeneratedAt marks the codes stale.
+ */
+function alarmFlags(contract, documents = [], events = []) {
+  const a = (contract && contract.alarm) || {};
+  const codesSet = Boolean(a.codesVersion > 0);
+  const codesAt = toDate(a.codesGeneratedAt);
+  const sheet = (documents || []).find((d) => d && d.kind === 'code_sheet') || null;
+  const codesStale =
+    codesSet &&
+    Boolean(codesAt) &&
+    (events || []).some((e) => {
+      if (!e || e.type !== 'system_updated' || !e.meta || !Array.isArray(e.meta.fields) || !e.meta.fields.includes('users')) return false;
+      const at = toDate(e.createdAt);
+      return Boolean(at) && at > codesAt;
+    });
+  return { codesSet, codesStale, codeSheetStale: Boolean(sheet && codeSheetIsStale(sheet, contract)) };
+}
+
 function portalUserView(u, now) {
   return {
     _id: u._id,
@@ -225,7 +354,7 @@ async function detail(id) {
     documents,
     portalUsers: portalUsers.map((u) => portalUserView(u, now)),
     history,
-    actions: actionsFor(contract),
+    actions: { ...actionsFor(contract), ...alarmActionsFor(contract) },
     nextChargeAt: metrics.nextChargeFor(contract),
     monthsActive: metrics.monthsActiveFor(contract, now),
     links: {
@@ -244,13 +373,28 @@ async function detail(id) {
       paymentRemindersEnabled: alarm.paymentRemindersEnabled !== false,
       autoSendInvoices: alarm.autoSendInvoices !== false,
       sendFailedPaymentEmails: alarm.sendFailedPaymentEmails !== false,
+      // v2
+      requireClosedLot: Boolean(alarm.requireClosedLot),
+      payLinkOnSign: alarm.payLinkOnSign !== false,
+      sendWelcomePacketOnActivation: alarm.sendWelcomePacketOnActivation !== false,
+      codeSheetInPortal: Boolean(alarm.codeSheetInPortal),
     },
+    // v2: alarm account bookkeeping for the Alarm account card. The codes
+    // themselves are NEVER here (POST /:id/alarm/codes/reveal, audited).
+    // codesSet / codesStale (PIN holders edited after the draw) /
+    // codeSheetStale (stored sheet older than the codes).
+    ...alarmFlags(contract, documents, events),
+    generatedDocuments: {
+      codeSheet: documents.find((d) => d.kind === 'code_sheet') || null,
+      welcomePacket: documents.find((d) => d.kind === 'welcome_packet') || null,
+    },
+    modules: { templates: moduleAvailable('templates'), paylink: moduleAvailable('paylink') },
   };
 }
 
 // Map a non-ok email result ({ok:false, skipped|error}) to a thrown error.
 function emailResultError(r) {
-  if (r.skipped === 'smtp_not_configured') return contractError('not_configured', 'SMTP is not configured');
+  if (r.skipped === 'smtp_not_configured') return contractError('not_configured', 'No email provider is configured (SMTP or Resend)');
   if (r.skipped === 'not_implemented') return contractError('not_implemented', 'Contract emails are not available yet');
   if (r.skipped === 'no_recipient') return contractError('no_signer_email', 'The primary purchaser has no email address');
   if (r.skipped === 'disabled') return contractError('invalid_state', 'This email is turned off');
@@ -299,6 +443,79 @@ router.get(
 );
 
 // ---------------------------------------------------------------------------
+// v2: lot picker for new contracts (before /:id)
+// ---------------------------------------------------------------------------
+
+const CANDIDATE_FILTERS = ['closed', 'appointment', 'all'];
+const CANDIDATE_LIMIT = { def: 100, max: 300 };
+const escapeRegex = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * GET /candidate-lots query → { filter, q, limit, mongo } (pure; exported for
+ * tests). Unknown filter → 'closed'; q must be a string (≤ 100, regex-escaped,
+ * case-insensitive over lot, address and buyers); limit clamped to 1–300.
+ */
+function buildCandidateLotQuery(query = {}) {
+  const qry = query && typeof query === 'object' ? query : {};
+  const filter = CANDIDATE_FILTERS.includes(qry.filter) ? qry.filter : 'closed';
+  const q = typeof qry.q === 'string' ? str(qry.q, 100) : '';
+  const limit = Math.min(Math.max(Number.parseInt(qry.limit, 10) || CANDIDATE_LIMIT.def, 1), CANDIDATE_LIMIT.max);
+  const mongo = { 'buyers.0': { $exists: true } };
+  if (filter === 'closed') mongo['closing.closed'] = true;
+  else if (filter === 'appointment') {
+    mongo.$or = [{ status: { $in: ['scheduled', 'completed'] } }, { calendlyEventUri: { $nin: ['', null] } }];
+  }
+  if (q) {
+    const r = new RegExp(escapeRegex(q), 'i');
+    mongo.$and = [{ $or: [{ lotNumber: r }, { address: r }, { 'buyers.name': r }, { 'buyers.email': r }, { 'buyers.phone': r }] }];
+  }
+  return { filter, q, limit, mongo };
+}
+
+// Lots a contract can start from (at least one buyer). filter: closed
+// (closing.closed) | appointment (scheduled / completed, or a Calendly event)
+// | all; q searches lot, address and buyers. Each row carries the lot's
+// current contract (number, status) so the picker can grey it out, and the
+// answer repeats Setting.alarm.requireClosedLot for the hint text.
+router.get(
+  '/candidate-lots',
+  handle(async (req, res) => {
+    const { filter, limit, mongo } = buildCandidateLotQuery(req.query || {});
+    const setting = await Setting.getSingleton();
+    const requireClosedLot = Boolean(setting.alarm && setting.alarm.requireClosedLot);
+    const lots = await Lot.find(mongo)
+      .select('lotNumber address model buyers closing calendlyEvent.startTime calendlyEventUri status project updatedAt')
+      .populate('project', 'name marketingName')
+      .sort({ updatedAt: -1 })
+      .limit(limit)
+      .lean();
+    const contracts = lots.length
+      ? await AlarmContract.find({ lot: { $in: lots.map((l) => l._id) }, isCurrent: true })
+          .select('lot number status needsAttention')
+          .lean()
+      : [];
+    const byLot = new Map(contracts.map((c) => [String(c.lot), c]));
+    const items = lots.map((l) => {
+      const p = l.project && l.project._id ? l.project : { _id: l.project || null, name: '' };
+      const c = byLot.get(String(l._id));
+      return {
+        _id: l._id,
+        lotNumber: l.lotNumber || '',
+        address: l.address || '',
+        model: l.model || '',
+        project: { _id: p._id, name: p.name || '', marketingName: p.marketingName || '' },
+        buyers: (l.buyers || []).map((b) => ({ role: b.role, name: b.name || '', email: b.email || '', phone: b.phone || '' })),
+        closing: { closed: Boolean(l.closing && l.closing.closed), closingDate: (l.closing && l.closing.closingDate) || null },
+        calendlyEvent: { startTime: (l.calendlyEvent && l.calendlyEvent.startTime) || null },
+        status: l.status || 'pending',
+        contract: c ? { _id: c._id, number: c.number, status: c.status, needsAttention: c.needsAttention || '' } : null,
+      };
+    });
+    res.json({ items, filter, requireClosedLot });
+  })
+);
+
+// ---------------------------------------------------------------------------
 // Create / read / edit / delete
 // ---------------------------------------------------------------------------
 
@@ -309,16 +526,19 @@ router.post(
     if (!mongoose.isValidObjectId(body.lotId)) throw contractError('validation_failed', 'Choose a lot', { field: 'lotId' });
     const lot = await Lot.findById(body.lotId).populate('project', 'name marketingName');
     if (!lot) throw contractError('not_found', 'Lot not found');
-    if (!lot.closing || !lot.closing.closed) {
-      throw contractError('lot_not_closed', 'Mark the lot closed before preparing its monitoring agreement');
+    const setting = await Setting.getSingleton();
+    const alarm = setting.alarm || {};
+    // v2: a closed lot is only a prerequisite when Settings say so
+    // (requireClosedLot, default off) — a lot with a booked appointment can
+    // start its agreement. Buyers are still required (cleanPurchasers).
+    if (alarm.requireClosedLot && !(lot.closing && lot.closing.closed)) {
+      throw contractError('lot_not_closed', 'Mark the lot closed before preparing its monitoring agreement (Monitoring settings require it)');
     }
     const existing = await AlarmContract.findOne({ lot: lot._id, isCurrent: true }).select('number status').lean();
     if (existing) {
       throw contractError('contract_exists', `This lot already has contract ${existing.number} (${existing.status.replace(/_/g, ' ')})`);
     }
 
-    const setting = await Setting.getSingleton();
-    const alarm = setting.alarm || {};
     const signingMode = cleanSigningMode(body.signingMode, alarm.defaultSigningMode || 'remote');
     // Purchasers default to the lot's buyers (the dialog prefills them too).
     const rawPurchasers = Array.isArray(body.purchasers) && body.purchasers.length ? body.purchasers : (lot.buyers || []).map((b) => b.toObject());
@@ -750,23 +970,421 @@ router.post(
   })
 );
 
+// ---------------------------------------------------------------------------
+// v2: alarm account, panel codes, generated documents, pay link
+// (registered BEFORE GET /:id/documents/:kind so the .pdf paths match first)
+// ---------------------------------------------------------------------------
+
+const INSTALLATION_STATUSES = ['pending', 'scheduled', 'installed'];
+const ALARM_SYSTEM_FIELDS = ['panelModel', 'keypads', 'sensors', 'connection', 'appName'];
+const MAX_ALARM_USERS = 6;
+const MAX_CALL_LIST = 8;
+// Multi-line text (notes): trimmed, capped, newlines kept.
+const text = (v, max) => String(v == null ? '' : v).trim().slice(0, max);
+
+// "2026-12-13" for `date` in the business timezone: an installer marking the
+// system installed at 21:00 Toronto time on the 13th must not get the 14th
+// (the UTC calendar day).
+function dayKeyIn(date, timeZone = DEFAULT_TIMEZONE) {
+  const d = date instanceof Date ? date : new Date(date);
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+  } catch {
+    return d.toISOString().slice(0, 10);
+  }
+}
+
+// Stored PIN holder → the comparable shape cleanAlarmInput produces.
+const normalizeUser = (u) => ({
+  name: String((u && u.name) || '').trim(),
+  type: u && u.type === 'main' ? 'main' : 'user',
+  purchaserIndex: u && Number.isInteger(u.purchaserIndex) ? u.purchaserIndex : null,
+});
+const sameUsers = (a, b) =>
+  a.length === b.length && a.every((u, i) => u.name === b[i].name && u.type === b[i].type && u.purchaserIndex === b[i].purchaserIndex);
+
+/**
+ * PATCH /:id/alarm body → { set, changes, becameInstalled } (pure; exported
+ * for tests). Only keys present in `body` are touched; every text field must
+ * be a string (objects, arrays, numbers and booleans are rejected, never
+ * coerced). Limits: system fields ≤ 120, notes ≤ 2000, users ≤ 6 (name ≤ 80,
+ * type main|user, exactly one main, purchaserIndex an integer 0–2), callList
+ * ≤ 8 (name ≤ 80 + phone ≤ 40 required, relationship ≤ 80), installationStatus
+ * enum, installedOn a YYYY-MM-DD string (date-only), installedBy ≤ 80. A
+ * `users` list identical to the stored one is not a change (so the codes'
+ * staleness flag only reacts to real edits). Flipping the status to installed
+ * without a date stamps today — in `timezone` (Settings schedule timezone).
+ * @throws validation_failed (with `field`)
+ */
+function cleanAlarmInput(body, current = {}, { today = new Date(), timezone = DEFAULT_TIMEZONE } = {}) {
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const cur = (current && current.alarm) || {};
+  const set = {};
+  const changes = [];
+  const bad = (msg, field) => contractError('validation_failed', msg, { field });
+  const limited = (v, max, label, field, { multiline = false, required = false } = {}) => {
+    if (v != null && typeof v !== 'string') throw bad(`${label} must be text`, field);
+    const out = multiline ? text(v, max + 1) : str(v, max + 1);
+    if (required && !out) throw bad(`${label} is required`, field);
+    if (out.length > max) throw bad(`${label} is longer than ${max} characters`, field);
+    return out;
+  };
+
+  if ('system' in b) {
+    const sys = b.system;
+    if (!sys || typeof sys !== 'object' || Array.isArray(sys)) throw bad('System details must be an object', 'system');
+    for (const k of ALARM_SYSTEM_FIELDS) {
+      if (k in sys) set[`alarm.system.${k}`] = limited(sys[k], 120, `System ${k}`, `system.${k}`);
+    }
+    if ('notes' in sys) set['alarm.system.notes'] = limited(sys.notes, 2000, 'System notes', 'system.notes', { multiline: true });
+    changes.push('system details');
+  }
+
+  if ('users' in b) {
+    if (!Array.isArray(b.users)) throw bad('Panel users must be a list', 'users');
+    if (b.users.length > MAX_ALARM_USERS) throw bad(`At most ${MAX_ALARM_USERS} panel users`, 'users');
+    const users = b.users.map((u, i) => {
+      if (!u || typeof u !== 'object') throw bad(`User ${i + 1} is invalid`, `users.${i}`);
+      const name = limited(u.name, 80, `User ${i + 1}'s name`, `users.${i}.name`, { required: true });
+      const type = u.type == null || u.type === '' ? 'user' : u.type;
+      if (!codes.USER_TYPES.includes(type)) throw bad(`User ${i + 1}: type must be main or user`, `users.${i}.type`);
+      const raw = u.purchaserIndex;
+      let purchaserIndex = null;
+      if (raw != null && raw !== '') {
+        // An integer, or a string of digits; true/1.5/'1e1'/{} are rejected.
+        const ok = (typeof raw === 'number' && Number.isInteger(raw)) || (typeof raw === 'string' && /^\d{1,2}$/.test(raw));
+        purchaserIndex = ok ? Number(raw) : -1;
+        if (!(purchaserIndex >= 0 && purchaserIndex < PURCHASER_ROLES.length)) {
+          throw bad(`User ${i + 1}: purchaserIndex must be 0–${PURCHASER_ROLES.length - 1}`, `users.${i}.purchaserIndex`);
+        }
+      }
+      return { name, type, purchaserIndex };
+    });
+    if (users.length && users.filter((u) => u.type === 'main').length !== 1) throw bad('Choose exactly one main user', 'users');
+    if (!sameUsers(users, (Array.isArray(cur.users) ? cur.users : []).map(normalizeUser))) {
+      set['alarm.users'] = users;
+      changes.push('panel users');
+    }
+  }
+
+  if ('callList' in b) {
+    if (!Array.isArray(b.callList)) throw bad('The call list must be a list', 'callList');
+    if (b.callList.length > MAX_CALL_LIST) throw bad(`At most ${MAX_CALL_LIST} people on the call list`, 'callList');
+    set['alarm.callList'] = b.callList.map((e, i) => {
+      if (!e || typeof e !== 'object') throw bad(`Call list entry ${i + 1} is invalid`, `callList.${i}`);
+      return {
+        name: limited(e.name, 80, `Call list entry ${i + 1}: name`, `callList.${i}.name`, { required: true }),
+        relationship: limited(e.relationship, 80, `Call list entry ${i + 1}: relationship`, `callList.${i}.relationship`),
+        phone: limited(e.phone, 40, `Call list entry ${i + 1}: phone`, `callList.${i}.phone`, { required: true }),
+      };
+    });
+    changes.push('call list');
+  }
+
+  let becameInstalled = false;
+  if ('installationStatus' in b) {
+    const st = b.installationStatus;
+    if (!INSTALLATION_STATUSES.includes(st)) throw bad('Installation status must be pending, scheduled or installed', 'installationStatus');
+    set['alarm.installationStatus'] = st;
+    if (st !== (cur.installationStatus || 'pending')) changes.push(`installation ${st}`);
+    if (st === 'installed' && cur.installationStatus !== 'installed') {
+      becameInstalled = true;
+      if (!('installedOn' in b) && !cur.installedOn) set['alarm.installedOn'] = metrics.parseDateOnly(dayKeyIn(today, timezone));
+    }
+  }
+  if ('installedOn' in b) {
+    if (b.installedOn != null && typeof b.installedOn !== 'string') throw bad('Installed-on date must be a YYYY-MM-DD string', 'installedOn');
+    const d = metrics.parseDateOnly(b.installedOn);
+    if (d === undefined) throw bad('Installed-on date is invalid', 'installedOn');
+    set['alarm.installedOn'] = d;
+    changes.push('installation date');
+  }
+  if ('installedBy' in b) {
+    set['alarm.installedBy'] = limited(b.installedBy, 80, 'Installer', 'installedBy');
+    changes.push('installer');
+  }
+  if ('installNotes' in b) {
+    set['alarm.installNotes'] = limited(b.installNotes, 2000, 'Installation notes', 'installNotes', { multiline: true });
+    changes.push('installation notes');
+  }
+  return { set, changes, becameInstalled };
+}
+
+// System details, PIN holders, emergency call list, installation. Any status.
+router.patch(
+  '/:id/alarm',
+  handle(async (req, res) => {
+    const c = await loadContract(req.params.id);
+    const setting = await Setting.getSingleton();
+    const { set, changes, becameInstalled } = cleanAlarmInput(req.body, c, { timezone: resolveScheduleTimezone(setting) });
+    if (!Object.keys(set).length) return res.json(await detail(c._id));
+    await AlarmContract.updateOne({ _id: c._id }, { $set: set }, { runValidators: true });
+    await logContractEvent({
+      contract: c,
+      type: 'system_updated',
+      actor: 'user',
+      actorName: who(req),
+      message: `Alarm account updated: ${changes.join(', ')}`,
+      meta: { fields: Object.keys(set).map((k) => k.replace(/^alarm\./, '')) },
+    });
+    if (becameInstalled) {
+      // Now that the system IS installed, a blank installer takes the
+      // Settings default (install.installerName); staff values are kept.
+      await alarmAccount.ensureAlarmDefaults(c._id, setting).catch((err) => console.warn('[contracts] install defaults not filled', err.message));
+      const fresh = await AlarmContract.findById(c._id).select('alarm.installedOn alarm.installedBy').lean();
+      const a = (fresh && fresh.alarm) || {};
+      const on = contractDocuments.fmtDateOnly(a.installedOn);
+      await logContractEvent({
+        contract: c,
+        type: 'installed',
+        actor: 'user',
+        actorName: who(req),
+        message: `System installed${on ? ` on ${on}` : ''}${a.installedBy ? ` by ${a.installedBy}` : ''}`,
+        meta: { installedOn: a.installedOn || null, installedBy: a.installedBy || '' },
+        mirror: true,
+      });
+    }
+    res.json(await detail(c._id));
+  })
+);
+
+// Idempotent: a contract that already has a number keeps it (assigned:false).
+// Refused for dead / replaced agreements (the sequence is never burnt for them).
+router.post(
+  '/:id/alarm/assign-account',
+  handle(async (req, res) => {
+    const c = await loadContract(req.params.id);
+    assertAlarmCan('assign_account', c);
+    const account = await alarmAccount.assignAccountNumber(c._id, { actor: 'user', actorName: who(req) });
+    res.json({ account, ...(await detail(c._id)) });
+  })
+);
+
+// Generate (or, with { regenerate: true }, replace) the panel codes
+// (codes.generateAndSave: the regenerate gate, the PIN holders, the stale
+// code sheet withdrawn). The values are returned ONCE here; afterwards only
+// the audited reveal shows them.
+router.post(
+  '/:id/alarm/codes/generate',
+  handle(async (req, res) => {
+    const c = await loadContract(req.params.id);
+    assertAlarmCan('generate_codes', c);
+    const regenerate = Boolean(req.body && req.body.regenerate === true);
+    const { codes: generated, version } = await codes.generateAndSave(c._id, { regenerate, actor: 'user', actorName: who(req) });
+    res.json({
+      codes: { passcode: generated.passcode, duressPhrase: generated.duressPhrase, duressPin: generated.duressPin, pins: generated.pins },
+      version,
+      ...(await detail(c._id)),
+    });
+  })
+);
+
+// Audited (codes_viewed { version, via: 'reveal' } + alarm.codesViewedAt/By).
+router.post(
+  '/:id/alarm/codes/reveal',
+  handle(async (req, res) => {
+    const c = await loadContract(req.params.id);
+    const r = await codes.revealCodes(c._id, { actor: 'user', actorName: who(req), via: 'reveal' });
+    res.json({
+      codes: { passcode: r.passcode, duressPhrase: r.duressPhrase, duressPin: r.duressPin, pins: r.pins },
+      version: r.version,
+      generatedAt: r.generatedAt,
+    });
+  })
+);
+
+// 'both' renders the welcome packet FIRST (it needs no codes), then the code
+// sheet, so a contract without codes yet still gets its packet.
+const GENERATE_ORDER = ['welcome_packet', 'code_sheet'];
+
+/** body.kind → the kinds to render, in order, or null when invalid (pure; exported for tests). */
+function generateKindsFor(kind) {
+  if (kind === 'both') return GENERATE_ORDER.slice();
+  return own(contractDocuments.GENERATED_KINDS, kind) ? [kind] : null;
+}
+
+// { kind: 'code_sheet' | 'welcome_packet' | 'both', store: true } → renders
+// (and stores unless store === false) → { generated: [...] } + detail. For
+// 'both' each kind is reported on its own ({ kind, ok, stored, documentId,
+// size } or { kind, ok:false, error, message }) and the answer is 200 as long
+// as one of them worked; a single kind keeps its error status.
+router.post(
+  '/:id/documents/generate',
+  handle(async (req, res) => {
+    const c = await loadContract(req.params.id);
+    const body = req.body || {};
+    const kinds = generateKindsFor(body.kind);
+    if (!kinds) throw contractError('validation_failed', 'kind must be code_sheet, welcome_packet or both', { field: 'kind' });
+    const store = body.store !== false;
+    const generated = [];
+    let firstError = null;
+    for (const kind of kinds) {
+      try {
+        const r = await contractDocuments.generateDocument(c._id, kind, { actor: 'user', actorName: who(req), store });
+        generated.push({ kind, ok: true, stored: Boolean(r.document), documentId: r.document ? String(r.document._id) : null, size: r.buffer.length });
+      } catch (err) {
+        if (kinds.length === 1) throw err;
+        const { status, body: eb } = httpErrorFor(err);
+        if (status >= 500) console.error('[contracts]', eb.error, err && err.message);
+        generated.push({ kind, ok: false, error: eb.error, message: eb.message });
+        firstError = firstError || err;
+      }
+    }
+    if (firstError && !generated.some((g) => g.ok)) throw firstError;
+    res.json({ generated, ...(await detail(c._id)) });
+  })
+);
+
+function sendPdfInline(res, pdf, filename) {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Length', pdf.length);
+  res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.end(pdf);
+}
+
+// Fresh renders for the browser (nothing stored unless ?store=1).
+function previewRoute(kind) {
+  const spec = contractDocuments.GENERATED_KINDS[kind];
+  return handle(async (req, res) => {
+    const c = await loadContract(req.params.id);
+    const store = req.query.store === '1' || req.query.store === 'true';
+    const actor = { actor: 'user', actorName: who(req) };
+    const pdf = store
+      ? (await contractDocuments.generateDocument(c._id, kind, { ...actor, store: true })).buffer
+      : await (kind === 'code_sheet' ? contractDocuments.renderCodeSheet(c._id, actor) : contractDocuments.renderWelcomePacket(c._id, actor));
+    sendPdfInline(res, pdf, `${c.number}-${spec.suffix}.pdf`);
+  });
+}
+router.get('/:id/documents/code-sheet.pdf', previewRoute('code_sheet'));
+router.get('/:id/documents/welcome-packet.pdf', previewRoute('welcome_packet'));
+
+// Email the welcome packet now (staff asked: ignores the once-only claim).
+// Signed agreements only (awaiting payment or billing): never a draft, a
+// voided or a cancelled one.
+router.post(
+  '/:id/send-welcome-packet',
+  handle(async (req, res) => {
+    const c = await loadContract(req.params.id);
+    assertAlarmCan('send_welcome_packet', c);
+    const r = await contractDocuments.sendWelcomePacket(c._id, { actor: 'user', actorName: who(req), force: true });
+    if (!r.ok) {
+      if (r.skipped === 'not_available') {
+        throw contractError('not_available', 'The welcome packet email is not available yet (document templates are not installed)', { status: 503 });
+      }
+      if (r.error === 'not_found') throw contractError('not_found', 'Contract not found');
+      throw emailResultError(r);
+    }
+    res.json({ sent: true, messageId: r.messageId || '', ...(await detail(c._id)) });
+  })
+);
+
+// A pay link without its magic token (the '#t=…' fragment): what the admin
+// answer carries by default. The token logs the homeowner in without a
+// password, so staff only get it on an explicit, audited { reveal: true }.
+const stripLinkToken = (url) => String(url || '').split('#')[0];
+
+// Magic "set up your payment" link(s), emailed to the signers (S3 paylink).
+// Answer: { urls: [{ email, url }], sent, revealed } + detail; `url` is the
+// password-protected pay page unless body.reveal === true (phone support:
+// logged as admin_action { revealed: true }).
+router.post(
+  '/:id/send-pay-link',
+  handle(async (req, res) => {
+    const c = await loadContract(req.params.id);
+    assertCan('payment_link', c);
+    const reveal = Boolean(req.body && req.body.reveal === true);
+    let paylink;
+    try {
+      paylink = require('../services/contracts/paylink');
+    } catch (err) {
+      if (err && err.code === 'MODULE_NOT_FOUND' && /paylink/.test(String(err.message))) {
+        throw contractError('not_available', 'Pay links are not available yet', { status: 503 });
+      }
+      throw err;
+    }
+    if (typeof paylink.issuePayLinksForContract !== 'function') throw contractError('not_available', 'Pay links are not available yet', { status: 503 });
+    const r = await paylink.issuePayLinksForContract(c._id, { actor: 'user', actorName: who(req), send: true });
+    if (r && r.skipped === 'no_recipient') throw contractError('no_signer_email', 'No purchaser has an email address to send the payment link to');
+    if (r && r.skipped === 'not_awaiting_payment') throw contractError('invalid_state', 'This contract is not awaiting its first payment');
+    if (r && r.skipped === 'package_missing') throw contractError('package_missing', 'Choose a package before sending the payment link');
+    if (r && r.skipped) throw contractError('invalid_state', `The payment link could not be sent (${String(r.skipped).replace(/_/g, ' ')})`);
+    // Links are minted even when the email cannot go out (no provider yet, SMTP
+    // down): the staff member can still copy them, so answer 200 with a warning
+    // instead of hiding the links behind a 502.
+    const failed = (r && Array.isArray(r.results) ? r.results : []).filter((x) => x && x.error);
+    const warning =
+      r && r.sent === 0 && failed.length
+        ? /not_configured/.test(failed[0].error)
+          ? 'No email provider is configured (SMTP or Resend): the link was created but not emailed'
+          : `The payment link email failed: ${failed[0].error}`
+        : failed.length
+          ? `${failed.length} of ${r.results.length} emails failed: ${failed[0].error}`
+          : '';
+    const urls = ((r && r.urls) || []).map((u) => ({ email: (u && u.email) || '', url: reveal ? (u && u.url) || '' : stripLinkToken(u && u.url) }));
+    if (reveal && urls.length) {
+      await logContractEvent({
+        contract: c,
+        type: 'admin_action',
+        actor: 'user',
+        actorName: who(req),
+        message: `Pay link${urls.length === 1 ? '' : 's'} shown to staff for phone support`,
+        meta: { revealed: true, count: urls.length },
+      });
+    }
+    res.json({ urls, sent: (r && r.sent) || 0, revealed: reveal, ...(warning ? { warning } : {}), ...(await detail(c._id)) });
+  })
+);
+
+/**
+ * The :kind param of GET /:id/documents/:kind → { kind, ref } for a named
+ * kind (ref = the ContractDocument id the contract points at, or null → newest
+ * row of the kind), { id } for a document id, null for anything else (pure;
+ * exported for tests).
+ */
+function resolveStoredDocumentRef(c, param) {
+  const kind = own(DOCUMENT_ALIASES, param) || own(ALARM_DOCUMENT_ALIASES, param) || null;
+  if (kind) {
+    const ref = ALARM_DOCUMENT_REF[kind]
+      ? c && c.alarm && c.alarm.documents && c.alarm.documents[ALARM_DOCUMENT_REF[kind]]
+      : c && c.documents && c.documents[DOCUMENT_REF[kind]];
+    return { kind, ref: ref || null, id: null };
+  }
+  if (typeof param === 'string' && mongoose.isValidObjectId(param)) return { kind: null, ref: null, id: param };
+  return null;
+}
+
 // Stream a stored document: unsigned | signed | certificate (or the full
-// kind names), or a document id for 'other' uploads. Never cached.
+// kind names), code_sheet | welcome_packet (v2 generated copies), or a
+// document id for 'other' uploads. Never cached. A code sheet is a reveal of
+// the panel codes: audited (codes_viewed via 'download') and refused when it
+// predates the current codes.
 router.get(
   '/:id/documents/:kind',
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
-    const param = req.params.kind;
+    const target = resolveStoredDocumentRef(c, req.params.kind);
     let doc = null;
-    const kind = DOCUMENT_ALIASES[param];
-    if (kind) {
-      const ref = c.documents && c.documents[DOCUMENT_REF[kind]];
-      if (ref) doc = await ContractDocument.findOne({ _id: ref, contract: c._id }).lean();
-      if (!doc) doc = await ContractDocument.findOne({ contract: c._id, kind }).sort({ createdAt: -1 }).lean();
-    } else if (mongoose.isValidObjectId(param)) {
-      doc = await ContractDocument.findOne({ _id: param, contract: c._id }).lean();
+    if (target && target.kind) {
+      if (target.ref) doc = await ContractDocument.findOne({ _id: target.ref, contract: c._id }).lean();
+      if (!doc) doc = await ContractDocument.findOne({ contract: c._id, kind: target.kind }).sort({ createdAt: -1 }).lean();
+    } else if (target && target.id) {
+      doc = await ContractDocument.findOne({ _id: target.id, contract: c._id }).lean();
     }
     if (!doc || !doc.data) throw contractError('not_found', 'Document not found');
+    if (doc.kind === 'code_sheet') {
+      if (codeSheetIsStale(doc, c)) {
+        throw contractError('invalid_state', 'The stored code sheet predates the current panel codes; generate a new one');
+      }
+      await codes.auditCodesViewed(c, {
+        actor: 'user',
+        actorName: who(req),
+        via: 'download',
+        version: (c.alarm && c.alarm.codesVersion) || 1,
+        meta: { documentId: String(doc._id) },
+      });
+    }
     const data = Buffer.isBuffer(doc.data) ? doc.data : Buffer.from(doc.data.buffer || doc.data);
     const filename =
       doc.kind === 'other'
@@ -949,3 +1567,21 @@ module.exports = router;
 module.exports.cleanPurchasers = cleanPurchasers;
 module.exports.cleanProperty = cleanProperty;
 module.exports.purchasersToBuyers = purchasersToBuyers;
+module.exports.cleanAlarmInput = cleanAlarmInput;
+module.exports.dayKeyIn = dayKeyIn;
+module.exports.buildCandidateLotQuery = buildCandidateLotQuery;
+module.exports.resolveStoredDocumentRef = resolveStoredDocumentRef;
+module.exports.generateKindsFor = generateKindsFor;
+module.exports.codeSheetIsStale = codeSheetIsStale;
+module.exports.alarmFlags = alarmFlags;
+module.exports.alarmActionsFor = alarmActionsFor;
+module.exports.assertAlarmCan = assertAlarmCan;
+module.exports.stripLinkToken = stripLinkToken;
+module.exports.sendPdfInline = sendPdfInline;
+// NOT `module.exports.handle`: that is Express Router's own dispatch method and
+// overwriting it swallows every request into this router.
+module.exports.wrapRoute = handle;
+module.exports.ALARM_ACTION_GUARDS = ALARM_ACTION_GUARDS;
+module.exports.GENERATE_ORDER = GENERATE_ORDER;
+module.exports.CANDIDATE_FILTERS = CANDIDATE_FILTERS;
+module.exports.INSTALLATION_STATUSES = INSTALLATION_STATUSES;

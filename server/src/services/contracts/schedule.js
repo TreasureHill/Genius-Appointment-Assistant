@@ -92,13 +92,76 @@ function cardExpiresBefore({ expMonth, expYear } = {}, date) {
 }
 
 /**
- * One-time "set up your payment" nudge: due `days` days after signing while
- * the contract is still awaiting payment, and not sent before.
+ * "Set up your payment" nudges while a signed contract is still awaiting
+ * payment. Two modes, one function:
+ *  - legacy (no repeatDays / maxNudges): one nudge, `days` days after signing,
+ *    never repeated (nudgeSentAt set → false)
+ *  - cadence (Setting.alarm.paymentSetupNudgeDays / ...RepeatDays /
+ *    maxPaymentSetupNudges): the first nudge `firstDays` after signing, then
+ *    one every `repeatDays` after the previous one, at most `maxNudges` in
+ *    total. A pre-cadence contract that was nudged once (nudgeSentAt set,
+ *    nudgeCount 0) counts as having had one.
+ * @param {{signedAt: Date|string, now?: Date, nudgeSentAt?: Date|string|null, nudgeCount?: number,
+ *   days?: number, firstDays?: number, repeatDays?: number, maxNudges?: number}} a
  * @returns {boolean}
  */
-function isNudgeDue({ signedAt, now = new Date(), nudgeSentAt = null, days = 3 }) {
-  if (nudgeSentAt || !signedAt) return false;
-  return toDate(now).getTime() - toDate(signedAt).getTime() >= days * MS_DAY;
+function isNudgeDue({ signedAt, now = new Date(), nudgeSentAt = null, nudgeCount, days = 3, firstDays, repeatDays, maxNudges }) {
+  const s = toDate(signedAt);
+  if (!s || Number.isNaN(s.getTime())) return false;
+  const n = toDate(now).getTime();
+  const first = Math.max(0, Number(firstDays != null ? firstDays : days) || 0);
+  const sentAt = toDate(nudgeSentAt);
+  if (repeatDays == null || maxNudges == null) {
+    if (sentAt) return false;
+    return n - s.getTime() >= first * MS_DAY;
+  }
+  const count = Math.max(0, Number(nudgeCount) || (sentAt ? 1 : 0));
+  if (count >= Math.max(0, Number(maxNudges) || 0)) return false;
+  if (!sentAt) return n - s.getTime() >= first * MS_DAY;
+  const every = Number(repeatDays) || 0;
+  if (every <= 0) return false;
+  return n - sentAt.getTime() >= every * MS_DAY;
+}
+
+/**
+ * The configured failed-payment reminder offsets, cleaned (pure): whole days
+ * ≥ 1 (day 0 is the event-driven failure email itself), unique, ascending,
+ * ≤ `max`. Accepts an array or a "1, 3, 7" string.
+ * @returns {number[]}
+ */
+function normalizeReminderDays(days, { max = 90 } = {}) {
+  const arr = Array.isArray(days) ? days : typeof days === 'string' ? days.split(/[\s,;]+/) : [];
+  const out = new Set();
+  for (const d of arr) {
+    if (d === '' || d == null) continue;
+    const n = Math.round(Number(d));
+    if (Number.isFinite(n) && n >= 1 && n <= max) out.add(n);
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
+/**
+ * Is the next failed-payment reminder due? (pure) The n-th reminder
+ * (n = noticeCount, 0-based) becomes due at the start of the calendar day
+ * `days[n]` days after the failure (tz), as long as n < min(maxNotices,
+ * days.length). At most one notice per calendar day, so a worker catching up
+ * after an outage still spaces them out instead of sending two at once.
+ * @param {{failureAt: Date|string, now?: Date, days?: number[], noticeCount?: number, maxNotices?: number,
+ *   lastNoticeAt?: Date|string|null, tz?: string}} a
+ * @returns {boolean}
+ */
+function isFailedReminderDue({ failureAt, now = new Date(), days = [1, 3, 7], noticeCount = 0, maxNotices = 3, lastNoticeAt = null, tz = DEFAULT_TIMEZONE }) {
+  const f = toDate(failureAt);
+  if (!f || Number.isNaN(f.getTime())) return false;
+  const offsets = normalizeReminderDays(days);
+  const n = Math.max(0, Number(noticeCount) || 0);
+  const cap = Math.min(offsets.length, Math.max(0, Number(maxNotices) || 0));
+  if (n >= cap) return false;
+  const today = dayNumber(toDate(now), tz);
+  if (today < dayNumber(f, tz) + offsets[n] * MS_DAY) return false;
+  const last = toDate(lastNoticeAt);
+  if (last && !Number.isNaN(last.getTime()) && dayNumber(last, tz) >= today) return false;
+  return true;
 }
 
 /**
@@ -139,5 +202,7 @@ module.exports = {
   cardExpiresBefore,
   cardExpiryKey,
   isNudgeDue,
+  normalizeReminderDays,
+  isFailedReminderDue,
   isWithinReminderHours,
 };

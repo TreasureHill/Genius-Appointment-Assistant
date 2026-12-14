@@ -7,6 +7,10 @@ const CONTRACT_ERROR_HTTP = {
   // Generic
   not_implemented: 501,
   not_configured: 503,
+  // A v2 module (templates, pay links…) is missing from this build.
+  not_available: 503,
+  // A document / email template failed to compile or render (Handlebars).
+  template_invalid: 400,
   not_found: 404,
   invalid_state: 409,
   validation_failed: 400,

@@ -1,0 +1,472 @@
+/* Alarm account card (contract detail), the lot card's account line and the
+   contract timeline icons. Owned by track C3; imported by AlarmAccountCard.jsx
+   and LotContractCard.jsx. Everything is prefixed ct-acct- so it never
+   collides with ct-admin.css (shared) or ct-monitoring.css (Clients / Revenue).
+   Builds on .card / .ct-head / .ct-kv / .ct-label / .ct-actions / .ct-strip /
+   .badge / .compact-table / .modal-overlay from styles.css + ct-admin.css. */
+
+/* Buttons that carry a small stroke icon. */
+.ct-acct-ib {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ct-acct-ib svg {
+  flex: none;
+}
+
+/* Account number banner at the top of the card. */
+.ct-acct-hero {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, var(--panel-subtle) 0%, #fff 100%);
+  margin: 6px 0 4px;
+}
+.ct-acct-number {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: 1.5px;
+  line-height: 1.1;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.ct-acct-number.is-empty {
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+.ct-acct-hero-meta {
+  display: flex;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+  align-items: center;
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 6px;
+}
+
+/* Section: heading row with Save / Discard on the right. */
+.ct-acct-sec {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.ct-acct-sec-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.ct-acct-sec-head h3 {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ct-acct-sec-head h3 svg {
+  color: var(--primary);
+  flex: none;
+}
+.ct-acct-sub {
+  color: var(--muted);
+  font-size: 12px;
+}
+.ct-acct-dirty {
+  font-size: 10.5px;
+  color: var(--warn);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  background: var(--warn-soft);
+  border-radius: var(--radius-pill);
+  padding: 2px 8px;
+}
+
+/* Form grid inside a section. */
+.ct-acct-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px 16px;
+}
+.ct-acct-grid label {
+  margin-top: 0;
+}
+.ct-acct-grid textarea {
+  min-height: 56px;
+}
+.ct-acct-grid .span-all {
+  grid-column: 1 / -1;
+}
+
+/* Editable rows: PIN holders and the emergency call list. */
+.ct-acct-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ct-acct-row {
+  display: grid;
+  grid-template-columns: 26px minmax(140px, 2fr) minmax(120px, 1.4fr) minmax(130px, 1.4fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.ct-acct-row.is-users {
+  grid-template-columns: 26px minmax(160px, 2fr) auto auto;
+}
+.ct-acct-row input {
+  padding: 7px 10px;
+}
+.ct-acct-n {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-soft);
+  flex: none;
+}
+.ct-acct-row-actions {
+  display: inline-flex;
+  gap: 4px;
+  justify-content: flex-end;
+}
+button.ct-acct-iconbtn {
+  padding: 6px 7px;
+  line-height: 0;
+  background: #fff;
+  color: var(--text-soft);
+  border: 1px solid var(--border-strong);
+  box-shadow: none;
+}
+button.ct-acct-iconbtn:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--text);
+}
+button.ct-acct-iconbtn.is-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: #fecaca;
+}
+button.ct-acct-iconbtn svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+.ct-acct-main-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-soft);
+  white-space: nowrap;
+  margin: 0;
+  cursor: pointer;
+}
+.ct-acct-main-toggle input {
+  margin: 0;
+}
+.ct-acct-empty {
+  color: var(--muted);
+  font-size: 13px;
+  padding: 6px 0;
+}
+
+/* One line per item: codes, each document, the pay link. */
+.ct-acct-line {
+  display: flex;
+  align-items: center;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 10px 0;
+  border-bottom: 1px dashed var(--border);
+}
+.ct-acct-line:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+.ct-acct-line-main {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.ct-acct-line-title {
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ct-acct-line-title svg {
+  color: var(--primary);
+  flex: none;
+}
+.ct-acct-line-meta {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.ct-acct-line-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.ct-acct-mask {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 3px;
+  color: var(--muted-light);
+  font-size: 13px;
+  margin-top: 2px;
+}
+
+/* Neutral note at the top of the card: a replaced / cancelled agreement
+   (no new account number, codes or welcome packet; details stay on record). */
+.ct-acct-note {
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--border-strong);
+  background: var(--panel-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--text-soft);
+}
+
+/* Section-level messages sit right under the heading row. */
+.ct-acct-sec .error,
+.ct-acct-sec .success {
+  margin-top: 0;
+}
+
+/* Inline confirmation (regenerate codes, show the magic links). */
+.ct-acct-confirm {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid rgba(180, 83, 9, 0.35);
+  background: var(--warn-soft);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+}
+.ct-acct-confirm strong {
+  display: block;
+  margin-bottom: 4px;
+}
+.ct-acct-confirm ul {
+  margin: 4px 0 8px;
+  padding-left: 18px;
+}
+
+/* Pay links shown once after sending (phone support). Plain: the
+   password-protected payment pages. is-secret: the magic links (confirmed,
+   recorded), framed amber so they read as sensitive. */
+.ct-acct-links {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-subtle);
+}
+.ct-acct-links.is-secret {
+  border-color: rgba(180, 83, 9, 0.35);
+  background: var(--warn-soft);
+}
+.ct-acct-links.is-secret input {
+  background: #fff;
+}
+.ct-acct-link {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(0, 3fr) auto;
+  gap: 8px;
+  align-items: center;
+  font-size: 12.5px;
+}
+.ct-acct-link > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ct-acct-link input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  padding: 6px 8px;
+}
+
+/* Codes modal. */
+.ct-acct-modal > .card {
+  max-width: 640px;
+}
+.ct-acct-codes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin: 12px 0 10px;
+}
+.ct-acct-code {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--panel-subtle);
+}
+.ct-acct-code.is-duress {
+  border-color: #fecaca;
+  background: linear-gradient(180deg, var(--danger-soft) 0%, #fff 70%);
+}
+.ct-acct-code-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 2px 0 4px;
+}
+.ct-acct-code-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  word-break: break-word;
+}
+.ct-acct-code-value.is-hidden {
+  color: var(--muted-light);
+  letter-spacing: 4px;
+}
+.ct-acct-pins th.num,
+.ct-acct-pins td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.ct-acct-pin {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 2px;
+}
+.ct-acct-pin.is-hidden {
+  color: var(--muted-light);
+}
+.ct-acct-countdown {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  overflow: hidden;
+  margin-top: 10px;
+}
+.ct-acct-countdown > span {
+  display: block;
+  height: 100%;
+  background: var(--primary);
+  transition: width 1s linear;
+}
+.ct-acct-countdown.is-low > span {
+  background: var(--danger);
+}
+
+/* Timeline (EventList): icon per event, small type tag. */
+.ct-events .timeline-item {
+  align-items: flex-start;
+  gap: 10px;
+}
+.ct-event-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent);
+  color: var(--text-soft);
+  margin-top: 1px;
+}
+.ct-event-icon svg {
+  width: 14px;
+  height: 14px;
+}
+.ct-event-icon.is-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.ct-event-icon.is-err {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.ct-event-icon.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.ct-event-icon.is-primary {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.ct-event-type {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--muted);
+}
+
+/* Lot card: the account number as a compact chip. */
+.ct-acct-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 700;
+  letter-spacing: 1px;
+  font-size: 13px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-subtle);
+  color: var(--text);
+}
+
+/* Narrow layouts (a 900 px window leaves ~580 px beside the sidebar): the
+   call list stacks its fields under the name. */
+@media (max-width: 1000px) {
+  .ct-acct-row {
+    grid-template-columns: 26px minmax(0, 1fr) auto;
+  }
+  .ct-acct-row .c-n {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .ct-acct-row .c-name {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .ct-acct-row .c-actions {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .ct-acct-row .c-rel,
+  .ct-acct-row .c-phone {
+    grid-column: 2 / 4;
+  }
+  .ct-acct-row.is-users {
+    grid-template-columns: 26px minmax(0, 1fr) auto;
+  }
+  .ct-acct-row.is-users .c-main {
+    grid-column: 2 / 4;
+  }
+  .ct-acct-link {
+    grid-template-columns: 1fr;
+  }
+}

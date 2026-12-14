@@ -114,6 +114,46 @@ t('contents: title, number, property, purchasers, equipment verbatim, $980 not b
   // pdfkit wraps lines, so compare word streams.
   const words = (s) => s.replace(/\s+/g, ' ').trim();
   assert.ok(words(text).includes(words(pdf.EQUIPMENT_TEXT)), 'equipment text not verbatim');
+  // the package choice and prices in the wording come from pricing.js, not a constant
+  assert.ok(words(text).includes('Choose between Basic Monitoring (Monitoring, no app functionality) or Smart Monitoring (Monitoring + mobile app control & notifications).'), text);
+  assert.ok(words(text).includes('$24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring, plus HST.'));
+  assert.ok(!/\$\d+\.\d\d\/month/.test(pdf.EQUIPMENT_TEXT), 'no price literal in the equipment constant');
+});
+
+t('packageChoiceText / builtinTerms follow the configured packages, tax and legal name', () => {
+  const pricing = require('../contracts/pricing');
+  assert.strictEqual(
+    pdf.packageChoiceText(),
+    'Choose between Basic Monitoring (Monitoring, no app functionality) or Smart Monitoring (Monitoring + mobile app control & notifications). Monitoring is billed monthly under this agreement at $24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring, plus HST.'
+  );
+  assert.strictEqual(pdf.packageChoiceText([]), '');
+  assert.strictEqual(pdf.packageChoiceText([{ label: 'Only', desc: '', unitCents: 1000, taxLabel: 'GST' }]), 'Choose between Only. Monitoring is billed monthly under this agreement at $10.00/month for Only, plus GST.');
+  assert.deepStrictEqual(pdf.builtinTerms(null), pdf.TERMS);
+  const t2 = pdf.builtinTerms({ pricing: { taxRate: '5%', taxLabel: 'GST' }, brand: { legalName: 'Acme Alarms Ltd.' } });
+  assert.strictEqual(t2[2], 'Prices are shown before 5% GST, which is added to each charge.');
+  assert.strictEqual(t2[5], 'Monitoring may be cancelled by written notice to Acme Alarms Ltd.');
+  try {
+    pricing.configure({
+      packages: [
+        { key: 'essential', label: 'Essential', desc: 'Monitoring only', unitCents: 1999, lookupKey: 'essential_monthly', enabled: true },
+        { key: 'plus', label: 'Plus', desc: 'App and alerts', unitCents: 2999, lookupKey: 'plus_monthly', enabled: true },
+        { key: 'legacy', label: 'Legacy', desc: '', unitCents: 999, lookupKey: 'legacy_monthly', enabled: false },
+      ],
+      taxBps: 500,
+      taxLabel: 'GST',
+    });
+    assert.strictEqual(pdf.packageChoiceText(), 'Choose between Essential (Monitoring only) or Plus (App and alerts). Monitoring is billed monthly under this agreement at $19.99/month for Essential or $29.99/month for Plus, plus GST.');
+    const templates = require('../contracts/templates');
+    const ctx = templates.buildContext({ contract: contract(two), setting: {} });
+    assert.strictEqual(ctx.pricing.packagesLine, '$19.99/month for Essential or $29.99/month for Plus');
+    assert.deepStrictEqual(ctx.packages.map((p) => p.key), ['essential', 'plus'], 'disabled packages are not offered');
+    const d = pdf.agreementData(contract(two), { template: require('../contracts/templateDefaults').DEFAULTS.agreement, ctx });
+    assert.ok(d.sections[0].paragraphs[0].text.includes('$19.99/month for Essential or $29.99/month for Plus, plus GST.'), d.sections[0].paragraphs[0].text);
+    assert.ok(!d.sections[0].paragraphs[0].text.includes('Basic Monitoring'));
+    assert.deepStrictEqual(d.packages.map((q) => q.package), ['essential', 'plus']);
+  } finally {
+    pricing.resetToDefaults();
+  }
 });
 
 t('package lines carry price + 13% HST = total from pricing.js', () => {
@@ -167,6 +207,98 @@ t('one signer → only \\gsig1\\ (non-signing and email-less purchasers get no b
 t('renderAgreementForContract uses the contract termsVersion without a DB', async () => {
   const buf = await pdf.renderAgreementForContract({ ...contract(two), termsVersion: '2027-01' });
   assert.strictEqual(buf.subarray(0, 4).toString(), '%PDF');
+});
+
+group('agreementTextFromTemplate (template-driven wording)');
+
+const templates = require('../contracts/templates');
+const { DEFAULTS } = require('../contracts/templateDefaults');
+const sampleCtx = () => templates.buildContext({ contract: { ...contract(two), package: 'smart' }, setting: { alarm: { brand: { legalName: 'Acme Alarms Ltd.' }, taxLabel: 'HST', taxBps: 1300 } } });
+
+t('parses title, sections, muted notes and numbered terms; ignores tags and page breaks', () => {
+  const body = [
+    '# {{brand.legalName}} — Monitoring Agreement',
+    'Intro line one',
+    'joins with line two.',
+    '[[property]]',
+    '---',
+    '## Equipment',
+    'Para A.',
+    '',
+    'Para B.',
+    '> Small note about {{pricing.taxLabel}}.',
+    '## Terms of billing',
+    '1. First term.',
+    '2) Second term.',
+    '[[signatures]]',
+  ].join('\n');
+  const t1 = pdf.agreementTextFromTemplate({ body }, sampleCtx());
+  assert.strictEqual(t1.title, 'Acme Alarms Ltd. — Monitoring Agreement');
+  assert.deepStrictEqual(t1.intro, [{ text: 'Intro line one joins with line two.', muted: false }]);
+  assert.deepStrictEqual(t1.sections, [
+    { heading: 'Equipment', paragraphs: [{ text: 'Para A.', muted: false }, { text: 'Para B.', muted: false }, { text: 'Small note about HST.', muted: true }] },
+  ]);
+  assert.deepStrictEqual(t1.terms, ['First term.', 'Second term.']);
+  assert.strictEqual(t1.termsHeading, 'Terms of billing');
+  assert.deepStrictEqual(t1.paragraphs, ['Para A.', 'Para B.', 'Small note about HST.']);
+  assert.deepStrictEqual(pdf.agreementTextFromTemplate({ body: '' }, {}), { title: '', intro: [], sections: [], paragraphs: [], terms: [], termsHeading: '' });
+});
+
+t('the default agreement template carries the brand, the equipment wording and five terms', () => {
+  const t1 = pdf.agreementTextFromTemplate(DEFAULTS.agreement, sampleCtx());
+  assert.strictEqual(t1.title, 'Acme Alarms Ltd. — Alarm Monitoring Agreement');
+  assert.strictEqual(t1.sections.length, 1);
+  assert.strictEqual(t1.sections[0].heading, 'Alarm system');
+  const equipment = t1.sections[0].paragraphs[0].text;
+  assert.ok(equipment.startsWith(pdf.EQUIPMENT_TEXT), 'addendum wording verbatim');
+  assert.strictEqual(equipment, `${pdf.EQUIPMENT_TEXT} ${pdf.packageChoiceText()}`, 'template and built-in wording agree: configured packages and prices');
+  assert.ok(equipment.includes('$24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring, plus HST.'));
+  assert.ok(!/24\.99|32\.99|Basic Monitoring/.test(DEFAULTS.agreement.body), 'no literal price or package name in the template source');
+  assert.strictEqual(t1.sections[0].paragraphs[1].text, pdf.EQUIPMENT_PRICE_NOTE);
+  assert.strictEqual(t1.sections[0].paragraphs[1].muted, true);
+  assert.strictEqual(t1.terms.length, 5);
+  assert.ok(!t1.terms.some((x) => /PLACEHOLDER/.test(x)));
+  assert.ok(t1.terms[4].includes('Acme Alarms Ltd.'));
+  assert.ok(t1.terms[1].includes('13% HST'));
+});
+
+t('a broken template throws template_invalid; agreementData then falls back to the constants', () => {
+  assert.throws(() => pdf.agreementTextFromTemplate({ body: '{{#if}}' }, {}), (e) => e.code === 'template_invalid');
+  const d = pdf.agreementData(contract(two), { template: { body: '{{#each' }, ctx: sampleCtx() });
+  assert.strictEqual(d.title, pdf.TITLE);
+  assert.deepStrictEqual(d.terms, pdf.builtinTerms(sampleCtx()), 'built-in terms with the configured tax + legal name');
+  assert.ok(d.terms[5].includes('Acme Alarms Ltd.') && d.terms[2].includes('13% HST'));
+  assert.ok(d.sections[0].paragraphs[0].text.startsWith(pdf.EQUIPMENT_TEXT));
+  assert.ok(d.sections[0].paragraphs[0].text.includes('$32.99/month for Smart Monitoring, plus HST.'), 'built-in wording prints the configured prices');
+  assert.ok(d.brandLine.startsWith('Acme Alarms Ltd.'), 'brand line still comes from the context');
+  // a template that renders but fails at run time (unknown helper) also falls back
+  const d2 = pdf.agreementData(contract(two), { template: { body: '# T\n{{foo bar}}' }, ctx: sampleCtx() });
+  assert.strictEqual(d2.title, pdf.TITLE);
+});
+
+t('agreementData with the template uses its title and terms; the PDF keeps every anchor', async () => {
+  const d = pdf.agreementData(contract(two), { termsVersion: '2026-11', template: DEFAULTS.agreement, ctx: sampleCtx() });
+  assert.strictEqual(d.title, 'Acme Alarms Ltd. — Alarm Monitoring Agreement');
+  assert.strictEqual(d.terms.length, 5);
+  assert.strictEqual(d.termsHeading, 'Billing terms');
+  const buf = await pdf.buildAgreementPdf(d, { compress: false });
+  const runs = textRuns(buf);
+  const text = allText(runs);
+  assert.ok(text.includes('Acme Alarms Ltd.'));
+  assert.ok(text.includes('written notice to Acme Alarms Ltd.'));
+  assert.ok(!text.includes('PLACEHOLDER'));
+  assert.ok(text.includes('$980.00'));
+  for (const a of [ANCHORS.packageBasic, ANCHORS.packageSmart, ANCHORS.signHere(1), ANCHORS.signHere(2), ANCHORS.fullName(2), ANCHORS.dateSigned(2)]) {
+    const run = runs.find((r) => r.text === a);
+    assert.ok(run && run.fill === '1 1 1' && run.size === 6, `anchor ${a}`);
+  }
+});
+
+t('renderAgreementForContract renders the default template without a DB (no Genius wording)', async () => {
+  const buf = await pdf.renderAgreementForContract({ ...contract(two), termsVersion: '2027-01' }, { setting: {} });
+  assert.strictEqual(buf.subarray(0, 4).toString(), '%PDF');
+  const plain = await pdf.renderAgreementForContract({ ...contract(two), termsVersion: '2027-01' }, { setting: {}, template: null });
+  assert.strictEqual(plain.subarray(0, 4).toString(), '%PDF');
 });
 
 module.exports = done();

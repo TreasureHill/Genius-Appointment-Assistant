@@ -1,7 +1,7 @@
 const assert = require('assert');
 const { t, group, done } = require('./contractHarness')(__filename);
 const s = require('../contracts/schedule');
-const { dueActions } = require('../../workers/paymentReminderWorker');
+const { dueActions, reminderConfig, failureAnchor, sendNudge, tokenSafeKind, futureDate } = require('../../workers/paymentReminderWorker');
 
 // Billing calendar helpers (pure) and the reminder worker's per-contract
 // decision. Toronto DST 2026: starts Sun Mar 8, ends Sun Nov 1.
@@ -82,6 +82,102 @@ t('isNudgeDue: 3 days after signing, once', () => {
   assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-06-09T15:00:00Z'), nudgeSentAt: D('2026-06-05T15:00:00Z') }), false);
   assert.strictEqual(s.isNudgeDue({ signedAt: null, now: D('2026-06-09T15:00:00Z') }), false);
 });
+t('isNudgeDue cadence: first after N days, then every M days, at most K', () => {
+  const signedAt = D('2026-06-01T15:00:00Z');
+  const cad = { firstDays: 3, repeatDays: 4, maxNudges: 3 };
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-06-04T14:59:00Z'), ...cad }), false);
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-06-04T15:00:00Z'), ...cad }), true);
+  const first = D('2026-06-04T15:30:00Z');
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-06-08T15:00:00Z'), nudgeSentAt: first, nudgeCount: 1, ...cad }), false, 'repeat not yet due');
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-06-08T15:30:00Z'), nudgeSentAt: first, nudgeCount: 1, ...cad }), true);
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-07-01T15:30:00Z'), nudgeSentAt: first, nudgeCount: 3, ...cad }), false, 'cap reached');
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-07-01T15:30:00Z'), nudgeSentAt: first, nudgeCount: 1, ...cad, maxNudges: 0 }), false, 'nudges off');
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-06-04T15:00:00Z'), ...cad, maxNudges: 0 }), false, 'nudges off: not even the first');
+  // A pre-cadence contract nudged once (count 0) counts as one nudge.
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-06-08T15:30:00Z'), nudgeSentAt: first, nudgeCount: 0, ...cad }), true);
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-06-08T15:30:00Z'), nudgeSentAt: first, nudgeCount: 0, ...cad, maxNudges: 1 }), false);
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-06-08T15:30:00Z'), nudgeSentAt: first, nudgeCount: 1, ...cad, repeatDays: 0 }), false, 'no repeat interval → no repeats');
+  // Legacy callers (no repeatDays / maxNudges) behave as before.
+  assert.strictEqual(s.isNudgeDue({ signedAt, now: D('2026-06-20T15:00:00Z'), nudgeSentAt: first, days: 3 }), false);
+});
+
+group('failed-payment cadence');
+t('normalizeReminderDays: whole days ≥ 1, unique, ascending; strings accepted', () => {
+  assert.deepStrictEqual(s.normalizeReminderDays([7, 1, 3]), [1, 3, 7]);
+  assert.deepStrictEqual(s.normalizeReminderDays('7, 1,3;3'), [1, 3, 7]);
+  assert.deepStrictEqual(s.normalizeReminderDays([0, -2, 'x', null, 2.4, 91, 90]), [2, 90]);
+  assert.deepStrictEqual(s.normalizeReminderDays(undefined), []);
+  assert.deepStrictEqual(s.normalizeReminderDays([]), []);
+});
+t('isFailedReminderDue: offsets in Toronto calendar days, one per day, capped', () => {
+  const failureAt = D('2026-06-01T14:00:00Z'); // Jun 1 10:00 EDT
+  const base = { failureAt, days: [1, 3, 7], maxNotices: 3, tz: TZ };
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-02T03:59:00Z'), noticeCount: 0 }), false); // Jun 1 23:59
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-02T04:00:00Z'), noticeCount: 0 }), true); // Jun 2 00:00
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-03T15:00:00Z'), noticeCount: 1 }), false, 'second notice waits for day 3');
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-04T15:00:00Z'), noticeCount: 1 }), true);
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-07T15:00:00Z'), noticeCount: 2 }), false);
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-08T15:00:00Z'), noticeCount: 2 }), true);
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-07-08T15:00:00Z'), noticeCount: 3 }), false, 'all offsets used');
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-08T15:00:00Z'), noticeCount: 2, maxNotices: 2 }), false, 'cap below the offsets');
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-08T15:00:00Z'), noticeCount: 0, maxNotices: 0 }), false, 'switched off');
+  assert.strictEqual(s.isFailedReminderDue({ ...base, days: [], now: D('2026-06-08T15:00:00Z') }), false);
+  // Catching up after an outage: day 3 and day 1 both passed, but only one notice today.
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-04T15:00:00Z'), noticeCount: 0 }), true);
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-04T16:00:00Z'), noticeCount: 1, lastNoticeAt: D('2026-06-04T15:00:00Z') }), false);
+  assert.strictEqual(s.isFailedReminderDue({ ...base, now: D('2026-06-05T15:00:00Z'), noticeCount: 1, lastNoticeAt: D('2026-06-04T15:00:00Z') }), true);
+  assert.strictEqual(s.isFailedReminderDue({ ...base, failureAt: null, now: D('2026-06-05T15:00:00Z') }), false);
+  assert.strictEqual(s.isFailedReminderDue({ ...base, failureAt: 'junk', now: D('2026-06-05T15:00:00Z') }), false);
+});
+t('reminderConfig: Settings knobs cleaned and defaulted', () => {
+  const d = reminderConfig({});
+  assert.deepStrictEqual(d, {
+    remindersOn: true,
+    failedEmailsOn: true,
+    daysBefore: 3,
+    failedDays: [1, 3, 7],
+    maxFailed: 3,
+    nudgeDays: 3,
+    nudgeRepeatDays: 4,
+    maxNudges: 3,
+    payLinkOnSign: true,
+    payLinkTtlDays: undefined,
+  });
+  const c = reminderConfig({
+    paymentRemindersEnabled: false,
+    sendFailedPaymentEmails: false,
+    reminderDaysBefore: 99,
+    failedPaymentReminderDays: [5, 2, 2],
+    maxFailedPaymentReminders: 50,
+    paymentSetupNudgeDays: 0,
+    paymentSetupNudgeRepeatDays: 'x',
+    maxPaymentSetupNudges: 0,
+    payLinkOnSign: false,
+    payLinkTtlDays: 7,
+  });
+  assert.deepStrictEqual(c, {
+    remindersOn: false,
+    failedEmailsOn: false,
+    daysBefore: 14,
+    failedDays: [2, 5],
+    maxFailed: 20,
+    nudgeDays: 1,
+    nudgeRepeatDays: 4,
+    maxNudges: 0,
+    payLinkOnSign: false,
+    payLinkTtlDays: 7,
+  });
+  assert.deepStrictEqual(reminderConfig({ failedPaymentReminderDays: [] }).failedDays, [], 'an emptied list stays empty (cadence off)');
+  assert.deepStrictEqual(reminderConfig(null).failedDays, [1, 3, 7]);
+});
+t('failureAnchor: the newest missed invoice date, else billing.lastFailureAt', () => {
+  const c = { billing: { lastFailureAt: D('2026-06-02T09:00:00Z') } };
+  assert.strictEqual(failureAnchor(c, null).toISOString(), '2026-06-02T09:00:00.000Z');
+  assert.strictEqual(failureAnchor(c, { missed: true, invoiceCreatedAt: D('2026-06-01T13:00:00Z') }).toISOString(), '2026-06-01T13:00:00.000Z');
+  assert.strictEqual(failureAnchor(c, { attempted: false, attemptCount: 0, invoiceCreatedAt: D('2026-06-01T13:00:00Z') }).toISOString(), '2026-06-02T09:00:00.000Z', 'an untried invoice is not a failure');
+  assert.strictEqual(failureAnchor({ billing: {} }, null), null);
+  assert.strictEqual(failureAnchor({ billing: {} }, { missed: true, periodStart: D('2026-06-01T00:00:00Z') }).toISOString(), '2026-06-01T00:00:00.000Z');
+});
 
 group('reminder hours');
 const weekdays = { monday: 1, tuesday: 1, wednesday: 1, thursday: 1, friday: 1 };
@@ -113,8 +209,48 @@ t('active → upcoming payment reminder for the period', () => {
   assert.strictEqual(r.periodEnd.toISOString(), '2026-06-10T13:00:00.000Z');
   assert.strictEqual(r.cardNotice, null);
 });
-t('past_due → failed-payment email instead', () => {
-  assert.strictEqual(dueActions({ ...base, status: 'past_due' }, opts).reminder, 'payment_failed');
+t('past_due → no renewal reminder; the failure cadence takes over', () => {
+  const r = dueActions({ ...base, status: 'past_due' }, opts);
+  assert.strictEqual(r.reminder, null);
+  assert.strictEqual(r.failedNotice, false, 'no cadence knobs given → nothing');
+  const cad = { ...opts, failedEmailsOn: true, failedDays: [1, 3, 7], maxFailed: 3 };
+  const pastDue = { ...base, status: 'past_due', billing: { ...base.billing, lastFailureAt: D('2026-06-05T13:00:00Z') } };
+  const due = dueActions(pastDue, { ...cad, now: D('2026-06-06T15:00:00Z') });
+  assert.strictEqual(due.failedNotice, true);
+  assert.strictEqual(due.noticeCount, 0);
+  assert.strictEqual(due.failureAt.toISOString(), '2026-06-05T13:00:00.000Z');
+  assert.strictEqual(dueActions(pastDue, { ...cad, now: D('2026-06-05T20:00:00Z') }).failedNotice, false, 'day 0 is the webhook email');
+  assert.strictEqual(dueActions(pastDue, { ...cad, failedEmailsOn: false, now: D('2026-06-06T15:00:00Z') }).failedNotice, false);
+  assert.strictEqual(dueActions(pastDue, { ...cad, maxFailed: 0, now: D('2026-06-06T15:00:00Z') }).failedNotice, false);
+  assert.strictEqual(dueActions({ ...pastDue, status: 'unpaid' }, { ...cad, now: D('2026-06-06T15:00:00Z') }).failedNotice, true);
+  assert.strictEqual(dueActions({ ...pastDue, status: 'active' }, { ...cad, now: D('2026-06-06T15:00:00Z') }).failedNotice, false);
+  // Card expiry notices still go to a past-due homeowner.
+  assert.strictEqual(dueActions({ ...pastDue, billing: { ...pastDue.billing, pmExpMonth: 5, pmExpYear: 2026 } }, cad).cardNotice, '05/2026');
+});
+t('failure cadence counts per failure and prefers the missed invoice as the anchor', () => {
+  const cad = { ...opts, failedEmailsOn: true, failedDays: [1, 3, 7], maxFailed: 3 };
+  const invoiceAt = D('2026-06-01T13:00:00Z');
+  const openPayment = { missed: true, invoiceCreatedAt: invoiceAt, failureMessage: 'card_declined' };
+  const c = {
+    ...base,
+    status: 'past_due',
+    billing: { ...base.billing, lastFailureAt: D('2026-06-03T02:00:00Z') }, // drifts on every re-sync
+    reminders: { enabled: true, failedNoticeCount: 1, lastFailedNoticeAt: D('2026-06-02T15:00:00Z'), failedNoticeForFailureAt: invoiceAt },
+  };
+  const r = dueActions(c, { ...cad, now: D('2026-06-04T15:00:00Z'), openPayment });
+  assert.strictEqual(r.failureAt.toISOString(), invoiceAt.toISOString(), 'anchored on the invoice, not the drifting aggregate');
+  assert.strictEqual(r.noticeCount, 1);
+  assert.strictEqual(r.failedNotice, true, 'second notice on day 3');
+  assert.strictEqual(dueActions(c, { ...cad, now: D('2026-06-03T15:00:00Z'), openPayment }).failedNotice, false);
+  // Already three notices for this failure → done.
+  assert.strictEqual(dueActions({ ...c, reminders: { ...c.reminders, failedNoticeCount: 3 } }, { ...cad, now: D('2026-06-20T15:00:00Z'), openPayment }).failedNotice, false);
+  // A NEW failed invoice resets the count and restarts the cadence.
+  const newer = { missed: true, invoiceCreatedAt: D('2026-07-01T13:00:00Z') };
+  const r2 = dueActions({ ...c, reminders: { ...c.reminders, failedNoticeCount: 3 } }, { ...cad, now: D('2026-07-02T15:00:00Z'), openPayment: newer });
+  assert.strictEqual(r2.noticeCount, 0);
+  assert.strictEqual(r2.failedNotice, true);
+  // Same day as the last notice → wait for tomorrow.
+  assert.strictEqual(dueActions({ ...c, reminders: { ...c.reminders, lastFailedNoticeAt: D('2026-06-04T14:00:00Z') } }, { ...cad, now: D('2026-06-04T15:00:00Z'), openPayment }).failedNotice, false);
 });
 t('toggles: global off, contract off, cancelling at period end', () => {
   assert.strictEqual(dueActions(base, { ...opts, remindersOn: false }).reminder, null);
@@ -133,6 +269,253 @@ t('nudge only for invited, awaiting-payment contracts without a package problem'
   assert.strictEqual(dueActions({ ...c, needsAttention: 'package_missing' }, opts).nudge, false);
   assert.strictEqual(dueActions({ ...c, portal: { invitedAt: null } }, opts).nudge, false);
   assert.strictEqual(dueActions({ ...c, status: 'active' }, opts).nudge, false);
+});
+t('nudges repeat with the configured cadence and count', () => {
+  const cad = { ...opts, nudgeDays: 3, nudgeRepeatDays: 4, maxNudges: 3 };
+  const c = { status: 'awaiting_payment', signedAt: D('2026-06-01T15:00:00Z'), portal: { invitedAt: D('2026-06-01T15:00:00Z') }, needsAttention: '' };
+  assert.strictEqual(dueActions(c, { ...cad, now: D('2026-06-04T14:00:00Z') }).nudge, false);
+  const first = dueActions(c, { ...cad, now: D('2026-06-04T15:00:00Z') });
+  assert.strictEqual(first.nudge, true);
+  assert.strictEqual(first.nudgeCount, 0);
+  const nudged = { ...c, paymentSetupNudgeSentAt: D('2026-06-04T15:30:00Z'), paymentSetupNudgeCount: 1 };
+  assert.strictEqual(dueActions(nudged, { ...cad, now: D('2026-06-08T15:00:00Z') }).nudge, false);
+  const second = dueActions(nudged, { ...cad, now: D('2026-06-08T15:30:00Z') });
+  assert.strictEqual(second.nudge, true);
+  assert.strictEqual(second.nudgeCount, 1);
+  assert.strictEqual(dueActions({ ...nudged, paymentSetupNudgeCount: 3 }, { ...cad, now: D('2026-07-08T15:30:00Z') }).nudge, false);
+  assert.strictEqual(dueActions(nudged, { ...cad, maxNudges: 0, now: D('2026-07-08T15:30:00Z') }).nudge, false);
+  // Legacy contract nudged once before the cadence existed.
+  const legacy = { ...c, paymentSetupNudgeSentAt: D('2026-06-04T15:30:00Z') };
+  const r = dueActions(legacy, { ...cad, now: D('2026-06-08T15:30:00Z') });
+  assert.strictEqual(r.nudgeCount, 1);
+  assert.strictEqual(r.nudge, true);
+});
+
+group('worker: the payment-setup nudge never leaks a magic link');
+const jwt = require('jsonwebtoken');
+const emailsMod = require('../contracts/emails');
+t('tokenSafeKind: a URL carrying a token only travels in a personal kind', () => {
+  const personal = new Set(['welcome', 'password_reset', 'pay_link']);
+  assert.strictEqual(tokenSafeKind('pay_link', 'https://x/portal/pay?contract=1#t=abc', personal), 'pay_link');
+  assert.strictEqual(tokenSafeKind('payment_nudge', 'https://x/portal/pay?contract=1#t=abc', personal), null);
+  assert.strictEqual(tokenSafeKind('payment_nudge', 'https://x/portal/pay?contract=1', personal), 'payment_nudge');
+  assert.strictEqual(tokenSafeKind('pay_link', 'https://x/#t=abc', undefined), null);
+  assert.strictEqual(tokenSafeKind('pay_link', 'https://x/#t=abc', { has: 'not a set' }), null);
+  assert.strictEqual(tokenSafeKind('pay_link', '', null), 'pay_link');
+  assert.ok(emailsMod.PERSONAL_LINK_KINDS.has('pay_link'), 'emails.js keeps pay_link personal');
+  assert.ok(!emailsMod.PERSONAL_LINK_KINDS.has('payment_nudge'), 'payment_nudge is BCC’d — so it must never carry a token');
+});
+t('futureDate: only a date still ahead of now', () => {
+  const now = D('2026-06-10T15:00:00Z');
+  assert.strictEqual(futureDate(D('2026-06-09T15:00:00Z'), now), null);
+  assert.strictEqual(futureDate(now, now), null);
+  assert.strictEqual(futureDate(D('2026-06-11T15:00:00Z'), now).toISOString(), '2026-06-11T15:00:00.000Z');
+  assert.strictEqual(futureDate('2026-06-11T15:00:00Z', now).toISOString(), '2026-06-11T15:00:00.000Z');
+  assert.strictEqual(futureDate(null, now), null);
+  assert.strictEqual(futureDate('garbage', now), null);
+});
+const NUDGE_CONTRACT_ID = '64b000000000000000000011';
+function nudgeSetup(alarmOver = {}) {
+  const contract = {
+    _id: NUDGE_CONTRACT_ID,
+    number: 'GA-2026-00011',
+    status: 'awaiting_payment',
+    lot: 'l1',
+    project: 'p1',
+    paymentSetupNudgeCount: 2,
+    purchasers: [
+      { name: 'Jane Doe', email: 'jane@example.com', signs: true },
+      { name: 'Kim Lee', email: 'kim@example.com', signs: true },
+    ],
+  };
+  const users = [
+    { _id: '64b0000000000000000000a1', email: 'jane@example.com', name: 'Jane Doe', tokenVersion: 0, passwordHash: '' },
+    { _id: '64b0000000000000000000a2', email: 'kim@example.com', name: 'Kim Lee', tokenVersion: 3, passwordHash: '$2a$12$x' },
+    { _id: '64b0000000000000000000a3', email: '', name: 'No Email', tokenVersion: 0 },
+  ];
+  const finds = [];
+  const PortalUser = {
+    find: (filter) => ({
+      select: (fields) => ({
+        lean: async () => {
+          finds.push({ filter, fields });
+          return users;
+        },
+      }),
+    }),
+  };
+  const sent = [];
+  const send = async (c, kind, data, to) => {
+    sent.push({ contract: c, kind, data, to });
+    return { ok: true, messageId: `m${sent.length}` };
+  };
+  const cfg = reminderConfig({ payLinkOnSign: true, payLinkTtlDays: 10, ...alarmOver });
+  return { contract, users, finds, PortalUser, sent, send, cfg };
+}
+t('payLinkOnSign: one personal pay_link email per portal user, To that user only, no BCC copy of the token', async () => {
+  const s = nudgeSetup();
+  const r = await sendNudge(s.contract, { cfg: s.cfg, send: s.send, PortalUser: s.PortalUser });
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(s.finds[0].filter, { contracts: NUDGE_CONTRACT_ID, disabled: { $ne: true } });
+  assert.deepStrictEqual(s.sent.map((x) => x.kind), ['pay_link', 'pay_link']);
+  assert.deepStrictEqual(s.sent.map((x) => x.to), ['jane@example.com', 'kim@example.com']);
+  const setting = { alarm: { contractsCcEmail: 'contracts@apex.test' } };
+  for (const x of s.sent) {
+    assert.ok(x.data.payLinkUrl.includes(`/portal/pay?contract=${NUDGE_CONTRACT_ID}#t=`), x.data.payLinkUrl);
+    assert.ok(!('payUrl' in x.data), 'the token-free payUrl field is not used for a magic link');
+    assert.strictEqual(x.data.ttlDays, 10);
+    assert.strictEqual(x.data.nudge, true);
+    assert.strictEqual(x.data.nudgeNumber, 2);
+    assert.ok(emailsMod.PERSONAL_LINK_KINDS.has(x.kind), 'the kind the worker picks must be personal in emails.js');
+    // The real recipient rules for that kind: To the user, nothing on CC, nothing on BCC.
+    const rcpt = emailsMod.resolveRecipients({ contract: x.contract, kind: x.kind, to: x.to, setting });
+    assert.deepStrictEqual({ to: rcpt.to, cc: rcpt.cc, bcc: rcpt.bcc }, { to: x.to, cc: '', bcc: '' });
+  }
+  // Each token is bound to its own user and token version, TTL from Settings.
+  const tokens = s.sent.map((x) => jwt.decode(decodeURIComponent(x.data.payLinkUrl.split('#t=')[1])));
+  assert.strictEqual(tokens[0].sub, '64b0000000000000000000a1');
+  assert.strictEqual(tokens[0].pw, 0);
+  assert.strictEqual(tokens[1].sub, '64b0000000000000000000a2');
+  assert.strictEqual(tokens[1].tv, 3);
+  assert.strictEqual(tokens[1].pw, 1);
+  assert.strictEqual(tokens[0].exp - tokens[0].iat, 10 * 24 * 3600);
+});
+t('control: with payLinkOnSign off the classic nudge carries no token, so its BCC to the internal inbox is harmless', async () => {
+  const s = nudgeSetup({ payLinkOnSign: false });
+  await sendNudge(s.contract, { cfg: s.cfg, send: s.send, PortalUser: s.PortalUser });
+  assert.strictEqual(s.finds.length, 0, 'no portal lookup needed');
+  assert.deepStrictEqual(s.sent, [{ contract: s.contract, kind: 'payment_nudge', data: {}, to: undefined }]);
+  assert.ok(!JSON.stringify(s.sent).includes('#t='));
+  const rcpt = emailsMod.resolveRecipients({ contract: s.contract, kind: 'payment_nudge', setting: { alarm: { contractsCcEmail: 'contracts@apex.test' } } });
+  assert.strictEqual(rcpt.bcc, 'contracts@apex.test');
+});
+t('were pay_link ever not personal in emails.js, the token is withheld and the token-free nudge goes out', async () => {
+  const s = nudgeSetup();
+  const realWarn = console.warn;
+  console.warn = () => {};
+  try {
+    const r = await sendNudge(s.contract, { cfg: s.cfg, send: s.send, PortalUser: s.PortalUser, personalKinds: new Set(['welcome', 'password_reset']) });
+    assert.strictEqual(r.ok, true);
+  } finally {
+    console.warn = realWarn;
+  }
+  assert.deepStrictEqual(s.sent.map((x) => x.kind), ['payment_nudge']);
+  assert.ok(!JSON.stringify(s.sent).includes('#t='), 'no token anywhere');
+});
+t('no portal users → the classic nudge; a failing personal send is reported, never swallowed', async () => {
+  const s = nudgeSetup();
+  s.users.length = 0;
+  await sendNudge(s.contract, { cfg: s.cfg, send: s.send, PortalUser: s.PortalUser });
+  assert.deepStrictEqual(s.sent.map((x) => x.kind), ['payment_nudge']);
+  const f = nudgeSetup();
+  const failing = async (c, kind, data, to) => {
+    f.sent.push({ kind, to });
+    return { ok: false, error: 'smtp down' };
+  };
+  const r = await sendNudge(f.contract, { cfg: f.cfg, send: failing, PortalUser: f.PortalUser });
+  assert.deepStrictEqual(r, { ok: false, error: 'smtp down' });
+  assert.strictEqual(f.sent.length, 2, 'every user was tried');
+  // The pay link module can be injected (a build without it nudges with the portal link).
+  const g = nudgeSetup();
+  await sendNudge(g.contract, { cfg: g.cfg, send: g.send, PortalUser: g.PortalUser, paylink: require('../contracts/paylink') });
+  assert.deepStrictEqual(g.sent.map((x) => x.kind), ['pay_link', 'pay_link']);
+});
+
+group('billing: failed-notice reset + activation hook');
+t('resetFailedNotices clears the cadence counter only where one exists', async () => {
+  const billing = require('../contracts/billing');
+  const AlarmContract = require('../../models/AlarmContract');
+  const real = AlarmContract.updateOne;
+  const calls = [];
+  AlarmContract.updateOne = async (filter, update) => {
+    calls.push({ filter, update });
+    return { modifiedCount: 1 };
+  };
+  try {
+    await billing._internal.resetFailedNotices('64b000000000000000000001');
+  } finally {
+    AlarmContract.updateOne = real;
+  }
+  assert.strictEqual(calls.length, 1);
+  assert.deepStrictEqual(calls[0].filter, { _id: '64b000000000000000000001', 'reminders.failedNoticeCount': { $gt: 0 } });
+  assert.deepStrictEqual(calls[0].update, { $set: { 'reminders.failedNoticeCount': 0, 'reminders.failedNoticeForFailureAt': null } });
+});
+t('the default activation hook skips without a database and never throws', async () => {
+  const billing = require('../contracts/billing');
+  const mongoose = require('mongoose');
+  assert.notStrictEqual(mongoose.connection.readyState, 1, 'tests run without Mongo');
+  assert.deepStrictEqual(await billing._hooks.onActivated('64b000000000000000000001', { actor: 'stripe' }), { ok: false, skipped: 'no_db' });
+});
+t('afterBillingWrite fires the hook once, after the activated milestone, without blocking', async () => {
+  const billing = require('../contracts/billing');
+  const AlarmContract = require('../../models/AlarmContract');
+  const ContractEvent = require('../../models/ContractEvent');
+  const LotEvent = require('../../models/LotEvent');
+  const saved = {
+    refresh: AlarmContract.refreshStatus,
+    findById: AlarmContract.findById,
+    exists: ContractEvent.exists,
+    ceCreate: ContractEvent.create,
+    leCreate: LotEvent.create,
+    hook: billing._hooks.onActivated,
+  };
+  const id = '64b000000000000000000002';
+  const events = [];
+  const hookCalls = [];
+  let resolveHook;
+  const hookStarted = new Promise((r) => {
+    resolveHook = r;
+  });
+  AlarmContract.refreshStatus = async () => ({ from: 'awaiting_payment', to: 'active', changed: true });
+  AlarmContract.findById = () => ({ lean: async () => ({ _id: id, lot: 'l1', project: 'p1', number: 'GA-2', billing: { status: 'active' } }) });
+  ContractEvent.exists = async () => null;
+  ContractEvent.create = async (ev) => {
+    events.push(ev);
+    return ev;
+  };
+  LotEvent.create = async (ev) => ev;
+  billing._hooks.onActivated = async (contractId, opts) => {
+    hookCalls.push({ contractId: String(contractId), opts });
+    resolveHook();
+    return { ok: true };
+  };
+  try {
+    const r = await billing.afterBillingWrite(id, { actor: 'stripe', actorName: '' });
+    assert.strictEqual(r.to, 'active');
+    assert.strictEqual(events.filter((e) => e.type === 'activated').length, 1);
+    assert.strictEqual(hookCalls.length, 0, 'the hook runs after the write returns, not inside it');
+    await hookStarted;
+    assert.deepStrictEqual(hookCalls, [{ contractId: id, opts: { actor: 'stripe', actorName: '' } }]);
+    // Already activated once → no second hook call.
+    ContractEvent.exists = async () => ({ _id: 'e1' });
+    await billing.afterBillingWrite(id, { actor: 'stripe' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.strictEqual(hookCalls.length, 1);
+    assert.strictEqual(events.filter((e) => e.type === 'subscription_status').length, 1);
+    // A hook that throws is only a warning.
+    ContractEvent.exists = async () => null;
+    billing._hooks.onActivated = async () => {
+      throw new Error('pdf exploded');
+    };
+    const warned = [];
+    const realWarn = console.warn;
+    console.warn = (...args) => warned.push(args.join(' '));
+    try {
+      await billing.afterBillingWrite(id, { actor: 'stripe' });
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      console.warn = realWarn;
+    }
+    assert.ok(warned.some((w) => /welcome packet on activation failed.*pdf exploded/.test(w)), warned.join('\n'));
+  } finally {
+    AlarmContract.refreshStatus = saved.refresh;
+    AlarmContract.findById = saved.findById;
+    ContractEvent.exists = saved.exists;
+    ContractEvent.create = saved.ceCreate;
+    LotEvent.create = saved.leCreate;
+    billing._hooks.onActivated = saved.hook;
+  }
 });
 
 module.exports = done();

@@ -51,6 +51,16 @@ const deps = {
   ContractDocument: () => require('../../models/ContractDocument'),
   emails: () => require('./emails'),
   logContractEvent: (ev) => require('./eventLogger').logContractEvent(ev),
+  // Settings for the welcome email's pay link (payLinkOnSign, payLinkTtlDays).
+  // Only read over a live connection: without one (tests, a blip) the
+  // defaults apply instead of a 10 s mongoose buffering wait.
+  getSetting: async () => {
+    const mongoose = require('mongoose');
+    if (mongoose.connection.readyState !== 1) return null;
+    return require('../../models/Setting').getSingleton();
+  },
+  // The magic "set up your payment" link (services/contracts/paylink.js).
+  payNowUrl: (contract, user, opts) => require('./paylink').payNowUrl(contract, user, opts),
   now: () => new Date(),
 };
 
@@ -243,9 +253,14 @@ async function signedAttachment(c) {
  * Welcome email(s) after signing. Claims contract.portal.invitedAt (unless
  * force), upserts portal users, and sends one 'welcome' email PER USER (each
  * link is personal): users without a password get an invite token link
- * (emails.setPasswordUrl), users with one get a log-in link. The signed
- * agreement PDF (ContractDocument agreement_signed) is attached. Bumps
- * portal.inviteCount. Never throws for email failures (reported per user).
+ * (emails.setPasswordUrl), users with one get a log-in link. While the
+ * contract is awaiting its first payment and Setting.alarm.payLinkOnSign is
+ * on, every user's email also carries data.payLinkUrl — the personal magic
+ * pay link (paylink.payNowUrl, TTL Setting.alarm.payLinkTtlDays) — and the
+ * contract's payLink.sentCount / lastSentAt + one 'paylink_sent' event record
+ * that it went out. The signed agreement PDF (ContractDocument
+ * agreement_signed) is attached. Bumps portal.inviteCount. Never throws for
+ * email failures (reported per user).
  * @param {object} contract
  * @param {{actor?: string, user?: string, force?: boolean}} [opts]
  *        force:true = admin "Resend invite" (ignores the invitedAt claim, new tokens)
@@ -256,6 +271,16 @@ async function inviteContractUsers(contract, { actor = 'system', user = '', forc
   const c = await AlarmContract.findById(idStr(contract)).lean();
   if (!c) throw contractError('not_found', 'Contract not found');
   if (!isValidPackage(c.package) || c.needsAttention) return { sent: 0, skipped: 'package_missing', results: [] };
+
+  let alarm = {};
+  try {
+    const setting = await deps.getSetting();
+    alarm = (setting && setting.alarm) || {};
+  } catch (err) {
+    console.warn('[contracts] settings unavailable for the welcome email, using defaults', err.message);
+  }
+  const withPayLink = alarm.payLinkOnSign !== false && c.status === 'awaiting_payment';
+  const payLinkSentTo = [];
 
   const now = deps.now();
   if (force) {
@@ -291,15 +316,24 @@ async function inviteContractUsers(contract, { actor = 'system', user = '', forc
         const actionUrl = hasPassword
           ? emails.portalUrl(c.status === 'awaiting_payment' ? `/pay?contract=${encodeURIComponent(String(c._id))}` : '/')
           : emails.setPasswordUrl(await issueToken(u, 'invite'), 'invite');
+        const data = { actionUrl, hasPassword, recipientName: u.name || '' };
+        if (withPayLink) {
+          try {
+            data.payLinkUrl = deps.payNowUrl(c, u, { ttlDays: alarm.payLinkTtlDays });
+          } catch (err) {
+            console.warn('[contracts] pay link not added to the welcome email', String(c._id), err.message);
+          }
+        }
         const r = await emails.sendContractEmail({
           contract: c,
           kind: 'welcome',
           to: u.email,
-          data: { actionUrl, hasPassword, recipientName: u.name || '' },
+          data,
           attachments: attachment ? [attachment] : undefined,
           actor,
           actorName: user,
         });
+        if (r.ok && data.payLinkUrl) payLinkSentTo.push(u.email);
         results.push(r.ok ? { email: u.email, ok: true } : { email: u.email, ok: false, error: r.error || r.skipped || 'send_failed' });
       } catch (err) {
         results.push({ email: u.email, ok: false, error: err.message });
@@ -319,6 +353,18 @@ async function inviteContractUsers(contract, { actor = 'system', user = '', forc
       { _id: c._id },
       { $inc: { 'portal.inviteCount': 1 }, $set: { 'portal.inviteFailures': 0, 'portal.lastInviteFailureAt': null } }
     );
+    if (payLinkSentTo.length) {
+      // Once per invite run, emails only — never the token.
+      await AlarmContract.updateOne({ _id: c._id }, { $inc: { 'payLink.sentCount': 1 }, $set: { 'payLink.lastSentAt': now } });
+      await deps.logContractEvent({
+        contract: c,
+        type: 'paylink_sent',
+        actor,
+        actorName: user,
+        message: `Payment set-up link included in the welcome email to ${payLinkSentTo.join(', ')}`,
+        meta: { emails: payLinkSentTo, sent: payLinkSentTo.length, via: 'welcome' },
+      });
+    }
   } else if (!force) {
     // Nothing went out (no email on file, SMTP down …): give the claim back
     // so the contract shows "not invited" and Resend invite / a retry works.

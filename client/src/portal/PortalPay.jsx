@@ -1,26 +1,144 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, useLocation, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { fmtMoney } from '../components/contracts/bits.jsx';
-import { usePortalAuth, errText, fmtDate, dayOrdinal } from './portalAuth.jsx';
+import PortalShell from './PortalShell.jsx';
+import { usePortalAuth, useBrand, usePortalTitle, errText, fmtDate, dayOrdinal, readHashToken, stripHash } from './portalAuth.jsx';
 
 const POLL_EVERY_MS = 2000;
 const POLL_FOR_MS = 30000;
 
 // /portal/pay?contract=<id> — the target of every "set up your payment"
-// email. Checkout sessions are created fresh on each click (their URLs
-// expire), and the page never takes "?checkout=success" at its word: only the
-// server's view of the contract, which the Stripe webhook updates, counts.
+// email, and of the magic pay link /portal/pay?contract=<id>#t=<token>
+// (design §4.5). Checkout sessions are created fresh on each click (their
+// URLs expire), and the page never takes "?checkout=success" at its word:
+// only the server's view of the contract, which the Stripe webhook updates,
+// counts.
+//
+// This page is routed OUTSIDE PortalProtected (PortalApp) so the token can
+// be exchanged before any redirect to the login page:
+//   #t= present → POST /api/portal/auth/paylink { token } → session cookie →
+//   refresh /me → the pay page, with a note suggesting a password for later
+//   #t= present but refused (expired, replaced, tampered) → a friendly
+//   "this link has expired" card with the login / forgot links
+//   no token, no session → the login page, remembering this address
 export default function PortalPay() {
+  const { me, loading, loginWithPayLink } = usePortalAuth();
+  const location = useLocation();
+  // Read once, before the effect below strips it from the address bar.
+  const [token] = useState(() => readHashToken());
+  // exchanging | ok | failed | none
+  const [phase, setPhase] = useState(token ? 'exchanging' : 'none');
+  const [exchangeErr, setExchangeErr] = useState(null);
+  const [linkedId, setLinkedId] = useState('');
+  // The one exchange per page load. StrictMode (dev) runs the effect, its
+  // cleanup and the effect again: the POST lives in this ref so it is sent
+  // once (the audit trail stays honest), and every run of the effect
+  // subscribes to the same promise, so the run that survives is the one that
+  // sees the answer; the page never waits on a discarded result.
+  const exchangeRef = useRef(null);
+
+  useEffect(() => {
+    stripHash();
+    if (!token) return undefined;
+    if (!exchangeRef.current) exchangeRef.current = loginWithPayLink(token);
+    let cancelled = false;
+    exchangeRef.current
+      .then((r) => {
+        if (cancelled) return;
+        const m = /contract=([^&#]+)/.exec((r && r.next) || '');
+        if (m) setLinkedId(decodeURIComponent(m[1]));
+        setPhase('ok');
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setExchangeErr(e);
+        setPhase('failed');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (loading || phase === 'exchanging') {
+    // Branded from the first paint: the emailed link lands here.
+    return (
+      <PortalShell plain>
+        <h1>Set up payment</h1>
+        <div className="card portal-banner" role="status">
+          <h3>{phase === 'exchanging' ? 'Opening your payment page…' : 'Loading…'}</h3>
+          <p className="muted">{phase === 'exchanging' ? 'Checking your payment link. This only takes a moment.' : 'One moment, please.'}</p>
+          <div className="portal-progress" aria-hidden="true">
+            <span />
+          </div>
+        </div>
+      </PortalShell>
+    );
+  }
+  if (!me) {
+    if (phase === 'failed') {
+      return (
+        <PortalShell>
+          <PayLinkExpired error={exchangeErr} returnTo={location.pathname + location.search} />
+        </PortalShell>
+      );
+    }
+    return <Navigate to="/portal/login" replace state={{ from: location }} />;
+  }
+  return (
+    <PortalShell>
+      <PayPage viaPayLink={phase === 'ok'} preferredId={linkedId} />
+    </PortalShell>
+  );
+}
+
+// 401 / 400 from the token exchange: the link is expired, replaced or
+// incomplete. Password login and "Forgot password" (which emails a fresh
+// link) are the ways forward.
+function PayLinkExpired({ error, returnTo }) {
+  const brand = useBrand();
+  usePortalTitle('Payment link expired');
+  const status = Number(error && error.status);
+  const serverText = status === 401 || status === 400 ? errText(error, '') : '';
+  return (
+    <>
+      <h1>Set up payment</h1>
+      <div className="card alert alert-warn portal-banner" role="alert">
+        <h3>This payment link has expired</h3>
+        <p className="muted">
+          {serverText ? `${serverText} ` : ''}
+          Payment links work for a limited time. Log in with your email and password to continue, or use <em>Forgot password</em> to get a new
+          link by email.
+        </p>
+        <div className="portal-actions">
+          <Link to="/portal/login" state={{ from: { pathname: '/portal/pay', search: returnTo.includes('?') ? returnTo.slice(returnTo.indexOf('?')) : '' } }} className="btn-link portal-cta">
+            Log in
+          </Link>
+          <Link to="/portal/forgot" className="btn-link">
+            Forgot password / get a new link
+          </Link>
+        </div>
+      </div>
+      <p className="muted portal-fine">
+        Questions? Contact {brand.companyName}
+        {brand.phone ? ` at ${brand.phone}` : ''}.
+      </p>
+    </>
+  );
+}
+
+function PayPage({ viaPayLink, preferredId }) {
   const { me, refresh } = usePortalAuth();
+  const brand = useBrand();
   const [params] = useSearchParams();
   const contracts = (me && me.contracts) || [];
   const tz = me && me.timezone;
-  const requested = params.get('contract');
+  const requested = params.get('contract') || preferredId;
   const checkoutResult = params.get('checkout'); // success | cancel | null
   const sessionId = params.get('session_id') || '';
   const summary =
     contracts.find((x) => x.id === requested) ||
+    contracts.find((x) => x.id === preferredId) ||
     contracts.find((x) => x.status === 'awaiting_payment') ||
     contracts[0] ||
     null;
@@ -31,9 +149,7 @@ export default function PortalPay() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
-  useEffect(() => {
-    document.title = 'Set up payment · Genius Smart Home';
-  }, []);
+  usePortalTitle('Set up payment');
 
   useEffect(() => {
     if (!id) return undefined;
@@ -84,6 +200,7 @@ export default function PortalPay() {
   }
 
   const pricing = c && c.pricing;
+  const taxLabel = (c && c.taxLabel) || 'HST';
 
   return (
     <>
@@ -93,6 +210,20 @@ export default function PortalPay() {
           Back to my account
         </Link>
       </div>
+
+      {viaPayLink && (
+        <div className="portal-note" role="note">
+          <div>
+            <strong>You're in through your payment link.</strong>
+            <div className="muted portal-fine" style={{ margin: 0 }}>
+              Create a password to come back later for receipts, your documents and your card details.
+            </div>
+          </div>
+          <Link to="/portal/forgot" className="btn-link">
+            Create a password
+          </Link>
+        </div>
+      )}
 
       {checkoutResult === 'cancel' && (
         <div className="card alert alert-warn portal-banner">
@@ -108,13 +239,12 @@ export default function PortalPay() {
         <div className="card">
           {['active', 'past_due', 'unpaid'].includes(c.status) ? (
             <p style={{ margin: 0 }}>
-              Your monthly payment is already set up. <Link to={`/portal?contract=${id}`}>View your account</Link> to see
-              payments or update your card.
+              Your monthly payment is already set up. <Link to={`/portal?contract=${id}`}>View your account</Link> to see payments or update your
+              card.
             </p>
           ) : (
             <p className="muted" style={{ margin: 0 }}>
-              There's no payment to set up for this agreement right now.{' '}
-              <Link to={`/portal?contract=${id}`}>Back to my account</Link>
+              There's no payment to set up for this agreement right now. <Link to={`/portal?contract=${id}`}>Back to my account</Link>
             </p>
           )}
         </div>
@@ -124,17 +254,18 @@ export default function PortalPay() {
         <div className="card alert alert-warn portal-banner">
           <h3>We're confirming your package</h3>
           <p className="muted">
-            We need to confirm which monitoring package you chose before payment can be set up. Genius Smart Home will
-            contact you shortly.
+            We need to confirm which monitoring package you chose before payment can be set up. {brand.companyName} will contact you shortly.
           </p>
         </div>
       )}
 
       {c && c.status === 'awaiting_payment' && !c.needsAttention && (
         <section className="card portal-pay">
-          <div className="portal-pay-pkg">{c.packageLabel}</div>
+          <div className="portal-pay-pkg">{c.packageLabel || 'Alarm monitoring'}</div>
           <div className="muted portal-pay-prop">
-            {[c.property.address, c.property.lotNumber ? `Lot ${c.property.lotNumber}` : ''].filter(Boolean).join(' · ')}
+            {[c.property.address, c.property.lotNumber ? `Lot ${c.property.lotNumber}` : '', c.accountNumber ? `Account ${c.accountNumber}` : '']
+              .filter(Boolean)
+              .join(' · ')}
           </div>
 
           {pricing && (
@@ -145,7 +276,9 @@ export default function PortalPay() {
                   <dd>{fmtMoney(pricing.unitCents)}</dd>
                 </div>
                 <div>
-                  <dt>HST ({(pricing.taxBps || 1300) / 100}%)</dt>
+                  <dt>
+                    {taxLabel} ({(pricing.taxBps || 1300) / 100}%)
+                  </dt>
                   <dd>{fmtMoney(pricing.taxCents)}</dd>
                 </div>
                 <div className="portal-pay-total">
@@ -154,8 +287,8 @@ export default function PortalPay() {
                 </div>
               </dl>
               <p className="portal-pay-then">
-                Then {fmtMoney(pricing.totalCents)} (including HST) on the {dayOrdinal(new Date(), tz)} of each month.
-                You can update your card at any time from your account.
+                Then {fmtMoney(pricing.totalCents)} (including {taxLabel}) on the {dayOrdinal(new Date(), tz)} of each month. You can update your
+                card at any time from your account.
               </p>
             </>
           )}
@@ -173,8 +306,7 @@ export default function PortalPay() {
             </div>
           )}
           <p className="muted portal-fine">
-            You'll enter your card on a secure page run by Stripe, our payment processor. Genius never sees your full
-            card number.
+            You'll enter your card on a secure page run by Stripe, our payment processor. {brand.companyName} never sees your full card number.
           </p>
         </section>
       )}
@@ -258,10 +390,8 @@ function CheckoutConfirm({ id, sessionId, tz, contract, onSettled }) {
           <p className="muted">
             Thank you. Your monitoring is active
             {status && status.card ? ` and your card ending ${status.card.last4} is on file` : ''}.
-            {status && status.nextChargeAt
-              ? ` Your next payment${total ? ` of ${total}` : ''} is on ${fmtDate(status.nextChargeAt, tz)}.`
-              : ''}{' '}
-            A receipt is on its way by email.
+            {status && status.nextChargeAt ? ` Your next payment${total ? ` of ${total}` : ''} is on ${fmtDate(status.nextChargeAt, tz)}.` : ''} A
+            receipt is on its way by email, and your welcome packet follows.
           </p>
           <Link to={home} className="btn-link portal-cta">
             Go to my account
@@ -281,8 +411,8 @@ function CheckoutConfirm({ id, sessionId, tz, contract, onSettled }) {
         <div className="card alert portal-banner" role="status">
           <h3>Confirmation is on its way</h3>
           <p className="muted">
-            We haven't received confirmation from our payment processor yet. There's no need to pay again: we'll email
-            you as soon as it's confirmed, and your account will update.
+            We haven't received confirmation from our payment processor yet. There's no need to pay again: we'll email you as soon as it's
+            confirmed, and your account will update.
           </p>
           <Link to={home} className="btn-link portal-cta">
             Go to my account

@@ -3,7 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { downloadFile } from '../download.js';
 import { fmtMoney, PACKAGE_LABEL, CONTRACT_STATUS_META, PAYMENT_META } from '../components/contracts/bits.jsx';
-import { usePortalAuth, errText, fmtDate, fmtShortDate } from './portalAuth.jsx';
+import { usePortalAuth, useBrand, usePortalTitle, errText, fmtDate, fmtShortDate } from './portalAuth.jsx';
 
 // Labels a homeowner reads. The admin wording ("Awaiting payment setup",
 // "Unpaid") is staff-facing; these say the same thing in plain terms.
@@ -19,9 +19,24 @@ const HOME_STATUS = {
   canceled: { label: 'Cancelled', badge: 'completed' },
 };
 
+// Fallback labels; the server sends `label` with each document (v2).
 const DOC_LABEL = {
   agreement_signed: 'Signed monitoring agreement',
   certificate: 'Signing certificate',
+  welcome_packet: 'Welcome packet',
+  code_sheet: 'Code sheet',
+};
+const DOC_HINT = {
+  agreement_signed: 'Your signed copy of the agreement.',
+  certificate: 'DocuSign’s record of who signed and when.',
+  welcome_packet: 'What is installed, how monitoring works and who to call.',
+  code_sheet: 'Your passcodes and PINs: keep it somewhere safe and private.',
+};
+
+const INSTALL_LABEL = {
+  pending: { label: 'Installation to be scheduled', badge: 'pending' },
+  scheduled: { label: 'Installation scheduled', badge: 'contacted' },
+  installed: { label: 'Installed', badge: 'ok' },
 };
 
 function StatusBadge({ status }) {
@@ -58,16 +73,17 @@ async function openBillingPortal(id, setErr, setBusy) {
   }
 }
 
-function StatusBanner({ c, tz, onManageCard, cardBusy }) {
+function StatusBanner({ c, tz, brand, onManageCard, cardBusy }) {
   const payLink = `/portal/pay?contract=${c.id}`;
+  const taxLabel = c.taxLabel || 'HST';
   if (c.status === 'awaiting_payment') {
     if (c.needsAttention === 'package_missing') {
       return (
         <div className="card alert alert-warn portal-banner">
           <h3>We're confirming your package</h3>
           <p className="muted">
-            Your agreement is signed, but we need to confirm which monitoring package you chose. Genius Smart Home
-            will contact you shortly; there's nothing you need to do yet.
+            Your agreement is signed, but we need to confirm which monitoring package you chose. {brand.companyName} will contact you shortly;
+            there's nothing you need to do yet.
           </p>
         </div>
       );
@@ -78,17 +94,15 @@ function StatusBanner({ c, tz, onManageCard, cardBusy }) {
         {c.actions.checkout ? (
           <>
             <p className="muted">
-              Your agreement is signed. Add a card to start monitoring: the first payment of{' '}
-              {fmtMoney(c.pricing && c.pricing.totalCents)} (including HST) is charged today, then monthly.
+              Your agreement is signed. Add a card to start monitoring: the first payment of {fmtMoney(c.pricing && c.pricing.totalCents)}{' '}
+              (including {taxLabel}) is charged today, then monthly.
             </p>
             <Link to={payLink} className="btn-link portal-cta">
               Set up payment
             </Link>
           </>
         ) : (
-          <p className="muted">
-            Online payment setup isn't available right now. Genius Smart Home will be in touch, or check back later.
-          </p>
+          <p className="muted">Online payment setup isn't available right now. {brand.companyName} will be in touch, or check back later.</p>
         )}
       </div>
     );
@@ -130,7 +144,7 @@ function StatusBanner({ c, tz, onManageCard, cardBusy }) {
         <h3>Monitoring cancelled</h3>
         <p className="muted">
           {c.billing.endedAt ? `Monitoring ended on ${fmtDate(c.billing.endedAt, tz)}. ` : ''}
-          Contact Genius Smart Home if you'd like to restart it.
+          Contact {brand.companyName} if you'd like to restart it.
         </p>
       </div>
     );
@@ -148,6 +162,7 @@ function StatusBanner({ c, tz, onManageCard, cardBusy }) {
 
 export default function PortalHome() {
   const { me } = usePortalAuth();
+  const brand = useBrand();
   const [params, setParams] = useSearchParams();
   const contracts = (me && me.contracts) || [];
   const tz = me && me.timezone;
@@ -162,9 +177,7 @@ export default function PortalHome() {
   const [remMsg, setRemMsg] = useState('');
   const [docBusy, setDocBusy] = useState('');
 
-  useEffect(() => {
-    document.title = 'My account · Genius Smart Home';
-  }, []);
+  usePortalTitle('My account');
 
   const load = useCallback(async () => {
     if (!selectedId) return;
@@ -190,8 +203,8 @@ export default function PortalHome() {
         <h1>My account</h1>
         <div className="card">
           <p className="muted" style={{ margin: 0 }}>
-            There's no monitoring agreement on this account yet. If you think that's a mistake, contact Genius Smart
-            Home using the details below.
+            There's no monitoring agreement on this account yet. If you think that's a mistake, contact {brand.companyName} using the details
+            below.
           </p>
         </div>
         <HelpCard support={me && me.support} />
@@ -217,7 +230,7 @@ export default function PortalHome() {
     setActionErr('');
     setDocBusy(kind);
     try {
-      await downloadFile(`/api/portal/contracts/${c.id}/documents/${kind}`, `${c.number}-${kind}.pdf`);
+      await downloadFile(`/api/portal/contracts/${c.id}/documents/${kind}`, `${c.number}-${kind.replace(/_/g, '-')}.pdf`);
     } catch (ex) {
       setActionErr(errText(ex, 'The document could not be downloaded. Please try again.'));
     } finally {
@@ -228,6 +241,11 @@ export default function PortalHome() {
   const manageCard = () => openBillingPortal(c.id, setActionErr, setCardBusy);
   const pricing = c && c.pricing;
   const card = c && c.billing && c.billing.card;
+  const taxLabel = (c && c.taxLabel) || 'HST';
+  const install = c ? INSTALL_LABEL[c.installationStatus] || INSTALL_LABEL.pending : null;
+  const system = (c && c.system) || {};
+  const hasSystem = Object.values(system).some(Boolean);
+  const documents = (c && c.documents) || [];
 
   return (
     <>
@@ -236,11 +254,7 @@ export default function PortalHome() {
         {contracts.length > 1 && (
           <label className="portal-select">
             <span>Home</span>
-            <select
-              value={selectedId}
-              onChange={(e) => setParams({ contract: e.target.value }, { replace: true })}
-              aria-label="Choose a home"
-            >
+            <select value={selectedId} onChange={(e) => setParams({ contract: e.target.value }, { replace: true })} aria-label="Choose a home">
               {contracts.map((x) => (
                 <option key={x.id} value={x.id}>
                   {propertyLine(x.property) || x.number}
@@ -268,7 +282,7 @@ export default function PortalHome() {
             {c.property && c.property.model ? ` · ${c.property.model}` : ''} · Agreement {c.number}
           </div>
 
-          <StatusBanner c={c} tz={tz} onManageCard={manageCard} cardBusy={cardBusy} />
+          <StatusBanner c={c} tz={tz} brand={brand} onManageCard={manageCard} cardBusy={cardBusy} />
           {actionErr && (
             <div className="error" role="alert">
               {actionErr}
@@ -276,6 +290,15 @@ export default function PortalHome() {
           )}
 
           <div className="tiles portal-tiles">
+            {c.accountNumber && (
+              <div className="tile">
+                <div className="label">Account</div>
+                <div className="value portal-tile-text portal-account-num">{c.accountNumber}</div>
+                <div className="portal-tile-sub">
+                  <span className={`badge ${install.badge}`}>{install.label}</span>
+                </div>
+              </div>
+            )}
             <div className="tile">
               <div className="label">Package</div>
               <div className="value portal-tile-text">{c.packageLabel || PACKAGE_LABEL[c.package] || 'Being confirmed'}</div>
@@ -285,7 +308,7 @@ export default function PortalHome() {
               <div className="value">{pricing ? fmtMoney(pricing.totalCents) : '—'}</div>
               {pricing && (
                 <div className="portal-tile-sub muted">
-                  {fmtMoney(pricing.unitCents)} + {fmtMoney(pricing.taxCents)} HST
+                  {fmtMoney(pricing.unitCents)} + {fmtMoney(pricing.taxCents)} {taxLabel}
                 </div>
               )}
             </div>
@@ -301,6 +324,55 @@ export default function PortalHome() {
               </div>
             </div>
           </div>
+
+          {(c.accountNumber || hasSystem || c.installationStatus === 'installed') && (
+            <section className="card">
+              <h3 className="portal-card-title">Your system</h3>
+              <div className="portal-kv">
+                {c.accountNumber && (
+                  <div>
+                    <div className="k">Monitoring account</div>
+                    <div className="portal-account-num">{c.accountNumber}</div>
+                  </div>
+                )}
+                <div>
+                  <div className="k">Installation</div>
+                  <div>
+                    {install.label}
+                    {c.installationStatus === 'installed' && c.installedOn ? ` · ${fmtShortDate(c.installedOn, 'UTC')}` : ''}
+                  </div>
+                </div>
+                {system.panelModel && (
+                  <div>
+                    <div className="k">Panel</div>
+                    <div>{system.panelModel}</div>
+                  </div>
+                )}
+                {system.keypads && (
+                  <div>
+                    <div className="k">Keypads</div>
+                    <div>{system.keypads}</div>
+                  </div>
+                )}
+                {system.connection && (
+                  <div>
+                    <div className="k">Connection</div>
+                    <div>{system.connection}</div>
+                  </div>
+                )}
+                {system.appName && (
+                  <div>
+                    <div className="k">Mobile app</div>
+                    <div>{system.appName}</div>
+                  </div>
+                )}
+              </div>
+              <p className="muted portal-fine">
+                Your passcodes and PINs are on the code sheet {brand.companyName} gives you at installation. Keep it private; call us if you need a
+                new one.
+              </p>
+            </section>
+          )}
 
           {(card || c.actions.manageCard) && (
             <section className="card">
@@ -328,7 +400,7 @@ export default function PortalHome() {
                   </button>
                 )}
               </div>
-              <p className="muted portal-fine">Card details are handled securely by Stripe; Genius never sees your full card number.</p>
+              <p className="muted portal-fine">Card details are handled securely by Stripe; {brand.companyName} never sees your full card number.</p>
             </section>
           )}
 
@@ -344,7 +416,7 @@ export default function PortalHome() {
                   <thead>
                     <tr>
                       <th>Date</th>
-                      <th>Amount</th>
+                      <th className="portal-num">Amount</th>
                       <th>Status</th>
                       <th>Receipt</th>
                     </tr>
@@ -360,9 +432,13 @@ export default function PortalHome() {
                             </div>
                           )}
                         </td>
-                        <td className="nowrap">
+                        <td className="nowrap portal-num">
                           {fmtMoney(p.totalCents)}
-                          {p.taxCents > 0 && <div className="muted portal-fine">incl. {fmtMoney(p.taxCents)} HST</div>}
+                          {p.taxCents > 0 && (
+                            <div className="muted portal-fine">
+                              incl. {fmtMoney(p.taxCents)} {taxLabel}
+                            </div>
+                          )}
                         </td>
                         <td>
                           <PaymentStatus p={p} />
@@ -390,17 +466,20 @@ export default function PortalHome() {
 
           <section className="card">
             <h3 className="portal-card-title">Documents</h3>
-            {c.documents.length === 0 ? (
+            {documents.length === 0 ? (
               <p className="muted" style={{ margin: 0 }}>
-                Your signed agreement will appear here once everyone has signed.
+                {['awaiting_payment', 'active', 'past_due', 'unpaid'].includes(c.status)
+                  ? 'Your signed agreement appears here once it is stored; your welcome packet follows your first payment.'
+                  : 'Your signed agreement will appear here once everyone has signed.'}
               </p>
             ) : (
               <ul className="portal-docs">
-                {c.documents.map((d) => (
+                {documents.map((d) => (
                   <li key={d.kind}>
                     <div>
-                      <div>{DOC_LABEL[d.kind] || d.filename}</div>
+                      <div>{d.label || DOC_LABEL[d.kind] || d.filename}</div>
                       <div className="muted portal-fine">
+                        {DOC_HINT[d.kind] ? `${DOC_HINT[d.kind]} ` : ''}
                         PDF{d.size ? ` · ${Math.max(1, Math.round(d.size / 1024))} KB` : ''}
                         {d.createdAt ? ` · ${fmtShortDate(d.createdAt, tz)}` : ''}
                       </div>
@@ -418,19 +497,12 @@ export default function PortalHome() {
             <section className="card">
               <h3 className="portal-card-title">Email preferences</h3>
               <label className="portal-check">
-                <input
-                  type="checkbox"
-                  checked={c.reminders.enabled}
-                  disabled={remBusy}
-                  onChange={(e) => toggleReminders(e.target.checked)}
-                />
+                <input type="checkbox" checked={c.reminders.enabled} disabled={remBusy} onChange={(e) => toggleReminders(e.target.checked)} />
                 <span>
                   Email me {c.reminders.daysBefore} {c.reminders.daysBefore === 1 ? 'day' : 'days'} before each payment
                 </span>
               </label>
-              {!c.reminders.globalEnabled && (
-                <p className="muted portal-fine">Payment reminder emails are currently paused for all customers.</p>
-              )}
+              {!c.reminders.globalEnabled && <p className="muted portal-fine">Payment reminder emails are currently paused for all customers.</p>}
               <p className="muted portal-fine">
                 Receipts and notices about failed payments are always sent.
                 {remMsg && <span className={remMsg === 'Saved.' ? 'portal-saved' : 'portal-save-err'}> {remMsg}</span>}
@@ -446,16 +518,27 @@ export default function PortalHome() {
 }
 
 function HelpCard({ support }) {
+  const brand = useBrand();
   const s = support || {};
+  const name = s.name || brand.companyName;
+  const phone = s.phone || brand.phone;
+  const email = s.email || brand.email;
+  const site = brand.website ? brand.website.replace(/^https?:\/\//, '') : '';
   return (
     <section className="card portal-help">
       <h3 className="portal-card-title">Need help?</h3>
       <p className="muted" style={{ marginTop: 0 }}>
-        Questions about your monitoring, your agreement or a payment? Contact {s.name || 'Genius Smart Home'}.
+        Questions about your monitoring, your agreement or a payment? Contact {name}.
+        {brand.tagline ? ` ${brand.tagline}.` : ''}
       </p>
       <div className="portal-contacts">
-        {s.phone && <a href={`tel:${s.phone.replace(/[^\d+]/g, '')}`}>{s.phone}</a>}
-        {s.email && <a href={`mailto:${s.email}`}>{s.email}</a>}
+        {phone && <a href={`tel:${phone.replace(/[^\d+]/g, '')}`}>{phone}</a>}
+        {email && <a href={`mailto:${email}`}>{email}</a>}
+        {site && (
+          <a href={`https://${site}`} target="_blank" rel="noopener noreferrer">
+            {site}
+          </a>
+        )}
       </div>
     </section>
   );

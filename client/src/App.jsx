@@ -17,6 +17,9 @@ import CalendlyEvents from './pages/CalendlyEvents.jsx';
 import Reports from './pages/Reports.jsx';
 import Reviews from './pages/Reviews.jsx';
 import Contracts from './pages/Contracts.jsx';
+import Clients from './pages/Clients.jsx';
+import Revenue from './pages/Revenue.jsx';
+import MonitoringSettings from './pages/MonitoringSettings.jsx';
 import ContractDetail from './pages/ContractDetail.jsx';
 import ContractSigningReturn from './pages/ContractSigningReturn.jsx';
 import PortalApp from './portal/PortalApp.jsx';
@@ -75,6 +78,11 @@ export default function App() {
         <Route path="/reports" element={<Reports />} />
         <Route path="/reviews" element={<Reviews />} />
         <Route path="/contracts" element={<Contracts />} />
+        {/* Monitoring sub-pages are static segments, declared before the
+            dynamic contract page so the intent is explicit. */}
+        <Route path="/contracts/clients" element={<Clients />} />
+        <Route path="/contracts/revenue" element={<Revenue />} />
+        <Route path="/contracts/settings" element={<MonitoringSettings />} />
         <Route path="/contracts/:id" element={<ContractDetail />} />
         <Route path="/settings" element={<Settings />} />
         {/* Unknown paths get a real 404 inside the app shell instead of a

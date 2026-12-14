@@ -97,8 +97,9 @@ Every template (PDF and email) sees the same object. All values are strings or a
 
 ```
 brand.{companyName, legalName, tagline, monitoringCentreName, phone, phoneDigits, email, website, address, emergencyNumber, primaryColor, darkColor}
-homeowner.{name ('Alex Bottoni' or 'Alex and Christina Bottoni'), firstName, primary.{name, email, phone}, names[]}
+homeowner.{name ('Jordan Example' or 'Jordan and Casey Example'), firstName, primary.{name, email, phone}, names[]}
 purchasers[] {name, email, phone, roleLabel}
+packages[] {key, label, desc, unit, tax, total, unitCents, taxCents, totalCents, line}   // enabled packages at the configured prices; pricing.packagesLine = "$24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring"
 property.{address, lotNumber, projectName, model, closingDate}
 account.{number, installedOn, installedBy, installationStatus, installationStatusLabel, monitoredBy}
 system.{panelModel, keypads, sensors, connection, appName, notes}
@@ -173,8 +174,15 @@ POST   /:id/documents/generate         { kind: 'code_sheet'|'welcome_packet'|'bo
 GET    /:id/documents/code-sheet.pdf   (inline, never stored unless ?store=1)
 GET    /:id/documents/welcome-packet.pdf
 POST   /:id/send-welcome-packet        → detail (generates if missing, emails with attachment)
-POST   /:id/send-pay-link              → { url } + detail (S3 paylink, S2b route)
-GET    /clients?…                      (S3 contractsExtra) rows: contract row + alarm {accountNumber, installationStatus, installedOn} + documents {signed, certificate, codeSheet, welcomePacket: {id, createdAt}|null} + payLink + codesVersion
+POST   /:id/send-pay-link              { reveal?: true } → { urls: [{ email, url }], sent, revealed } + detail
+                                       (S3 paylink, S2b route). `url` is the password-protected pay page unless
+                                       reveal=true, which returns the magic #t= links and logs admin_action {revealed}.
+                                       Skips map to errors: no_signer_email 400, invalid_state 409, package_missing 409.
+GET    /clients?status&project&q&installation=pending|scheduled|installed&account=with|without&docs=missing&sort&page&limit
+                                       (S3 contractsExtra) → { items, total, page, pages, summary: { total, withAccount, installed,
+                                       scheduled, awaitingInstall, awaitingPayment, active, pastDue, documentsMissing } }
+                                       rows: contract row + alarm {accountNumber, installationStatus, installedOn, usersCount} +
+                                       documents {signed, certificate, codeSheet, welcomePacket: {id, createdAt}|null} + payLink + codesVersion
 GET    /analytics?months=12&project=   (S3) see §4.8
 GET    /payments.csv?from=&to=&project= (S3)
 GET    /webhooks?status=&limit=        (S3) WebhookEvent rows (no payloads)
@@ -185,10 +193,10 @@ Templates (`/api/contracts/templates`, S2a `contractTemplates.js`, mounted befor
 GET    /                               list (key, kind, name, enabled, version, updatedAt)
 GET    /placeholders                   the context keys with a sample value, grouped, + block tags
 GET    /:key                           full template (+ `default` text)
-PUT    /:key                           { subject, title, subtitle, headerNote, cover, body, enabled } → template (history +1)
-POST   /:key/reset                     → default restored
+PUT    /:key                           { subject, title, subtitle, headerNote, cover, body, enabled, version? } → template (history +1; 409 invalid_state when `version` is stale)
+POST   /:key/reset                     { version? } → default restored (same stale-version guard)
 POST   /:key/preview                   { body?, subject?, contractId? } → { subject, html } (email) or { html: text preview } … for PDFs returns application/pdf when Accept: application/pdf or ?pdf=1
-POST   /:key/test                      { to, contractId? } → sends the email kind to `to` (email templates only)
+POST   /:key/test                      { to, contractId? } → marked test send ([Test] subject, no internal BCC; welcome_packet attaches the sample packet) → { ok, to, messageId, test: true, attachments }
 ```
 Settings (`/api/settings`, S1):
 ```

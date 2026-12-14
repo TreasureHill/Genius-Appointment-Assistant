@@ -179,7 +179,22 @@ async function migrateAlarmDefaults() {
   }
 }
 
+// Monitoring v2: the editable document / email templates. Inserts only the
+// keys that are missing, so an admin's edits are never overwritten; without a
+// DB connection it logs and returns { inserted: 0, skipped: true }.
+async function seedDocumentTemplates() {
+  try {
+    const r = await require('../services/contracts/templates').seedDocumentTemplates();
+    if (r && r.inserted) console.log(`[seed] document templates: ${r.inserted} inserted`);
+    return r;
+  } catch (err) {
+    console.error('[seed] document templates failed:', err.message);
+    return { inserted: 0, skipped: true, error: err.message };
+  }
+}
+
 module.exports = {
+  seedDocumentTemplates,
   migrateAlarmDefaults,
   seedAdmin,
   seedStarterTemplates,

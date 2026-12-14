@@ -11,8 +11,9 @@ import './portal.css';
 
 // Homeowner portal (/portal/*). Mounted in App.jsx OUTSIDE the admin
 // Protected layout, with its own session (PortalAuthProvider against
-// /api/portal/me). Deliberately no TimezoneProvider: that loads the
-// admin-only /api/settings; the portal gets its timezone from /me.
+// /api/portal/me) and its own branding (GET /api/portal/brand). Deliberately
+// no TimezoneProvider: that loads the admin-only /api/settings; the portal
+// gets its timezone from /me.
 
 // The app-wide ErrorBoundary's recovery button goes to the admin dashboard,
 // which a homeowner can't open. This one keeps them inside the portal.
@@ -47,7 +48,7 @@ class PortalErrorBoundary extends Component {
 }
 
 // Logged-out visitors go to the login page, remembering where they were
-// headed (an emailed /portal/pay?contract=… link, for instance).
+// headed (an emailed /portal?contract=… link, for instance).
 function PortalProtected() {
   const { me, loading } = usePortalAuth();
   const location = useLocation();
@@ -73,9 +74,13 @@ export default function PortalApp() {
           <Route path="forgot" element={<PortalForgot />} />
           <Route path="set-password" element={<PortalSetPassword mode="set" />} />
           <Route path="reset" element={<PortalSetPassword mode="reset" />} />
+          {/* The pay page guards itself: /portal/pay#t=<token> (the magic
+              "set up your payment" link) must be reachable WITHOUT a session
+              so it can exchange the token first; otherwise it behaves like a
+              protected page. */}
+          <Route path="pay" element={<PortalPay />} />
           <Route element={<PortalProtected />}>
             <Route index element={<PortalHome />} />
-            <Route path="pay" element={<PortalPay />} />
             <Route path="*" element={<Navigate to="/portal" replace />} />
           </Route>
         </Routes>
