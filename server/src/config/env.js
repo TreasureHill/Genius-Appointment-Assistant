@@ -243,10 +243,31 @@ function secretProblems({ nodeEnv, jwtSecret, portalSecret }) {
 env.secretProblems = secretProblems;
 env.DEFAULT_JWT_SECRET = DEFAULT_JWT_SECRET;
 
+// Boot-time warnings (production only): settings that work but are unsafe.
+// The .env.example placeholder is public, so it is as good as no secret; a
+// derived encryption key ties the panel codes to JWT_SECRET for ever.
+const EXAMPLE_JWT_SECRET = 'change-me-to-a-long-random-string';
+function secretWarnings({ nodeEnv, jwtSecret, encryptionKeyDerived }) {
+  const warnings = [];
+  if (nodeEnv !== 'production') return warnings;
+  if (jwtSecret === EXAMPLE_JWT_SECRET) {
+    warnings.push('JWT_SECRET is the placeholder from .env.example, which is public: anyone can sign admin logins. Set a long random value in .env and restart.');
+  }
+  if (encryptionKeyDerived) {
+    warnings.push('APP_ENCRYPTION_KEY is not set: panel codes are encrypted with a key derived from JWT_SECRET, so changing JWT_SECRET later makes existing codes unreadable. Set APP_ENCRYPTION_KEY in .env before generating any codes.');
+  }
+  return warnings;
+}
+env.secretWarnings = secretWarnings;
+env.EXAMPLE_JWT_SECRET = EXAMPLE_JWT_SECRET;
+
 {
   const problems = secretProblems({ nodeEnv: env.nodeEnv, jwtSecret: env.jwtSecret, portalSecret: env.portal.jwtSecret });
   if (problems.length) {
     throw new Error(`[env] refusing to start:\n  - ${problems.join('\n  - ')}`);
+  }
+  for (const w of secretWarnings({ nodeEnv: env.nodeEnv, jwtSecret: env.jwtSecret, encryptionKeyDerived: env.encryptionKeyDerived })) {
+    console.warn(`[env] ${w}`);
   }
   if (env.isProduction && !env.appUrl.startsWith('https://')) {
     console.warn('[env] APP_URL is not https — portal links and the DocuSign webhook need a public https URL');
