@@ -14,6 +14,7 @@ const { contractError, sendError, httpErrorFor } = require('../services/contract
 const { assertCan, ACTION_GUARDS } = require('../services/contracts/status');
 const { logContractEvent } = require('../services/contracts/eventLogger');
 const { resolveScheduleTimezone, DEFAULT_TIMEZONE } = require('../services/sendWindow');
+const { can } = require('../services/access');
 const metrics = require('../services/contracts/metrics');
 const envelopeSync = require('../services/contracts/envelopeSync');
 const agreementPdf = require('../services/contracts/agreementPdf');
@@ -574,8 +575,14 @@ router.post(
       createdBy: who(req),
     }).save(); // E11000 on the one-current-per-lot index → 409 contract_exists
 
+    // "Save to the lot" rewrites the lot's buyers and model, which are Genius
+    // Appointments data (its reminders, texts and calls go to those buyers):
+    // like every lot write but closing, it needs Genius Appointments access
+    // (docs/users-modules-design.md §2). Without it the flag is ignored; the
+    // contract keeps its own purchasers and property either way.
+    const saveToLot = Boolean(body.saveToLot) && can(req.user, 'appointments');
     const lotSet = { alarmContract: contract._id };
-    if (body.saveToLot) {
+    if (saveToLot) {
       lotSet.buyers = purchasersToBuyers(purchasers, lot.buyers || []);
       if (property.model) lotSet.model = property.model;
     }
@@ -585,7 +592,7 @@ router.post(
       type: 'created',
       actor: 'user',
       actorName: who(req),
-      message: `Agreement ${number} prepared (${signingMode.replace('_', ' ')} signing)${body.saveToLot ? '; purchasers saved to the lot' : ''}`,
+      message: `Agreement ${number} prepared (${signingMode.replace('_', ' ')} signing)${saveToLot ? '; purchasers saved to the lot' : ''}`,
       toStatus: 'draft',
     });
 

@@ -309,7 +309,7 @@ export default function RemindersForm({ alarm = {}, onSaved, onReload, onDirty, 
       <Section
         title="Email hours"
         id="rm-hours"
-        hint="Scheduled reminder emails (upcoming payment, card expiring, payment set-up nudges and failed-payment reminders) only go out on the days and between the times below. The reminder worker checks every hour; an email that falls due outside these hours goes out at the first check inside them. Emails a person or an event triggers (portal invites, pay links, receipts, welcome packets, staff alerts) always go out right away. Signing requests come from DocuSign, not from here."
+        hint="Scheduled reminder emails (upcoming payment, card expiring, payment set-up nudges and failed-payment reminders) only go out on the days and between the times below. The reminder worker checks every hour at :23; an email that falls due outside these hours waits for the first check inside them, and an upcoming-payment reminder whose charge comes first is skipped. Emails a person or an event triggers (portal invites, pay links, receipts, welcome packets, staff alerts) are not held by these hours. Signing requests come from DocuSign, not from here."
       >
         <HoursTimezone timezone={timezone} timezoneSource={timezoneSource} />
         {form.sendWindows ? (
@@ -321,7 +321,7 @@ export default function RemindersForm({ alarm = {}, onSaved, onReload, onDirty, 
 
       <Section title="Upcoming payment reminder">
         <div className="cts-grid">
-          <NumField id="rm-daysBefore" k="reminderDaysBefore" label="Days before the charge" form={form} set={set} suffix="days" help="1 to 14. Stripe charges on the subscription anniversary; the reminder goes out this many days earlier, inside the email hours above." />
+          <NumField id="rm-daysBefore" k="reminderDaysBefore" label="Days before the charge" form={form} set={set} suffix="days" help="1 to 14. Stripe charges on the subscription anniversary; the reminder goes out this many days earlier, at the first check inside the email hours above (skipped if the charge comes first)." />
         </div>
       </Section>
 

@@ -3,7 +3,7 @@ import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from './auth.jsx';
 import Layout from './components/Layout.jsx';
 import { NoModules, RequireAccess } from './components/Access.jsx';
-import { LOT_PAGE_MODULES } from './access.js';
+import { DOCUSIGN_CONSENT_LANDING, LOT_PAGE_MODULES, isDocusignConsentReturn } from './access.js';
 import Login from './pages/Login.jsx';
 import SetPassword from './pages/SetPassword.jsx';
 import Dashboard from './pages/Dashboard.jsx';
@@ -78,12 +78,12 @@ const lotPages = (page) => <RequireAccess anyOf={LOT_PAGE_MODULES}>{page}</Requi
 // defaults to APP_URL/settings, the address registered in DocuSign): after
 // "Grant consent" DocuSign sends the browser back with ?code=… (or ?error=…
 // when refused). The DocuSign card is in Alarm Monitoring settings, so that
-// return goes there instead of Genius Appointments settings.
+// return goes there instead of Genius Appointments settings (Login does the
+// same when the session ended meanwhile: access.js isDocusignConsentReturn).
 function SettingsRoute() {
-  const { search } = useLocation();
-  const params = new URLSearchParams(search);
-  if (params.has('code') || params.has('error')) {
-    return <Navigate to="/contracts/settings?tab=integrations" replace />;
+  const { pathname, search } = useLocation();
+  if (isDocusignConsentReturn(pathname, search)) {
+    return <Navigate to={DOCUSIGN_CONSENT_LANDING} replace />;
   }
   return appointments(<Settings />, 'manager');
 }

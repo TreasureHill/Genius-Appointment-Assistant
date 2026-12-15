@@ -88,7 +88,10 @@ menus only follow it.
   change the closing date, reopen; `POST /api/lots/:id/closing`), which
   Alarm Monitoring staff may change too. In the app those controls are on
   the lot page's Alarm monitoring card, which shows only with Alarm
-  Monitoring access.
+  Monitoring access. Copying a new contract's purchasers and model to the
+  lot (*Save changes to the lot's buyers and model* in the contract dialog)
+  is a lot change too: only someone with Genius Appointments access gets
+  the checkbox; for anyone else the lot keeps its buyers and model.
 - Alarm Monitoring-only users see a trimmed lot (number, address, model,
   buyers, status, closing, project, appointment start time) and its
   contract; `/` opens Contracts for them. They open the Board and lot pages
@@ -116,7 +119,9 @@ Admins only (sidebar footer → Users).
 - **Deactivate / Reactivate**: a deactivated user is signed out within 30
   seconds and cannot sign in; their name stays on everything they did. You
   cannot deactivate or demote yourself, and the last active admin cannot be
-  deactivated or demoted.
+  deactivated or demoted, also when two admins demote each other at the same
+  moment. A change refused this way changes nothing: that user keeps their
+  name, email, access and sessions.
 - Passwords: 10–200 characters, not one character repeated, not the
   username; a new password must differ from the current one.
 - Sign in with the username or the email. Sign-in allows 20 failed
@@ -160,7 +165,9 @@ open Users and create everyone else's account. Windows steps:
   after the start); scheduled reminders go out when next due, inside the
   [email hours](#alarm-monitoring-email-hours). Held emails never use up
   retry attempts. Cancellations, internal alerts and password resets are not
-  held.
+  held. Alarm Monitoring settings → *Email (Resend)* lists which emails wait
+  and which are not sent, and the Contracts page's *Setup needed* box says
+  Resend is not configured.
 - *Email (Resend)* shows the status, the sender and the last check;
   *Test Resend* checks the key and the sending domain and, with an address
   filled in, sends a test email.
@@ -179,7 +186,9 @@ hold the scheduled reminder emails: upcoming payment, card expiring,
 payment-setup nudges and failed-payment reminders. Their worker runs hourly
 at :23, so a reminder that falls due outside the hours waits for the first
 run inside them; an upcoming-payment reminder whose charge happens before
-then is skipped. Emails triggered by an action or event go out immediately.
+then is skipped. Emails triggered by an action or event are not held by
+these hours (while Resend is not configured they wait or are not sent, as
+above).
 On upgrade the hours are copied once from the current Genius Appointments
 send windows (boot log: `[migration] alarm email hours: copied from the
 appointment send windows`); a week with no day on is copied as 09:00–18:00
@@ -282,8 +291,11 @@ metrics/CSV. Users, roles and modules have their own suites:
 cache, the real `index.js` mount table, the user migration, lot / dashboard /
 activity filtering), `contractUsers.test.js` (the Users and sign-in routes),
 `contractSettingsModules.test.js` (settings split per module, manager
-guards, each test endpoint on its own provider) and `contractResend.test.js`
-(Resend payloads and the per-module email routing, no fallback). A new
+guards, each test endpoint on its own provider), `contractResend.test.js`
+(Resend payloads and the per-module email routing, no fallback) and
+`contractModuleWrites.test.js` (writes that cross modules: an import revert
+keeps lots with a contract, *save to the lot* needs Genius Appointments
+access). A new
 `contract*.test.js` file is picked up automatically.
 
 ## How the sheet diff works
@@ -295,7 +307,10 @@ guards, each test endpoint on its own provider) and `contractResend.test.js`
 - Unknown project names create a new Project; the commit asks for a
   **marketing name** for each new project first (Aria speaks it on calls).
 - The UI shows a preview (`created / skipped / warnings`) before you commit,
-  and every import can be reverted from the history table.
+  and every import can be reverted from the history table. A revert deletes
+  the lots the import created, except a lot that has an Alarm Monitoring
+  contract (even a draft): like *Delete*, it keeps that lot, its queued sends
+  and its project as the contract's record, and says how many it kept.
 
 ## Calendly
 Three ways to stay in sync:

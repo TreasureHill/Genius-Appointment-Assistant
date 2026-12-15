@@ -2,6 +2,7 @@ const XLSX = require('xlsx');
 const Project = require('../models/Project');
 const Lot = require('../models/Lot');
 const ImportBatch = require('../models/ImportBatch');
+const AlarmContract = require('../models/AlarmContract');
 
 const BUYER_ROLES = ['buyer', 'coBuyer', 'thirdBuyer'];
 
@@ -275,6 +276,10 @@ async function commit(buffer, { updateExisting = false, filename = '', marketing
 
 // Undo a batch: delete the lots we created, restore snapshots for lots we
 // updated, and delete any projects we created if they have no lots left.
+// A created lot that has an Alarm Monitoring contract (any, even a draft) is
+// kept as the contract's record, like DELETE /api/lots/:id and bulk-delete
+// keep it (Genius Appointments staff can revert; they must not destroy
+// Alarm Monitoring records); keptLots counts them, and their project stays.
 async function revert(batchId) {
   const batch = await ImportBatch.findById(batchId);
   if (!batch) throw new Error('Import batch not found');
@@ -282,14 +287,20 @@ async function revert(batchId) {
 
   const Outbox = require('../models/Outbox');
   let deletedLots = 0;
+  let keptLots = 0;
   let restoredLots = 0;
   let deletedProjects = 0;
 
-  // 1. Delete created lots + any pending outbox rows for them
+  // 1. Delete created lots (but those with a contract) + any pending outbox rows for them
   if (batch.createdLots.length) {
-    await Outbox.deleteMany({ lot: { $in: batch.createdLots } });
-    const del = await Lot.deleteMany({ _id: { $in: batch.createdLots } });
-    deletedLots = del.deletedCount || 0;
+    const withContracts = new Set((await AlarmContract.distinct('lot', { lot: { $in: batch.createdLots } })).map(String));
+    const deletable = batch.createdLots.filter((id) => !withContracts.has(String(id)));
+    keptLots = batch.createdLots.length - deletable.length;
+    if (deletable.length) {
+      await Outbox.deleteMany({ lot: { $in: deletable } });
+      const del = await Lot.deleteMany({ _id: { $in: deletable } });
+      deletedLots = del.deletedCount || 0;
+    }
   }
 
   // 2. Restore overwritten lots
@@ -319,7 +330,7 @@ async function revert(batchId) {
   batch.revertedAt = new Date();
   await batch.save();
 
-  return { deletedLots, restoredLots, deletedProjects };
+  return { deletedLots, keptLots, restoredLots, deletedProjects };
 }
 
 module.exports = { preview, commit, revert, parseRows, BUYER_ROLES };

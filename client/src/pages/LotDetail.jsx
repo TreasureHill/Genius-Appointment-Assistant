@@ -17,8 +17,10 @@ const ROLES = [
 ];
 const STATUSES = ['pending', 'contacted', 'scheduled', 'completed', 'opted_out'];
 
+// Who made a timeline change. 'user' is any signed-in staff member (the event
+// does not say which one), so it reads "Staff", as on the contract card.
 const ACTOR_LABELS = {
-  user: 'You',
+  user: 'Staff',
   sender_worker: 'Sender',
   completion_worker: 'Auto-complete',
   calendly_sync: 'Calendly sync',
@@ -89,7 +91,7 @@ function buildTimeline(history, events) {
     });
   }
   for (const e of events || []) {
-    const actorLabel = ACTOR_LABELS[e.actor] || e.actor;
+    const actorLabel = (ACTOR_LABELS[e.actor] || e.actor || '') + (e.actorName ? ` (${e.actorName})` : '');
     // Home closing and monitoring-contract milestones carry their story in
     // `message`; only appointment status changes have a from → to pair.
     if (e.type === 'closing' || e.type === 'contract') {

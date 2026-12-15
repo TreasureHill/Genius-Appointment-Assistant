@@ -240,6 +240,12 @@ export default function Contracts() {
   else if (!stripe.billable) setup.push(`Stripe has no ${taxLabel} tax rate set (STRIPE_TAX_RATE_ID), so checkout is blocked.`);
   else if (stripe.health && stripe.health.checkedAt && !stripe.health.ok) setup.push(`Stripe check failed: ${stripe.health.message}`);
   if (stripe.configured && !stripe.webhookSecretSet) setup.push('The Stripe webhook secret is not set, so payments only sync on the nightly check.');
+  // Every Alarm Monitoring email goes through Resend only (no SMTP fallback);
+  // the welcome email carries the payment set-up link.
+  const resendMissing = !(settings.resend || {}).configured;
+  if (resendMissing) setup.push('Resend is not configured, so Alarm Monitoring emails (welcome emails with the payment set-up link, receipts, reminders) are not being sent.');
+  // Resend alone: its own tab (Email (Resend)); otherwise Integrations.
+  const setupTab = resendMissing && setup.length === 1 ? 'email' : 'integrations';
 
   const pastDue = (counts.past_due || 0) + (counts.unpaid || 0);
   const items = (rows && rows.items) || [];
@@ -307,7 +313,7 @@ export default function Contracts() {
           </ul>
           <div style={{ marginTop: 4 }}>
             {manager ? (
-              <Link to="/contracts/settings?tab=integrations">Open Alarm Monitoring settings</Link>
+              <Link to={`/contracts/settings?tab=${setupTab}`}>Open Alarm Monitoring settings</Link>
             ) : (
               <span className="muted">An Alarm Monitoring manager can finish the set-up in Alarm Monitoring settings.</span>
             )}

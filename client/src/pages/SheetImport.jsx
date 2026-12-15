@@ -80,14 +80,23 @@ export default function SheetImport() {
   }
 
   async function revert(batchId) {
-    if (!confirm('Revert this import? It will delete the lots it created and restore any lots it overwrote.')) return;
+    if (
+      !confirm(
+        'Revert this import? It will delete the lots it created (a lot that has an Alarm Monitoring contract is kept) and restore any lots it overwrote.'
+      )
+    )
+      return;
     try {
       const r = await api.post(`/api/sheets/imports/${batchId}/revert`);
+      // keptLots: created lots the server kept because they have an Alarm
+      // Monitoring contract (the contract's record; like Delete, it refuses).
+      const kept = r.keptLots || 0;
       alert(
         `Reverted: deleted ${r.deletedLots} lot${r.deletedLots === 1 ? '' : 's'}, ` +
           `restored ${r.restoredLots}, removed ${r.deletedProjects} empty project${
             r.deletedProjects === 1 ? '' : 's'
-          }.`
+          }.` +
+          (kept ? ` Kept ${kept} lot${kept === 1 ? '' : 's'} that ${kept === 1 ? 'has' : 'have'} an Alarm Monitoring contract.` : '')
       );
       loadImports();
     } catch (ex) {

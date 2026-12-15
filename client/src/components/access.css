@@ -208,11 +208,30 @@
 .ax-table-wrap {
   overflow-x: auto;
 }
-.ax-users-table {
-  min-width: 1080px;
+/* No fixed minimum width: headers may wrap ("Genius / Appointments") and
+   names may take two lines, so the table fits a 1280 px screen. Narrower (or
+   with very long emails) it scrolls sideways, and the row actions column
+   (the only way to reset a password or (de)activate a user) stays pinned to
+   the right edge so it is always in view. */
+.ax-users-table th {
+  white-space: normal;
 }
 .ax-users-table td {
   vertical-align: middle;
+}
+.ax-users-table th:last-child,
+.ax-users-table td:last-child:not([colspan]) {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background: var(--panel);
+}
+.ax-users-table th:last-child {
+  z-index: 3;
+  background: var(--panel-subtle);
+}
+.ax-users-table tr:hover td:last-child:not([colspan]) {
+  background: var(--primary-softer);
 }
 .ax-user-cell {
   display: flex;
@@ -287,7 +306,8 @@ button.ax-kebab .ax-icon {
   text-align: center;
 }
 
-/* Row actions menu (fixed, so the table's scroll box does not clip it). */
+/* Row actions menu (fixed and rendered in <body>, so the table's scroll box
+   does not clip it and the pinned actions cells do not cover it). */
 .ax-menu {
   position: fixed;
   z-index: 1200;

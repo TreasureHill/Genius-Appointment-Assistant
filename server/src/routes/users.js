@@ -17,7 +17,8 @@ const { MODULES, LEVELS, profileFor, validateUserInput, validatePassword } = req
 //   - an admin can neither deactivate nor demote themself
 //   - no change may leave the system without an active admin (checked before
 //     the write, and again after it so two admins demoting each other at the
-//     same moment cannot both win: the loser's change is rolled back)
+//     same moment cannot both win: the loser's change is undone whole, its
+//     target keeps every field and its sessions)
 //   - usernames and emails are unique; an email may not equal another
 //     account's username either (login tries usernames first, so that
 //     account could never sign in by email)
@@ -150,23 +151,43 @@ router.patch('/:id', async (req, res) => {
   if (value.modules) $set.modules = after.modules;
   const accessChanged =
     before.role !== after.role || before.active !== after.active || (after.role !== 'admin' && !sameModules(before.modules, after.modules));
+
+  // Taking an admin away is written in two steps: role / active alone, then
+  // the last-admin rule again (two admins demoting each other at the same
+  // moment both pass the check above; the one that would leave none is
+  // refused here), then everything else with the tokenVersion bump. The
+  // second step never writes role / active again: the check only covered the
+  // first write (a concurrent refused change may have put this user back
+  // since). Undoing the first step puts back exactly what it wrote, so a
+  // refused change leaves the user as it was: no other field, no session
+  // ended, same updatedAt. A change that fails after the check is undone the
+  // same way.
+  const putBackAdmin = async () => {
+    await User.updateOne({ _id: current._id }, { $set: { role: 'admin', active: true } }, { timestamps: false });
+    invalidateUser(current._id);
+  };
+  if (losesAdmin) {
+    await User.updateOne({ _id: current._id }, { $set: { role: after.role, active: after.active } }, { timestamps: false });
+    if (!(await activeAdmins(User))) {
+      await putBackAdmin();
+      return conflict(res, LAST_ADMIN, lastAdminField);
+    }
+    delete $set.role;
+    delete $set.active;
+  }
   let updated;
   try {
     updated = await User.findOneAndUpdate({ _id: current._id }, accessChanged ? { $set, $inc: { tokenVersion: 1 } } : { $set }, { new: true })
       .select('-passwordHash')
       .lean();
   } catch (err) {
+    if (losesAdmin) await putBackAdmin().catch(() => {});
     if (err && err.code === 11000) return duplicateConflict(res, err);
     throw err;
   } finally {
     invalidateUser(current._id);
   }
   if (!updated) return notFound(res);
-  if (losesAdmin && !(await activeAdmins(User))) {
-    await User.updateOne({ _id: current._id }, { $set: { role: 'admin', active: true } });
-    invalidateUser(current._id);
-    return conflict(res, LAST_ADMIN, lastAdminField);
-  }
   res.json(listItem(updated));
 });
 

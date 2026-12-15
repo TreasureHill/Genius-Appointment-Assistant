@@ -7,8 +7,14 @@ import { Dot, HealthLine, Help, Msg } from './shared.jsx';
 // Alarm Monitoring settings → Email (Resend). Every Alarm Monitoring email
 // goes out through Resend only: there is no provider choice and no fallback
 // to SMTP (Genius Appointments email uses SMTP, in Genius Appointments
-// settings). When Resend is not configured those emails are skipped
-// (resend_not_configured), which this card says plainly. Keys live in .env
+// settings). When Resend is not configured nothing is sent
+// (resend_not_configured), and the card says what happens to each kind: the
+// automatic welcome emails, welcome packets (contracts activated in the last
+// 7 days), receipts and failed-payment notices are held and go out once
+// Resend is set up (workers/contractTailWorker, billing.retryPendingEmails);
+// scheduled reminders go out when next due; cancellations, password resets,
+// internal alerts, test sends and pay links sent by hand are not sent (the
+// person sending is told). Keys live in .env
 // (RESEND_API_KEY, RESEND_FROM); GET /api/settings reports
 // email.monitoring { provider, configured, from, fromName, health } and
 // resend { configured, from, fromName, fromDisplay, health }.
@@ -81,8 +87,10 @@ export default function EmailProviderCard({ email = {}, resend = {}, onSaved, tz
 
       {!configured && (
         <div className="cts-note warn" role="alert">
-          <strong>Alarm Monitoring emails are not being sent.</strong> Resend is not configured, so every email listed below is skipped (there is no
-          fallback to SMTP). To turn it on: create an API key at resend.com, verify your sending domain there, then add{' '}
+          <strong>Alarm Monitoring emails are not being sent:</strong> Resend is not configured and there is no fallback to SMTP. Welcome emails, welcome
+          packets (contracts activated in the last 7 days), receipts and failed-payment notices wait and go out once Resend is set up and the server
+          restarted; scheduled reminders go out when next due. Cancellation notices, password resets, internal alerts, test sends and pay links sent by
+          hand are not sent. To turn it on: create an API key at resend.com, verify your sending domain there, then add{' '}
           <span className="kbd">RESEND_API_KEY=re_…</span> and <span className="kbd">RESEND_FROM=&quot;Apex Surveillance &lt;info@yourdomain&gt;&quot;</span> to
           .env and restart the server.
         </div>

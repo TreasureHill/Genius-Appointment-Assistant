@@ -102,11 +102,12 @@ function createStore() {
     q.then = (ok, ko) => q.lean().then(ok, ko);
     return q;
   }
-  function applyUpdate(doc, update) {
+  // { timestamps: false } leaves updatedAt alone, like Mongoose.
+  function applyUpdate(doc, update, options) {
     const next = clone(doc);
     for (const [k, v] of Object.entries(update.$set || {})) next[k] = clone(v);
     for (const [k, v] of Object.entries(update.$inc || {})) next[k] = (Number(next[k]) || 0) + v;
-    next.updatedAt = new Date();
+    if (!(options && options.timestamps === false)) next.updatedAt = new Date();
     assertUnique(next);
     Object.assign(doc, next);
   }
@@ -137,17 +138,22 @@ function createStore() {
       docs.push(obj);
       return { ...clone(obj), toObject: () => clone(obj) };
     },
-    findOneAndUpdate: (filter, update) =>
+    // hooks.afterUpdate(doc, update) runs after every write: another
+    // request landing right after this one's.
+    findOneAndUpdate: (filter, update, options) =>
       query(() => {
         const doc = docs.find((d) => matches(d, filter));
         if (!doc) return null;
-        applyUpdate(doc, update);
-        if (hooks.afterUpdate) hooks.afterUpdate(doc);
+        applyUpdate(doc, update, options);
+        if (hooks.afterUpdate) hooks.afterUpdate(doc, update);
         return doc;
       }),
-    updateOne: async (filter, update) => {
+    updateOne: async (filter, update, options) => {
       const doc = docs.find((d) => matches(d, filter));
-      if (doc) applyUpdate(doc, update);
+      if (doc) {
+        applyUpdate(doc, update, options);
+        if (hooks.afterUpdate) hooks.afterUpdate(doc, update);
+      }
       return { matchedCount: doc ? 1 : 0, modifiedCount: doc ? 1 : 0 };
     },
   };
@@ -390,7 +396,7 @@ t('the last active admin cannot be demoted or deactivated', async () => {
 t('two admins demoting each other at the same moment: the write that would leave none is rolled back', async () => {
   const boss = tokenOf('boss');
   store.get('owner@example.com').active = false;
-  // admin2's own "demote boss" lands right after this request's check.
+  // admin2's own "demote boss" lands right after this request's write.
   store.hooks.afterUpdate = (doc) => {
     if (doc.username === 'admin2') store.get('boss').role = 'member';
   };
@@ -406,6 +412,91 @@ t('two admins demoting each other at the same moment: the write that would leave
     store.get('owner@example.com').active = true;
     auth.invalidateUser();
   }
+});
+t('a change refused by that second check leaves its target exactly as it was: other fields, modules, session version, updatedAt, sessions', async () => {
+  const boss = tokenOf('boss');
+  const admin2 = tokenOf('admin2');
+  assert.strictEqual((await call('GET', '/api/ping', { token: admin2 })).status, 200);
+  store.get('owner@example.com').active = false;
+  const before = clone(store.get('admin2'));
+  store.hooks.afterUpdate = (doc) => {
+    if (doc.username === 'admin2') store.get('boss').role = 'member';
+  };
+  try {
+    for (const [body, field] of [
+      [{ role: 'member', name: 'Renamed Admin', email: 'renamed-admin@example.com', modules: { appointments: 'staff', monitoring: 'none' } }, 'role'],
+      [{ active: false, name: 'Renamed Again', email: 'another-admin@example.com' }, 'active'],
+    ]) {
+      store.get('boss').role = 'admin';
+      const r = await call('PATCH', `/api/users/${IDS.admin2}`, { body, token: boss });
+      assert.strictEqual(r.status, 409, r.text);
+      assert.deepStrictEqual(r.json, { error: 'invalid_state', message: 'This is the last active admin; make another user an admin first', field });
+      assert.deepStrictEqual(store.get('admin2'), before, `nothing of ${JSON.stringify(body)} is left behind`);
+    }
+    const ping = await call('GET', '/api/ping', { token: admin2 });
+    assert.strictEqual(ping.status, 200, "admin2's sessions keep working");
+    assert.strictEqual(ping.json.user.admin, true);
+  } finally {
+    store.hooks.afterUpdate = null;
+    store.get('boss').role = 'admin';
+    store.get('owner@example.com').active = true;
+    auth.invalidateUser();
+  }
+});
+t('the write after the second check never sets role / active again: an admin put back meanwhile stays an admin', async () => {
+  const boss = tokenOf('boss');
+  const name = store.get('admin2').name;
+  store.get('owner@example.com').active = false;
+  // Right after this request's first write of the role: admin2's own
+  // "demote boss" lands, and another refused change has just put admin2
+  // back. The check then counts admin2; writing role 'member' again after it
+  // would leave no admin.
+  let landed = false;
+  store.hooks.afterUpdate = (doc, update) => {
+    if (!landed && doc.username === 'admin2' && update.$set && update.$set.role === 'member') {
+      landed = true;
+      store.get('boss').role = 'member';
+      doc.role = 'admin';
+    }
+  };
+  try {
+    const r = await call('PATCH', `/api/users/${IDS.admin2}`, { body: { role: 'member', name: 'Renamed Too' }, token: boss });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.json.role, 'admin', 'the answer shows what is stored');
+    assert.strictEqual(store.get('admin2').name, 'Renamed Too', 'the other fields are written');
+    const admins = store.docs.filter((d) => d.role === 'admin' && d.active !== false).map((d) => d.username);
+    assert.deepStrictEqual(admins, ['admin2'], 'still one active admin');
+  } finally {
+    store.hooks.afterUpdate = null;
+    store.get('boss').role = 'admin';
+    store.get('owner@example.com').active = true;
+    store.get('admin2').name = name;
+    auth.invalidateUser();
+  }
+});
+t('a demotion that loses a race to the unique email index answers 409 and leaves the admin as it was', async () => {
+  const boss = tokenOf('boss');
+  const before = clone(store.get('admin2'));
+  // Another account claims the address between the duplicate check and the write.
+  const race = (store.hooks.findOneOverride = () => null);
+  try {
+    const r = await call('PATCH', `/api/users/${IDS.admin2}`, { body: { role: 'member', email: 'mona@example.com' }, token: boss });
+    assert.strictEqual(r.status, 409, r.text);
+    assert.strictEqual(r.json.field, 'email');
+    assert.deepStrictEqual(store.get('admin2'), before, 'still an active admin, nothing else changed');
+  } finally {
+    if (store.hooks.findOneOverride === race) store.hooks.findOneOverride = null;
+    auth.invalidateUser();
+  }
+  const session = tokenOf('admin2');
+  const ok = await call('PATCH', `/api/users/${IDS.admin2}`, { body: { role: 'member', name: 'Demoted Admin' }, token: boss });
+  assert.strictEqual(ok.status, 200, 'with another active admin the demotion goes through');
+  assert.strictEqual(store.get('admin2').name, 'Demoted Admin');
+  assert.strictEqual(store.get('admin2').role, 'member');
+  assert.strictEqual(store.get('admin2').tokenVersion, before.tokenVersion + 1, 'bumped once');
+  assert.strictEqual((await call('GET', '/api/ping', { token: session })).status, 401, 'and its sessions end');
+  const back = await call('PATCH', `/api/users/${IDS.admin2}`, { body: { role: 'admin', name: before.name }, token: boss });
+  assert.strictEqual(back.status, 200);
 });
 t('role, modules and active changes bump tokenVersion (sessions end); name / email changes do not', async () => {
   const boss = tokenOf('boss');

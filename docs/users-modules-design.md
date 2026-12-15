@@ -26,7 +26,11 @@ with two modules and separate email routing. Every track builds against this fil
     due, inside the email hours below. Cancellation emails, admin alerts and
     homeowner password resets are not held. Staff actions answer 503
     `not_configured` (Send pay link still creates the links and says they
-    were not emailed).
+    were not emailed; the contract page then tells a manager to check Email
+    (Resend) and staff to ask a manager to). The Email (Resend) tab of
+    Alarm Monitoring settings lists which emails wait and which are not
+    sent, and the Contracts page's *Setup needed* box says Resend is not
+    configured (§5).
   - `Setting.email.provider` (auto/smtp/resend) is deprecated and ignored;
     `PATCH /api/settings/email-provider` is removed (404).
   - Contract admin alerts go to `alarm.contractsCcEmail` (the *Internal copy*
@@ -36,8 +40,11 @@ with two modules and separate email routing. Every track builds against this fil
     payment, card expiring, payment-setup nudges, failed-payment reminders)
     wait for `Setting.alarm.sendWindows` (per-day windows, same shape as
     `Setting.schedule.sendWindows`, in the shared timezone), edited in Alarm
-    Monitoring → Settings → Reminders & emails → Email hours. Emails triggered
-    by an action or event go out immediately. On upgrade the windows are
+    Monitoring → Settings → Reminders & emails → Email hours. The reminder
+    worker runs hourly at :23: a reminder that falls due outside the hours
+    waits for the first run inside them, and an upcoming-payment reminder
+    whose charge comes first is skipped. Emails triggered by an action or
+    event are not held by these hours. On upgrade the windows are
     copied once from the Genius Appointments send windows (a week with every
     day off is stored as 09:00–18:00 every day, the fallback hours the
     reminders used then); after that the two are independent and the Genius
@@ -78,6 +85,24 @@ with two modules and separate email routing. Every track builds against this fil
 | Monitoring manager | `/api/contracts/analytics`, `/api/contracts/payments.csv`, `/api/contracts/webhooks*` | monitoring manager, gated on the `/api/contracts` layer: `contractsExtra.requireManagerPaths` is mounted together with the monitoring staff guard in front of every contracts router and checks the first path segment, percent-decoded and lowercased |
 | Template editing | non-GET `/api/contracts/templates*` except `POST /:key/preview` | monitoring manager (`contractTemplates.requireTemplateEditor`) |
 | Template reads | `GET /api/contracts/templates*`, `POST /api/contracts/templates/:key/preview` | monitoring ≥ staff |
+
+Lot writes reached from the other module's routes (as built):
+
+- *Save to the lot* (`POST /api/contracts { saveToLot: true }`: the
+  agreement's purchasers and model replace the lot's buyers and model) is a
+  lot write, so it needs appointments ≥ staff (`routes/contracts.js`). For a
+  monitoring-only caller the flag is ignored, not refused: the contract is
+  created with its own purchasers and property, the lot only gets its
+  `alarmContract` link, and the `created` event does not say the purchasers
+  were saved to the lot. The New contract dialog offers the checkbox only
+  with appointments access (§5).
+- A lot that has an Alarm Monitoring contract (any, even a draft) is kept as
+  the contract's record by every delete: `DELETE /api/lots/:id` answers 409,
+  bulk-delete skips it, and an import revert (`POST
+  /api/sheets/imports/:id/revert`, appointments ≥ staff) keeps it with its
+  queued sends and its project (`services/sheetParser.revert`). The revert
+  answers `{ ok, deletedLots, keptLots, restoredLots, deletedProjects }`; the
+  batch is still marked reverted and cannot be reverted twice.
 
 Response filtering (as built; `routes/lots.js`, `dashboard.js`, `activity.js`, `messages.js`, `queue.js`):
 
@@ -204,9 +229,15 @@ As built: `POST /` answers 201; create / update validation failures are 400
 `validation_failed { field, message, problems }`, a weak reset password 400
 `weak_password`; an email may not equal another account's username either
 (login tries usernames first); the last-admin rule is checked before the
-write and again after it, rolling the loser back when two admins demote each
-other at once; `GET /` items also carry `createdBy` and `updatedAt`; an update
-body may not carry a password (use reset-password).
+write and again after it, so two admins demoting each other at once cannot
+both win. Removing an admin (demote or deactivate) is written in two steps:
+`role` / `active` alone, then the check again, then the other fields and the
+`tokenVersion` bump. A change refused by that second check (409
+`invalid_state`, same message and `field`) or failing after it (e.g. an email
+that loses a race to the unique index, 409 with `field: 'email'`) is undone
+whole: its target keeps every field (`updatedAt` and `tokenVersion`
+included) and its sessions. `GET /` items also carry `createdBy` and
+`updatedAt`; an update body may not carry a password (use reset-password).
 
 `index.js` mounts the guards (see §2); `/api/users` is new.
 
@@ -323,8 +354,11 @@ As built:
   settings, and the email hours by day (a changed day whole, plus every
   day's on/off when one changed). If the server refuses hours this screen
   found valid, the page reads the settings again and shows the saved hours.
-  DocuSign's consent return (`/settings?code=…`, the default redirect URI)
-  is forwarded to the Integrations tab of Alarm Monitoring settings.
+  DocuSign's consent return (`/settings?code=…` or `?error=…`, the default
+  redirect URI) is forwarded to the Integrations tab of Alarm Monitoring
+  settings, also after signing in again when the session ended meanwhile
+  (`access.js` `returnPathAfterLogin`; an account that cannot open that tab
+  lands on its start page).
 - Dashboard hides alarm tiles without monitoring access; Lot detail hides the
   alarm card; Board hides contract badges.
 - Board and lot pages (`/board`, `/lots/:id`, as built): open with either
@@ -339,14 +373,20 @@ As built:
   closed while the lot is open (also under a draft prepared before closing),
   Change date once it is closed, and Reopen lot where the server allows it
   (no contract, a draft, or a declined or voided envelope). The read-only
-  Board shows the buyers in one column.
+  Board shows the buyers in one column. The New contract dialog offers *Save
+  changes to the lot's buyers and model* only with Genius Appointments
+  access (§2). The lot timeline labels a change made by a signed-in user
+  "Staff" for every viewer (lot events do not record who).
 - Staff-visible differences (as built): Genius Appointments staff get no
   Settings item, no Pause sending on the Queue and no Sync now on Calendly
   events; Alarm Monitoring staff get no Revenue or Settings (menu and
   MonitoringNav), no Reminders / Auto invoices switches on the Contracts page,
-  and the "Setup needed" box says a manager can finish the set-up. All tabs
-  of a browser share one sign-in: when another tab signs in as someone else,
-  or the user's access changes, the open tab says so (`SessionNotice`).
+  and the "Setup needed" box says a manager can finish the set-up. That box
+  also says when Resend is not configured (Alarm Monitoring emails are not
+  being sent); a manager's link opens Email (Resend) when that is the only
+  problem, else Integrations. All tabs of a browser share one sign-in: when
+  another tab signs in as someone else, or the user's access changes, the
+  open tab says so (`SessionNotice`).
 
 ## 6. Tracks
 
@@ -400,3 +440,14 @@ Recorded as built; the sections above carry the details.
   change-password to 20 requests per 15 minutes per IP; passwords are
   10–200 characters (§4.1, §4.3).
 - The Account page does not edit the name; admins do (§5).
+- *Save to the lot* on a new contract (the lot's buyers and model) needs
+  Genius Appointments access; for Alarm Monitoring-only users it is ignored
+  and the dialog does not offer it. An import revert keeps every created lot
+  that has an Alarm Monitoring contract, like the lot deletes do (§2).
+- A last-admin refusal leaves its target exactly as it was, sessions
+  included: removing an admin writes role / active first and the rest only
+  after the second check (§4.3).
+- DocuSign's consent return reaches the Integrations tab also after signing
+  in again. The Contracts page's *Setup needed* box says when Resend is not
+  configured, and the Email (Resend) tab says which Alarm Monitoring emails
+  then wait and which are not sent (§1, §5).

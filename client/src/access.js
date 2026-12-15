@@ -127,6 +127,28 @@ export function canVisit(user, pathname) {
   return canAccess(user, need.module, need.level);
 }
 
+// DocuSign's consent return: DOCUSIGN_REDIRECT_URI defaults to
+// APP_URL/settings, so after "Grant consent" DocuSign sends the browser to
+// /settings?code=… (?error=… when refused). The DocuSign card is in Alarm
+// Monitoring settings › Integrations, so that is where the return lands:
+// App.jsx when signed in, Login when the session ended in the meantime.
+export const DOCUSIGN_CONSENT_LANDING = '/contracts/settings?tab=integrations';
+export function isDocusignConsentReturn(pathname, search) {
+  // Matched like the /settings route (any case, trailing slash allowed).
+  if (String(pathname || '').replace(/\/+$/, '').toLowerCase() !== '/settings') return false;
+  const q = new URLSearchParams(search || '');
+  return q.has('code') || q.has('error');
+}
+
+// Where to go after signing in, from the location the auth guard bounced the
+// user from (Protected's state.from): that page again, or the consent
+// landing above for DocuSign's return. Login still checks canVisit on it.
+export function returnPathAfterLogin(from) {
+  if (!from || !from.pathname) return '/';
+  if (isDocusignConsentReturn(from.pathname, from.search)) return DOCUSIGN_CONSENT_LANDING;
+  return from.pathname + (from.search || '');
+}
+
 // "JS" for Jordan Smith, "A" for admin (avatars).
 export function initialsOf(user) {
   const src = String((user && (user.name || user.username)) || '?').trim() || '?';

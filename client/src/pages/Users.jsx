@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { api } from '../api';
 import { useAuth } from '../auth.jsx';
 import { useTimezone } from '../timezone.jsx';
@@ -526,7 +527,9 @@ function ResetDialog({ target, onClose, onSaved }) {
     if (busy) return;
     const p = passwordProblem(password, target.username);
     if (p) {
-      setError(p);
+      // What is wrong with a typed password is already shown under the field
+      // (PasswordField); only an empty one needs saying here.
+      setError(password ? '' : p);
       return;
     }
     setBusy(true);
@@ -560,7 +563,16 @@ function ResetDialog({ target, onClose, onSaved }) {
             <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
               {who} is signed out on every device and must choose a new password at the next sign-in with this temporary one.
             </p>
-            <PasswordField id={`${ids}-password`} value={password} onChange={setPassword} disabled={busy} username={target.username} />
+            <PasswordField
+              id={`${ids}-password`}
+              value={password}
+              onChange={(v) => {
+                setPassword(v);
+                setError('');
+              }}
+              disabled={busy}
+              username={target.username}
+            />
             {error && (
               <div className="error" role="alert">
                 {error}
@@ -619,7 +631,12 @@ function RowMenu({ label, items, onPick }) {
         return;
       }
       if (e.key === 'Tab') {
+        // The menu is at the end of <body>, so Tab goes on from its button,
+        // as if the menu followed it: Tab to what comes after the button,
+        // Shift+Tab back to the button.
+        if (e.shiftKey) e.preventDefault();
         setOpen(false);
+        if (btnRef.current) btnRef.current.focus();
         return;
       }
       if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
@@ -659,21 +676,27 @@ function RowMenu({ label, items, onPick }) {
       <button ref={btnRef} type="button" className="secondary small ax-kebab" aria-haspopup="menu" aria-expanded={open} aria-label={label} title="Actions" onClick={toggle}>
         <Icon name="more" />
       </button>
-      {open && pos && (
-        <div ref={popRef} className="ax-menu" role="menu" aria-label={label} style={pos}>
-          {items.map((it) =>
-            it.sep ? (
-              <div key={it.key} className="ax-menu-sep" role="separator" />
-            ) : (
-              <button key={it.key} type="button" role="menuitem" className={`ax-menu-item${it.danger ? ' is-danger' : ''}`} disabled={it.disabled} title={it.hint || undefined} onClick={() => pick(it.key)}>
-                <Icon name={it.icon} />
-                <span>{it.label}</span>
-                {it.hint ? <span className="ax-menu-hint">{it.hint}</span> : null}
-              </button>
-            )
-          )}
-        </div>
-      )}
+      {/* In <body>, not in the row: the actions cell is pinned (sticky), and
+          the pinned cells of the rows below would paint over a menu kept
+          inside it. */}
+      {open &&
+        pos &&
+        createPortal(
+          <div ref={popRef} className="ax-menu" role="menu" aria-label={label} style={pos}>
+            {items.map((it) =>
+              it.sep ? (
+                <div key={it.key} className="ax-menu-sep" role="separator" />
+              ) : (
+                <button key={it.key} type="button" role="menuitem" className={`ax-menu-item${it.danger ? ' is-danger' : ''}`} disabled={it.disabled} title={it.hint || undefined} onClick={() => pick(it.key)}>
+                  <Icon name={it.icon} />
+                  <span>{it.label}</span>
+                  {it.hint ? <span className="ax-menu-hint">{it.hint}</span> : null}
+                </button>
+              )
+            )}
+          </div>,
+          document.body
+        )}
     </>
   );
 }

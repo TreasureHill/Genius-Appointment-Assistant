@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api';
+import { useAuth } from '../../auth.jsx';
 import { SIGNING_MODE_LABEL, fmtMoney } from './bits.jsx';
 import { useDialogFocus } from './dialog.jsx';
 import { ROLE_LABEL, errText, openAfter, pricingFromAlarm, toDateInput, todayInput } from './fmt.js';
@@ -9,7 +10,10 @@ import './ct-admin.css';
 // agreement.
 //
 // New contract: POST /api/contracts {lotId, purchasers, property,
-// signingMode, saveToLot, send?}. Existing draft: PATCH /api/contracts/:id,
+// signingMode, saveToLot, send?}. saveToLot rewrites the lot's buyers and
+// model, a Genius Appointments write: the checkbox shows, and the flag is
+// sent, only with Genius Appointments access (the server ignores it
+// otherwise). Existing draft: PATCH /api/contracts/:id,
 // then POST /:id/send. Paper mode records an agreement already signed outside
 // DocuSign: the draft is saved, then the PDF goes to POST /:id/manual-signed
 // with the package and signed date, which runs the same tail as a DocuSign
@@ -64,7 +68,9 @@ export default function ContractSendModal({ lot, contract, alarm: alarmProp, onS
   const [purchasers, setPurchasers] = useState(() => purchaserRows(lot, contract));
   const [property, setProperty] = useState(() => propertyOf(lot, contract));
   const [mode, setMode] = useState(contract ? contract.signingMode : null);
-  const [saveToLot, setSaveToLot] = useState(true);
+  const lotWritable = useAuth().can('appointments');
+  const [saveToLotChecked, setSaveToLot] = useState(true);
+  const saveToLot = saveToLotChecked && lotWritable;
   const [paper, setPaper] = useState({ file: null, package: '', signedAt: todayInput(), note: '' });
   const [busy, setBusy] = useState('');
   const [err, setErr] = useState('');
@@ -318,9 +324,9 @@ export default function ContractSendModal({ lot, contract, alarm: alarmProp, onS
               Add purchaser
             </button>
           )}
-          {isNew && lot && (
+          {isNew && lot && lotWritable && (
             <label className="ct-check">
-              <input type="checkbox" checked={saveToLot} onChange={(e) => setSaveToLot(e.target.checked)} /> Save changes to the lot’s buyers
+              <input type="checkbox" checked={saveToLotChecked} onChange={(e) => setSaveToLot(e.target.checked)} /> Save changes to the lot’s buyers
               and model
             </label>
           )}

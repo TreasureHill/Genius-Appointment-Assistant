@@ -183,11 +183,11 @@ Get-Content .\logs\server.err.log -Tail 20
 
 Expect `{"ok":true,...}`, `image/png`, and the Apex brand JSON. In `server.log` look for:
 
-- `[server] listening on 127.0.0.1:4000 (production)` (or `*:4000`).
-- `[templates] seeded 14 document template(s)` — first boot only.
-- `[migration] armed the monitoring account counter at 84500 (next number AK84501)` — first boot only; it stores the account-number counter so the first monitoring account is `AK84501` even before you open Settings (§5.5 to change it).
+- `[migration] alarm email hours: copied from the appointment send windows` — first boot after the users and modules update only, when send windows had been saved: the Alarm Monitoring email hours start as a copy of them.
 - `[migration] users: filled defaults (…)` — first boot after the users and modules update only; the existing accounts are kept as admins.
-- `[migration] alarm email hours: copied from the appointment send windows` — same boot, when send windows had been saved: the Alarm Monitoring email hours start as a copy of them.
+- `[migration] armed the monitoring account counter at 84500 (next number AK84501)` — first boot only; it stores the account-number counter so the first monitoring account is `AK84501` even before you open Settings (§5.5 to change it).
+- `[templates] seeded 14 document template(s)` — first boot only.
+- `[server] listening on 127.0.0.1:4000 (production)` (or `*:4000`).
 - Nothing like `[env] JWT_SECRET ...` or `refusing to start` in `server.err.log`. If the server did not come up, the reason is in `server.err.log`; fix `.env` and run `start-server.ps1` (below).
 
 Restart after an `.env` change (no pull, no build; ~20 s):
@@ -484,9 +484,9 @@ You should see `{"ok":true,...}`, `200 image/png`, and the Apex brand JSON. The 
 
 Also read the first 40 log lines for these:
 
+- `[migration] alarm email hours: copied from the appointment send windows` — printed once, on the first boot after the users and modules update, when send windows had been saved: the Alarm Monitoring email hours start as a copy of them.
+- `[migration] users: filled defaults (…)` — printed once, on that same boot; the existing accounts are kept as admins.
 - `[migration] armed the monitoring account counter at 84500 (next number AK84501)` — printed once, on the first boot after this upgrade. It stores the account-number counter in the database, so the first monitoring account is `AK84501` even before anyone opens Settings (see step 5.5 to change it). Not printed again on later boots.
-- `[migration] users: filled defaults (…)` — printed once, on the first boot after the users and modules update; the existing accounts are kept as admins.
-- `[migration] alarm email hours: copied from the appointment send windows` — printed once on that same boot when send windows had been saved: the Alarm Monitoring email hours start as a copy of them.
 - `[env] DOCUSIGN_PRIVATE_KEY_PATH could not be read (EACCES|ENOENT) — DocuSign disabled` — the key file is missing or not readable by the user that runs the app; the server still boots, with DocuSign off (Alarm Monitoring → Settings → Integrations → Agreements (DocuSign) says not configured and Grant consent / Test connection stay disabled). Fix the path or the permissions as in step 7.1 and restart.
 ### 9. Rollback
 

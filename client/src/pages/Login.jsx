@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../auth.jsx';
-import { authErrorText, canVisit } from '../access.js';
+import { authErrorText, canVisit, returnPathAfterLogin } from '../access.js';
 
 export default function Login() {
   const { user, login, notice, clearNotice } = useAuth();
@@ -12,12 +12,11 @@ export default function Login() {
   const nav = useNavigate();
   const location = useLocation();
   // Where the auth guard bounced the user from (deep link, bookmark, shared
-  // URL). Fall back to the start page when they came to /login directly, or
-  // when the page is not one this account can open (e.g. someone else was
-  // signed in on this browser before).
-  const from = location.state?.from
-    ? location.state.from.pathname + (location.state.from.search || '')
-    : '/';
+  // URL; DocuSign's consent return goes to Alarm Monitoring settings ›
+  // Integrations). Fall back to the start page when they came to /login
+  // directly, or when the page is not one this account can open (e.g.
+  // someone else was signed in on this browser before).
+  const from = returnPathAfterLogin(location.state?.from);
   const target = (u) => (u && canVisit(u, from) ? from : '/');
 
   useEffect(() => {
