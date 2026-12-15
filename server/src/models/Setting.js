@@ -2,6 +2,25 @@ const mongoose = require('mongoose');
 const env = require('../config/env');
 const { DEFAULT_FROM_NAME } = require('../services/emailFormat');
 
+// One configurable monitoring package (Setting.alarm.packages). Prices are
+// snapshotted onto each contract when its package is chosen, so editing
+// these never changes what an existing homeowner pays.
+const AlarmPackageSchema = new mongoose.Schema(
+  {
+    key: { type: String, required: true, trim: true, lowercase: true }, // 'basic' | 'smart' | custom slug
+    label: { type: String, default: '' },
+    desc: { type: String, default: '' },
+    unitCents: { type: Number, default: 0, min: 0 },
+    // Stripe Price lookup_key; stripeBootstrap / Sync to Stripe keep it pointed
+    // at a price with the configured amount.
+    lookupKey: { type: String, default: '' },
+    stripePriceId: { type: String, default: '' },
+    enabled: { type: Boolean, default: true },
+    features: { type: [String], default: [] },
+  },
+  { _id: false }
+);
+
 const SettingSchema = new mongoose.Schema(
   {
     key: { type: String, default: 'singleton', unique: true },
@@ -95,6 +114,116 @@ const SettingSchema = new mongoose.Schema(
       checkedAt: { type: Date, default: null },
       message: { type: String, default: '' },
     },
+    stripeHealth: {
+      ok: { type: Boolean, default: false },
+      checkedAt: { type: Date, default: null },
+      message: { type: String, default: '' },
+    },
+    docusignHealth: {
+      ok: { type: Boolean, default: false },
+      checkedAt: { type: Date, default: null },
+      message: { type: String, default: '' },
+    },
+    // Alarm monitoring contracts. Prices are fixed in code
+    // (services/contracts/pricing.js) and verified against Stripe, so they are
+    // deliberately not editable here. Secrets (Stripe / DocuSign keys) live in
+    // .env only.
+    alarm: {
+      // Global switch for the "upcoming payment" and "card expiring" emails.
+      // A contract's own reminders.enabled must also be on.
+      paymentRemindersEnabled: { type: Boolean, default: true },
+      // How many days before each charge the upcoming-payment email goes out.
+      reminderDaysBefore: { type: Number, default: 3, min: 1, max: 14 },
+      // Receipt email for every paid invoice (contract invoiceEmails must also be on).
+      autoSendInvoices: { type: Boolean, default: true },
+      sendFailedPaymentEmails: { type: Boolean, default: true },
+      // Internal copy: DocuSign carbon copy, BCC on every contract email, and
+      // the inbox for internal alerts (falls back to owner.email when blank).
+      contractsCcEmail: { type: String, default: '', trim: true, lowercase: true },
+      defaultSigningMode: { type: String, enum: ['remote', 'in_person', 'paper'], default: 'remote' },
+      // Printed on the agreement and stored on each contract. Bump when legal
+      // changes the TERMS text in services/contracts/agreementPdf.js.
+      termsVersion: { type: String, default: '2026-11' },
+      // Contract number counter (GA-2026-00042). Only ever $inc'd, see
+      // AlarmContract.allocateNumber().
+      contractSeq: { type: Number, default: 0 },
+      lastDocusignPollAt: { type: Date, default: null },
+      lastStripeReconcileAt: { type: Date, default: null },
+
+      // ---- v2 (docs/alarm-monitoring-v2-design.md) ------------------------
+      // Lots must be marked closed before a contract can be prepared. Off =
+      // any lot with buyers (e.g. one with a booked appointment) qualifies.
+      requireClosedLot: { type: Boolean, default: false },
+      // Branding for the monitoring product: every PDF, contract email and
+      // the homeowner portal. Defaults are the Apex Surveillance documents the
+      // business already hands out. logoAsset = BrandAsset key ('' = bundled
+      // server/src/assets/apex-logo.png).
+      brand: {
+        companyName: { type: String, default: 'Apex Surveillance' },
+        legalName: { type: String, default: 'Apex Surveillance' },
+        tagline: { type: String, default: 'Professional alarm monitoring' },
+        monitoringCentreName: { type: String, default: 'Apex Monitoring' },
+        phone: { type: String, default: '1-844-420-APEX (2739)' },
+        phoneDigits: { type: String, default: '18444202739' },
+        email: { type: String, default: 'Info@apexsurveillance.com' },
+        website: { type: String, default: 'apexsurveillance.com' },
+        address: { type: String, default: '' },
+        emergencyNumber: { type: String, default: '911' },
+        primaryColor: { type: String, default: '#F5A800' },
+        darkColor: { type: String, default: '#0B0B0B' },
+        // Sender name for contract emails; blank = the global emailFromName.
+        emailFromName: { type: String, default: '' },
+        logoAsset: { type: String, default: '' },
+        portalTitle: { type: String, default: 'Homeowner portal' },
+      },
+      // Monitoring account numbers ("AK84501"): prefix + zero-padded counter.
+      // Only ever $inc'd (services/contracts/alarmAccount.js).
+      accountPrefix: { type: String, default: 'AK' },
+      accountDigits: { type: Number, default: 5, min: 3, max: 8 },
+      accountSeq: { type: Number, default: 84500 },
+      // Packages and tax, editable in Monitoring → Settings. Empty = the code
+      // defaults in services/contracts/pricing.js (which also validates and
+      // caches the configured list: pricing.configure()).
+      packages: { type: [AlarmPackageSchema], default: [] },
+      taxBps: { type: Number, default: 1300, min: 0, max: 5000 },
+      taxLabel: { type: String, default: 'HST' },
+      currency: { type: String, default: 'cad' },
+      pricingUpdatedAt: { type: Date, default: null },
+      pricingUpdatedBy: { type: String, default: '' },
+      lastStripeCatalogSyncAt: { type: Date, default: null },
+      // Reminder cadence (payment reminder worker).
+      failedPaymentReminderDays: { type: [Number], default: [1, 3, 7] },
+      maxFailedPaymentReminders: { type: Number, default: 3, min: 0, max: 20 },
+      paymentSetupNudgeDays: { type: Number, default: 3, min: 1, max: 60 },
+      paymentSetupNudgeRepeatDays: { type: Number, default: 4, min: 1, max: 60 },
+      maxPaymentSetupNudges: { type: Number, default: 3, min: 0, max: 20 },
+      // Magic "set up your payment" link in the welcome email, and after.
+      payLinkOnSign: { type: Boolean, default: true },
+      payLinkTtlDays: { type: Number, default: 14, min: 1, max: 90 },
+      // Generate + email the welcome packet when the first payment lands.
+      sendWelcomePacketOnActivation: { type: Boolean, default: true },
+      // Let homeowners download their code sheet from the portal.
+      codeSheetInPortal: { type: Boolean, default: false },
+      // Defaults for a new contract's alarm.system / installer.
+      install: {
+        installerName: { type: String, default: '' },
+        panelModel: { type: String, default: 'Qolsys IQ Panel 4' },
+        keypads: { type: String, default: '1 IQ Remote' },
+        sensors: { type: String, default: '' },
+        connection: { type: String, default: 'Wi-Fi and cellular' },
+        appName: { type: String, default: 'Alarm.com app' },
+      },
+    },
+    // Outgoing email provider for the whole app: 'auto' = Resend when
+    // RESEND_API_KEY is set, else SMTP. services/mailer.js decides.
+    email: {
+      provider: { type: String, enum: ['auto', 'smtp', 'resend'], default: 'auto' },
+    },
+    resendHealth: {
+      ok: { type: Boolean, default: false },
+      checkedAt: { type: Date, default: null },
+      message: { type: String, default: '' },
+    },
     // Aria — the ElevenLabs voice agent that calls homeowners. Agent id /
     // phone-number id / API key live in .env (secrets); everything editable
     // in the UI lives here.
@@ -129,6 +258,34 @@ const SettingSchema = new mongoose.Schema(
       // Treasure Hill - Corporate listing.
       placeId: { type: String, default: '' },
       geniusTerms: { type: [String], default: ['genius', 'genious', 'genuis', 'genus'] },
+      // Words that suggest a Genius job in a review that names nobody and
+      // never says Genius. They never tag a review; they only surface it
+      // under "Possibly Genius" so it can be mapped by hand.
+      hintTerms: {
+        type: [String],
+        default: [
+          'google home',
+          'smart home',
+          'smart tech',
+          'security camera',
+          'security cameras',
+          'cameras',
+          'nvr',
+          'alarm panel',
+          'doorbell',
+          'thermostat',
+          'sonos',
+          'speakers',
+          'wifi',
+          'wi-fi',
+          'router',
+          'network',
+          'smart lock',
+          'garage opener',
+          'remote garage',
+          'devices',
+        ],
+      },
       // Incremental sync cadence in hours (0 = only when you click Sync now).
       autoSyncHours: { type: Number, default: 12, min: 0 },
       // Every N days also re-read the whole listing (~40–50 searches) so edits
@@ -138,7 +295,12 @@ const SettingSchema = new mongoose.Schema(
       companyName: { type: String, default: 'TREASURE HILL' },
       reportTitle: { type: String, default: 'Genius Google Reviews' },
       lastSyncAt: { type: Date, default: null },
+      // Last COMPLETE full read (drives "last full read" on the page).
       lastFullSyncAt: { type: Date, default: null },
+      // Last full read attempted at all, complete or partial or failed — the
+      // cadence and the backfill retry are measured from this so an
+      // incomplete listing never turns into a full read every 15 minutes.
+      lastFullAttemptAt: { type: Date, default: null },
       lastSync: {
         ok: { type: Boolean, default: false },
         full: { type: Boolean, default: false },

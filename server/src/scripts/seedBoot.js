@@ -148,7 +148,104 @@ async function seedReviewReps() {
   console.log(`[seed] inserted ${DEFAULT_REPS.length} reps for the Reviews tab`);
 }
 
+// Alarm monitoring contracts added the `alarm` settings group. Mongoose fills
+// defaults on read, but `$inc alarm.contractSeq` and dotted-path queries work on
+// the stored document, so write the group once onto an older singleton. Never
+// blocks startup.
+//
+// Monitoring v2 added the account-number counter (AK84501 = prefix + ++seq).
+// alarmAccount.drawAccountNumber does a raw `$inc alarm.accountSeq` with no
+// fallback, so a singleton that never STORED the field would start the
+// sequence at AK00001 — and the Installation defaults form then refuses to
+// change it ("Account numbers have already been assigned"). The schema default
+// (84500) only reaches the database through a Mongoose save() of some
+// Settings form, which first boot cannot count on. So the counter is armed
+// here, on every boot, wherever `alarm.accountSeq` is missing — whether the
+// `alarm` group existed or not — and a stored counter is never touched: the
+// filter is on the counter itself. Prefix and digits only ever reach the
+// database together with the counter (routes/settings.js saves the whole
+// group), so "no counter" means "none of the three".
+const ACCOUNT_COUNTER_DEFAULTS = Object.freeze({
+  'alarm.accountSeq': 84500,
+  'alarm.accountPrefix': 'AK',
+  'alarm.accountDigits': 5,
+});
+const ACCOUNT_COUNTER_FILTER = Object.freeze({ key: 'singleton', 'alarm.accountSeq': { $exists: false } });
+
+// The number the armed counter hands out first ("AK84501"), for the log line.
+function firstAccountNumber(defaults = ACCOUNT_COUNTER_DEFAULTS) {
+  const seq = defaults['alarm.accountSeq'] + 1;
+  return `${defaults['alarm.accountPrefix']}${String(seq).padStart(defaults['alarm.accountDigits'], '0')}`;
+}
+
+/**
+ * @returns {Promise<{alarmGroupAdded: boolean, accountCounterArmed: boolean}>}
+ *   what was written (both false on every boot but the first after each upgrade)
+ */
+async function migrateAlarmDefaults() {
+  const result = { alarmGroupAdded: false, accountCounterArmed: false };
+  try {
+    const r = await Setting.collection.updateOne(
+      { key: 'singleton', alarm: { $exists: false } },
+      {
+        $set: {
+          alarm: {
+            paymentRemindersEnabled: true,
+            reminderDaysBefore: 3,
+            autoSendInvoices: true,
+            sendFailedPaymentEmails: true,
+            contractsCcEmail: '',
+            defaultSigningMode: 'remote',
+            termsVersion: '2026-11',
+            contractSeq: 0,
+            lastDocusignPollAt: null,
+            lastStripeReconcileAt: null,
+          },
+        },
+      }
+    );
+    result.alarmGroupAdded = (r && r.modifiedCount) > 0;
+    if (result.alarmGroupAdded) console.log('[migration] added alarm monitoring settings defaults');
+  } catch (err) {
+    console.error('[migration] alarm settings defaults failed:', err.message);
+  }
+  // Separate statement and separate try: the counter must be armed even when
+  // the group already existed (PR #52 databases) or the write above failed.
+  try {
+    const r = await Setting.collection.updateOne({ ...ACCOUNT_COUNTER_FILTER }, { $set: { ...ACCOUNT_COUNTER_DEFAULTS } });
+    result.accountCounterArmed = (r && r.modifiedCount) > 0;
+    if (result.accountCounterArmed) {
+      console.log(
+        `[migration] armed the monitoring account counter at ${ACCOUNT_COUNTER_DEFAULTS['alarm.accountSeq']} (next number ${firstAccountNumber()}); change it in Contracts → Settings → Installation defaults before the first agreement completes`
+      );
+    }
+  } catch (err) {
+    console.error('[migration] monitoring account counter default failed:', err.message);
+  }
+  return result;
+}
+
+// Monitoring v2: the editable document / email templates. Inserts only the
+// keys that are missing, so an admin's edits are never overwritten; without a
+// DB connection it logs and returns { inserted: 0, skipped: true }.
+async function seedDocumentTemplates() {
+  try {
+    const r = await require('../services/contracts/templates').seedDocumentTemplates();
+    if (r && r.inserted) console.log(`[seed] document templates: ${r.inserted} inserted`);
+    return r;
+  } catch (err) {
+    console.error('[seed] document templates failed:', err.message);
+    return { inserted: 0, skipped: true, error: err.message };
+  }
+}
+
 module.exports = {
+  seedDocumentTemplates,
+  migrateAlarmDefaults,
+  // exported for the tests (contractAnalytics.test.js)
+  ACCOUNT_COUNTER_DEFAULTS,
+  ACCOUNT_COUNTER_FILTER,
+  firstAccountNumber,
   seedAdmin,
   seedStarterTemplates,
   seedReviewReps,

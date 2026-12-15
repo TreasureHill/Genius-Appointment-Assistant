@@ -25,7 +25,7 @@ const { bumpReminderCount, eligibleRecipients } = require('./enqueue');
 const { resolveDefaultsForProject } = require('./templateResolver');
 const { renderContext, renderTemplate, combinedRecipientView } = require('./templateRender');
 const { newSendGroup } = require('./sendGroups');
-const { sendEmail } = require('./mailer');
+const { sendEmail, isEmailConfigured } = require('./mailer');
 const { splitRecipients } = require('./emailFormat');
 const { sendSms } = require('./sms');
 
@@ -92,7 +92,7 @@ async function triggerProjectOutreach(lot) {
 
     if (emailTpl) {
       const recipients = eligibleRecipients(lot, 'email', []);
-      if (recipients.length && !env.smtp.configured) {
+      if (recipients.length && !isEmailConfigured()) {
         skipped.push('smtp_not_configured');
       } else if (recipients.length) {
         const group = newSendGroup();

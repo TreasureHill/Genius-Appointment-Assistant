@@ -9,7 +9,7 @@ Calendly confirms the invitee.
 - **MongoDB** (Mongoose 8)
 - **Express 4** on Node 20
 - **React 18 + Vite 5** (plain JSX), React Router 6
-- `nodemailer`, `twilio`, `xlsx` (SheetJS), `node-cron`, `handlebars`, `react-quill-new`, `pptxgenjs`
+- `nodemailer`, `twilio`, `xlsx` (SheetJS), `node-cron`, `handlebars`, `react-quill-new`, `pptxgenjs`, `stripe`, `pdfkit`
 - **ElevenLabs Conversational AI** ("Aria") for outbound voice calls that book over the phone
 
 ## Quick start
@@ -34,11 +34,10 @@ npm start         # Express serves the SPA + API on $PORT
 | Area | Where |
 | --- | --- |
 | Login (single admin, env-seeded) | `server/src/routes/auth.js`, `client/src/pages/Login.jsx` |
-| Projects + pacing + reminder config | `server/src/models/Project.js`, `client/src/pages/ProjectDetail.jsx` |
+| Projects (marketing name, default templates, per-project reminder pause) | `server/src/models/Project.js`, `client/src/pages/ProjectDetail.jsx` |
 | Lots + up to 3 buyers + status | `server/src/models/Lot.js`, `client/src/pages/LotDetail.jsx` |
-| Reps (no login, just tracking) | `server/src/models/Rep.js`, `client/src/pages/Reps.jsx` |
 | HTML email + SMS editors | `client/src/components/EmailEditor.jsx`, `SmsEditor.jsx` |
-| Sheet import (diff: add new only) / export | `server/src/services/sheetParser.js`, `sheetExporter.js` |
+| Sheet import (preview, add-only or update mode, revert) / export | `server/src/services/sheetParser.js`, `sheetExporter.js`, `client/src/pages/SheetImport.jsx` |
 | Paced sender (random jitter) | `server/src/workers/senderWorker.js` + `Outbox` collection |
 | Send windows + timezone | `server/src/services/sendWindow.js`, `server/src/services/outboxPlanner.js` |
 | **Queue tab (every queued email / SMS / call)** | `server/src/routes/queue.js`, `client/src/pages/Queue.jsx` |
@@ -47,6 +46,8 @@ npm start         # Express serves the SPA + API on $PORT
 | **Aria voice calls (ElevenLabs) + transcript/recording/booking** | `server/src/services/elevenlabs.js`, `server/src/services/ariaCall.js`, `server/src/routes/aria.js`, `client/src/pages/LotDetail.jsx` |
 | Dashboard + activity log | `server/src/routes/dashboard.js`, `server/src/routes/activity.js`, `client/src/pages/Dashboard.jsx`, `Activity.jsx` |
 | **Reviews tab (Google reviews → reps, weekly deck)** | `server/src/routes/reviews.js`, `server/src/services/reviews/`, `server/src/workers/reviewSyncWorker.js`, `client/src/pages/Reviews.jsx`, `client/src/components/reviews/` |
+| **Monitoring contracts (closing → DocuSign → Stripe subscription) + homeowner portal** | `server/src/routes/contracts.js`, `server/src/routes/portal.js`, `server/src/services/contracts/`, `server/src/workers/{docusignPoller,stripeReconciler,paymentReminderWorker,contractTailWorker}.js`, `client/src/pages/Contracts.jsx`, `ContractDetail.jsx`, `client/src/components/contracts/`, `client/src/portal/` |
+| **Monitoring v2: Apex branding, editable templates, panel codes + code sheet / welcome packet PDFs, pay link, Resend, configurable pricing & reminders, Clients and Revenue pages** | `server/src/services/contracts/{templates,documentPdf,codes,alarmAccount,contractDocuments,paylink,analytics,branding}.js`, `server/src/routes/{contractTemplates,contractsExtra,brand}.js`, `client/src/pages/{Clients,Revenue,MonitoringSettings}.jsx`, `docs/alarm-monitoring-v2-design.md` |
 
 ## How messages are paced (anti-junk)
 When you bulk send or the scheduler enqueues reminders, each message gets a
@@ -113,15 +114,29 @@ status changes.
 
 ## Tests
 ```bash
-npm test            # pure-function suites: Calendly matching, send-window timezone math, per-lot rendering, ElevenLabs helpers, Google reviews (matcher, windows, SerpApi, deck), email formatting (sender, To/CC, links, plain text, Genius preset)
+npm test            # pure-function suites: Calendly matching, send-window timezone math, per-lot rendering, ElevenLabs helpers, Google reviews (matcher, windows, SerpApi, deck), email formatting (sender, To/CC, links, plain text, Genius preset), monitoring contracts (below)
+npm run test:contracts -w server   # just the monitoring-contract suites
 ```
+The monitoring-contract suites (`server/src/services/__tests__/contract*.test.js`,
+run by `runContracts.js`, no database and no network) cover pricing and HST,
+the status derivation and action guards, admin/portal auth isolation,
+webhook signatures (Stripe `constructEvent`, DocuSign HMAC rotation), signer
+routing and the package radio group, the agreement PDF and its anchors,
+DocuSign envelope sync, Stripe checkout/webhook/reconcile flows against a fake
+client (basil and legacy shapes), portal tokens and lockout, the portal
+routes, reminder scheduling across Toronto DST, contract emails and the
+metrics/CSV. A new `contract*.test.js` file is picked up automatically.
 
 ## How the sheet diff works
 - **Key** = `(project, lotNumber)`.
-- On re-upload, existing lots are **skipped** by default (not overwritten).
+- On re-upload, existing lots are **skipped** by default; tick *Update existing
+  lots on commit* to overwrite their address / buyers / status instead (the
+  previous values are snapshotted so the import can be reverted).
 - New lots are inserted with their buyers.
-- Unknown project names get a new Project row with default pacing.
-- The UI shows a preview (`created / skipped / warnings`) before you commit.
+- Unknown project names create a new Project; the commit asks for a
+  **marketing name** for each new project first (Aria speaks it on calls).
+- The UI shows a preview (`created / skipped / warnings`) before you commit,
+  and every import can be reverted from the history table.
 
 ## Calendly
 Three ways to stay in sync:
@@ -172,9 +187,10 @@ call ends):
 2. **During** the call Aria calls two server tools:
    - `POST /api/aria/tools/availability` → real open slots from Calendly's
      `event_type_available_times`.
-   - `POST /api/aria/tools/book` → records the chosen slot, flips the lot to
-     **scheduled**, and texts/emails the homeowner the Calendly link for that
-     exact slot to confirm.
+   - `POST /api/aria/tools/book` → books the slot directly on Calendly
+     (Create Event Invitee), stores the event on the lot, flips it to
+     **scheduled** and cancels its queued messages. Calendly emails the
+     invite; the app sends nothing extra at booking time.
    Both are public (ElevenLabs calls them directly) and guarded by the
    `x-aria-secret` header (`ARIA_TOOL_SECRET`).
 3. **After** the call ElevenLabs POSTs `/api/webhooks/elevenlabs`
@@ -276,13 +292,23 @@ good data and says why on the page. Reviews can also be imported from JSON
 
 Two Google quirks shape the sync. Google's *newest first* feed only exposes
 a few dozen of the latest reviews, so a full read pages through the listing
-in Google's default *most relevant* order instead, and newest-first is used
-only for the incremental check (stopping at the last review already
-stored); if that feed runs out before getting there, the sync re-reads the
-whole listing. And when a full read still comes back with far fewer reviews
-than the listing reports, the page says so ("Incomplete: Google served 25 of
-the listing's 770 reviews…") and the worker re-reads the listing on its next
-run instead of waiting for the full-read cadence.
+in Google's default *most relevant* order instead (verified: 771 reviews in
+40 searches), and newest-first is used only for the incremental check
+(stopping at the last review already stored); if that feed runs out before
+getting there, the sync re-reads the whole listing. SerpApi's paginated
+requests also fail intermittently, so a page that ends the feed while the
+store is still far below the listing's own count is re-fetched (bypassing
+SerpApi's one-hour cache) up to twice before it is believed. When a full
+read still comes back short, the page keeps saying so ("Incomplete: 315 of
+the listing's 770 reviews are stored…") until a complete read lands, and the
+worker retries the full read once a day ahead of the normal cadence — never
+more often, since a full read is ~40 searches.
+
+**Possibly Genius.** Reviews that name no rep and never say Genius but
+mention smart-home work ("google home", "cameras", "wifi", "doorbell", …:
+*Reps & matching → hint words*) are flagged *possibly Genius* and listed
+under that filter, so the ones that were Genius jobs can be mapped to a rep
+by hand. Hint words never tag a review on their own.
 
 **Matching.** A review is credited to a rep when its text contains the
 rep's name or one of their nicknames (*Reps & matching*: whole words only,
@@ -306,5 +332,211 @@ Monday–Sunday) and every date use the sending-schedule timezone from
 Settings. A review counts for the date it was last edited, like the manual
 log did with "Edited 5 days ago" reviews.
 
+## Monitoring contracts (alarm monitoring + homeowner portal)
+
+Genius sells the alarm system on the APS addendum ($980, billed there) plus
+**monthly monitoring**: *Basic* $24.99 or *Smart* $32.99, with 13% HST added
+on top ($28.24 / $37.28 a month) — those are the defaults; packages, prices
+and the tax rate are editable in Contracts → Settings → Packages & pricing.
+This feature tracks each lot's monitoring contract from the home closing to
+the monthly payments.
+
+### How it works
+1. **Close the lot.** On the lot page, *Alarm monitoring → Mark closed*
+   records `Lot.closing` (a flag and date, deliberately **not** a lot status,
+   so the appointment workers and outbox are unaffected). A lot with a live
+   contract can't be reopened or deleted.
+2. **Prepare and send the agreement.** *Prepare agreement* prefills the
+   purchasers from the lot's buyers. The app generates the agreement PDF
+   itself (pdfkit, `services/contracts/agreementPdf.js`; the terms text comes
+   from the editable `agreement` document template — Contracts → Settings →
+   Document templates — with the built-in default as the fallback, and
+   `termsVersion` is stamped on each contract; have legal approve the text
+   before the first real signature) and places DocuSign tabs on it with white
+   anchor strings. Signing modes:
+   - **Remote** (default): DocuSign emails the purchasers in order. The
+     primary purchaser (recipient 1) must pick *Basic* or *Smart* in a
+     required radio group before signing; co-buyers sign after.
+   - **In person**: *Sign now* opens embedded signing on a tablet; DocuSign
+     returns to `/contracts/:id/signing-return`, which hands off to the next
+     purchaser.
+   - **Paper**: upload a signed PDF with the package and signed date (older
+     or offline contracts), so every contract can be tracked.
+3. **Signing completes.** DocuSign Connect (or the 20-minute poller when
+   Connect is off or a message was missed) calls the single sync path
+   `envelopeSync.applyEnvelopeStatus`. On completion the app reads the
+   package from the tabs (no package → *needs attention*, staff set it with an
+   audit note), stores the signed PDF and certificate in Mongo with their
+   sha256, creates a portal account per signer email and sends the welcome
+   email with the signed PDF attached and a one-time set-password link.
+4. **Payment.** The homeowner logs in at `/portal` and pays through hosted
+   Stripe Checkout (subscription, 13% HST tax rate). The first charge is that
+   day; renewals follow monthly on the same date. Cards are updated through
+   the Stripe Billing Portal. Emails always link to our portal, never to a
+   Checkout URL (those expire).
+5. **Billing mirror.** Stripe webhooks (and a nightly/hourly reconciler)
+   re-fetch each object from Stripe and mirror it: one `ContractPayment` per
+   invoice, aggregates (paid, missed, consecutive missed, totals) recomputed
+   from those rows, and the contract status derived from envelope + billing:
+   `draft → sent → awaiting_payment → active ⇄ past_due → unpaid / canceled`
+   (plus `declined` / `voided`, which can be regenerated as a new draft).
+   Homeowners can't cancel; staff cancel from the contract page (end of
+   period by default).
+6. **Emails** (our own, via SMTP or Resend — Contracts → Settings → Email
+   provider — never the Outbox): welcome, payment-setup
+   nudge (3 days unpaid), upcoming payment (N days before the charge), receipt,
+   payment failed, card expiring, password reset, cancelled, and internal
+   alerts to *Contracts CC email*. To = primary purchaser, CC = co-buyers,
+   BCC = Contracts CC email (except emails that carry a personal login link).
+   Toggles: global in *Settings → Alarm monitoring billing* (and the Contracts
+   page header), per contract on the lot card / contract page, and the homeowner's
+   own reminder switch in the portal.
+
+Staff views: the lot card, `/contracts` (tiles for active, MRR, collected,
+missed, past due, awaiting signature/payment, average months active, charges
+in the next 7 days; paid-vs-failed chart; filters; CSV export) and
+`/contracts/:id` (documents, envelope, billing, payments, portal users,
+history). The Dashboard shows Stripe/DocuSign health and a monitoring row.
+
+The portal is isolated from the admin app: its own `psid` cookie (path
+`/api/portal`, JWT `aud:'portal'` signed with `PORTAL_JWT_SECRET`), and the
+admin API rejects any portal token. Logins are rate-limited per IP and per
+email (failed attempts only) and lock for 15 minutes after 10 failures; a
+locked account answers like a wrong password, so the lock never confirms
+that an email has an account. Portal POSTs accept JSON only (login CSRF).
+
+### Environment variables
+| Variable | Purpose |
+| --- | --- |
+| `APP_URL` | Public https base URL; portal links, Checkout return URLs and the Connect webhook are built from it |
+| `HOST` | Interface to listen on (blank = all). `deploy.ps1 -ListenHost 127.0.0.1` keeps :4000 reachable only from Caddy on the same machine (point Caddy at `127.0.0.1:4000` first); the default stays every interface |
+| `PORTAL_JWT_SECRET` | Portal session secret (blank = derived from `JWT_SECRET`; must differ from it) |
+| `HST_REGISTRATION_NUMBER` | Printed on receipts and reminders |
+| `STRIPE_SECRET_KEY` | `sk_test_…` / `sk_live_…`; test/live mode comes from the prefix |
+| `STRIPE_WEBHOOK_SECRET` | `whsec_…` for `/api/webhooks/stripe` (required in production) |
+| `STRIPE_TAX_RATE_ID` | The 13% exclusive HST rate; printed by `npm run stripe:bootstrap -w server`. Checkout is off until it is set |
+| `STRIPE_PRICE_BASIC`, `STRIPE_PRICE_SMART` | Optional price id overrides (default: lookup keys `genius_monitoring_basic_monthly` / `genius_monitoring_smart_monthly`) |
+| `STRIPE_API_VERSION` | Pinned API version; blank = the SDK's (`2025-08-27.basil`). Create the Stripe webhook endpoint on that same version — the app re-fetches every object from Stripe, so a mismatch is tolerated but not recommended |
+| `STRIPE_TEST_CLOCKS` | Dev only: attach new customers to a test clock |
+| `RESEND_API_KEY` | Optional: send app email through Resend; with *Email provider* on Auto it is used whenever the key is set, else SMTP |
+| `RESEND_FROM` | Verified sender on the Resend domain (blank = `SMTP_FROM`) |
+| `APP_ENCRYPTION_KEY` | Encrypts the homeowners' panel codes at rest (≥ 32 random chars; blank = derived from `JWT_SECRET`). Set it explicitly in production and back it up: changing it makes every stored code unreadable |
+| `DOCUSIGN_ENV` | `demo` or `prod` |
+| `DOCUSIGN_INTEGRATION_KEY`, `DOCUSIGN_USER_ID`, `DOCUSIGN_ACCOUNT_ID` | The app, the user it acts as, and the account |
+| `DOCUSIGN_PRIVATE_KEY` / `DOCUSIGN_PRIVATE_KEY_PATH` | RSA key for the JWT grant (keep the file outside the repo folder; `deploy.ps1` resets it) |
+| `DOCUSIGN_CONNECT_HMAC_KEYS` | Connect HMAC secret(s), comma-separated while rotating (required in production) |
+| `DOCUSIGN_REDIRECT_URI` | Redirect URI for the one-time consent link (default `${APP_URL}/settings`) |
+
+With the Stripe or DocuSign variables blank the server still boots; those
+features report *not configured* in Settings and the related buttons are
+disabled.
+
+### Setup runbook
+**DocuSign**
+1. In the DocuSign developer (demo) account, create an app (integration
+   key), generate an RSA key pair, and add the redirect URI
+   (`${APP_URL}/settings`, or `DOCUSIGN_REDIRECT_URI`). Copy the API username
+   (user GUID) and account id. Put the private key file outside the repo.
+2. Fill in the `DOCUSIGN_*` variables and restart. In *Settings → Agreements (DocuSign)*,
+   click *Grant consent* once (signature + impersonation), then *Test connection*.
+3. Connect (push updates): in DocuSign *Settings → Connect → Connect Keys*,
+   add an HMAC key and put it in `DOCUSIGN_CONNECT_HMAC_KEYS`, and make sure
+   HMAC signing and envelope-level Connect (`eventNotification`) are enabled
+   on the account. Per-envelope HMAC only works once an account HMAC key
+   exists. The app adds the per-envelope webhook only when `APP_URL` is https
+   and a key is set; otherwise the poller (every 20 minutes) is the only
+   status path.
+4. **One-time tab check:** send a test agreement in the demo account and
+   confirm the signature, name, date and package radio tabs sit where they
+   should. Their offsets are `TAB_OFFSETS` in
+   `server/src/services/contracts/docusign.js`; adjust there if needed. Also
+   confirm the radio group can't be skipped.
+5. Go live: promote the integration key, switch `DOCUSIGN_ENV=prod` and the
+   ids/keys to the production account, and grant consent again.
+
+**Stripe**
+1. Set `STRIPE_SECRET_KEY` (test key first) and click *Sync prices to Stripe*
+   in Contracts → Settings → Packages & pricing (CLI alternative:
+   `npm run stripe:bootstrap -w server`). It finds or creates one product and
+   monthly CAD price per configured package (by lookup key) and the HST tax
+   rate (exclusive), and shows the ids. Put the tax rate id in
+   `STRIPE_TAX_RATE_ID` (price overrides are optional). It is safe to re-run.
+2. Add a webhook endpoint `${APP_URL}/api/webhooks/stripe` on the API version
+   the app uses (`STRIPE_API_VERSION`, or the SDK's `2025-08-27.basil` when
+   blank), for: `checkout.session.completed`,
+   `checkout.session.expired`, `customer.subscription.created`,
+   `customer.subscription.updated`, `customer.subscription.deleted`,
+   `customer.subscription.paused`, `customer.subscription.resumed`,
+   `invoice.finalized`, `invoice.paid`, `invoice.payment_failed`,
+   `invoice.voided`, `invoice.marked_uncollectible`, `charge.refunded`. Put its
+   signing secret in `STRIPE_WEBHOOK_SECRET`. For local dev:
+   `stripe listen --forward-to localhost:4000/api/webhooks/stripe`.
+3. **Customer Portal**: nothing to configure. The app creates its own portal
+   configuration (card updates and invoice history on; cancellation and plan
+   switching off, since staff cancel in the app) and pins every session to it,
+   so a change to the dashboard default can't let homeowners cancel.
+4. Turn **off** Stripe's own customer emails for successful payments and
+   upcoming renewals (the app sends its own, so the toggles work).
+5. *Subscriptions → Manage failed payments*: Smart Retries, then mark the
+   subscription **unpaid** when retries run out.
+6. Set the HST number in Stripe's invoice settings and in
+   `HST_REGISTRATION_NUMBER`.
+7. *Settings → Payments (Stripe) → Test connection* checks the key and the catalog. Checkout is
+   blocked (and the boot log warns) whenever Stripe's prices or tax rate
+   differ from the packages and tax rate configured in Contracts → Settings →
+   Packages & pricing (`server/src/services/contracts/pricing.js` holds only
+   the defaults); *Sync prices to Stripe* brings the catalog back in line.
+
+**Backups.** Signed agreements, certificates and the contract history now
+live in MongoDB (`contractdocuments`, `alarmcontracts`, `contractevents`).
+They are legal records: include the database in backups.
+
+### Monitoring v2 (Apex Surveillance branding, templates, codes, pay link, analytics)
+
+Design and integration contract: `docs/alarm-monitoring-v2-design.md`.
+Deployment on the Windows server (`deploy.ps1` / `start-server.ps1`; Linux appendix): `docs/vps-deploy-runbook.md`.
+
+- **Branding** (Contracts → Settings → Branding): company name, logo (upload
+  or the bundled Apex Surveillance logo at `server/src/assets/apex-logo.png`),
+  phone, email, website, colours, monitoring-centre name, emergency number.
+  Every PDF, contract email and the homeowner portal use it.
+- **Templates** (Contracts → Settings → Document / Email templates): the
+  agreement text, the welcome packet, the code sheet and every contract
+  email are editable with Handlebars placeholders (`{{homeowner.name}}`,
+  `{{account.number}}`, `{{brand.phone}}`…) and, for PDFs, block tags that
+  position generated content (`[[account]]`, `[[codewords]]`, `[[usercodes]]`,
+  `[[calllist]]`, `[[system]]`, `[[whotocall]]`, `[[emergencybar]]`,
+  `[[signoff]]`, `[[kv]]`, `[[cover]]`). Live preview, send test, reset to
+  default, version history. Defaults are seeded at boot
+  (`services/contracts/templateDefaults.js`).
+- **Alarm account** (contract page → Alarm account card): monitoring account
+  number (`AK84501`, prefix + counter), system details, installation status,
+  PIN holders, emergency call list. **Codes** (passcode phrase, duress phrase,
+  one PIN per user, duress PIN) are generated randomly, stored encrypted with
+  `APP_ENCRYPTION_KEY` (`services/contracts/codes.js`), revealed only through
+  an audited admin action, and printed on the **code sheet** PDF. The
+  **welcome packet** PDF is generated from its template and emailed on
+  activation (switchable).
+- **Pay link**: the welcome email carries a signed "Set up your monthly
+  payment" link (`services/contracts/paylink.js`, `POST /api/portal/auth/paylink`)
+  that opens Stripe Checkout without a password; staff can resend it.
+- **Email provider**: SMTP or Resend (`RESEND_API_KEY`, `RESEND_FROM`),
+  chosen in Contracts → Settings → Email provider with a test button.
+- **Pricing**: packages, prices and the tax rate are editable; contracts keep
+  the price snapshot they signed with; *Sync prices to Stripe* updates the
+  Stripe catalog (`scripts/stripeBootstrap.js syncCatalog`).
+- **Reminders**: days before a charge, failed-payment reminder cadence and
+  cap, payment-setup nudges (first / repeat / max), welcome packet on
+  activation, pay link on signing, code sheet in portal, require-closed-lot.
+- **Clients** (`/contracts/clients`): every homeowner account with status,
+  package, next charge, installation, documents and codes; *Export CSV* is
+  `GET /api/contracts/clients.csv` (same filters as the page: account number,
+  installation, stored documents, codes version, pay link — never a code).
+- **Revenue** (`/contracts/revenue`): MRR / ARR, collected by month,
+  outstanding, churn, activations, package mix, upcoming charges, aging,
+  payments CSV (`GET /api/contracts/analytics`, `/payments.csv`).
+
 ## Branch
-Work lives on `claude/mern-appointment-booking-app-sxX2C`.
+`main` is what `deploy.ps1` deploys. The alarm monitoring v2 work (this
+section, plus the Aria Calendly location fix and the Reviews full-read fixes)
+lives on `claude/relaxed-wright-y0ug2b` until it is merged.

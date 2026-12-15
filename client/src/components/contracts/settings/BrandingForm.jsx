@@ -1,0 +1,325 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../../../api';
+import { ShieldIcon } from '../LotContractCard.jsx';
+import { ConfirmPanel, EMAIL_RE, Field, HEX_RE, Help, Msg, Problems, SaveBar, Section, errDetail as errText, useReportDirty } from './shared.jsx';
+
+// Monitoring → Settings → Branding. Company identity used by every PDF
+// (header, footer, cover band), every contract email (header line, footer,
+// button colour) and the homeowner portal. PATCH /api/settings/alarm/brand;
+// the logo goes through POST / DELETE /api/settings/alarm/brand/logo.
+
+const FIELDS = ['companyName', 'legalName', 'tagline', 'monitoringCentreName', 'phone', 'phoneDigits', 'email', 'website', 'address', 'emergencyNumber', 'primaryColor', 'darkColor', 'emailFromName', 'portalTitle'];
+const MAX_LOGO = 2 * 1024 * 1024;
+
+function fromAlarm(alarm) {
+  const b = (alarm && alarm.brand) || {};
+  return Object.fromEntries(FIELDS.map((k) => [k, b[k] == null ? '' : String(b[k])]));
+}
+
+// Keypad digits for a vanity number: "1-844-420-APEX (2739)" → 18444202739.
+// Anything in parentheses is a repeat of the letters, so it is dropped first.
+const KEYPAD = { a: 2, b: 2, c: 2, d: 3, e: 3, f: 3, g: 4, h: 4, i: 4, j: 5, k: 5, l: 5, m: 6, n: 6, o: 6, p: 7, q: 7, r: 7, s: 7, t: 8, u: 8, v: 8, w: 9, x: 9, y: 9, z: 9 };
+export function phoneToDigits(phone) {
+  const noParens = String(phone || '').replace(/\([^)]*\)/g, '');
+  const mapped = noParens
+    .toLowerCase()
+    .split('')
+    .map((ch) => (/[0-9]/.test(ch) ? ch : KEYPAD[ch] != null ? String(KEYPAD[ch]) : ''))
+    .join('');
+  if (mapped.length >= 10) return mapped;
+  return String(phone || '').replace(/\D/g, '');
+}
+
+function ColorField({ id, label, value, onChange, help }) {
+  const valid = HEX_RE.test(value);
+  return (
+    <Field label={label} htmlFor={id} help={help}>
+      <div className="cts-color">
+        <input type="color" value={valid ? value : '#000000'} onChange={(e) => onChange(e.target.value.toUpperCase())} aria-label={`${label} picker`} />
+        <input id={id} type="text" value={value} onChange={(e) => onChange(e.target.value.trim())} placeholder="#F5A800" maxLength={7} style={{ borderColor: value && !valid ? 'var(--danger)' : undefined }} aria-invalid={value && !valid ? true : undefined} />
+      </div>
+    </Field>
+  );
+}
+
+export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
+  const [form, setForm] = useState(() => fromAlarm(alarm));
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState('');
+  const [logoMsg, setLogoMsg] = useState('');
+  const [logoV, setLogoV] = useState(0);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const justSaved = useRef(false);
+  const fileRef = useRef(null);
+
+  const baseline = useMemo(() => JSON.stringify(fromAlarm(alarm)), [alarm]);
+  const dirty = JSON.stringify(form) !== baseline;
+  useReportDirty(onDirty, dirty);
+
+  // After our own save the page reloads /api/settings; take the server's
+  // normalised copy (trimmed, lower-cased email…) as the new form state.
+  useEffect(() => {
+    if (justSaved.current) {
+      justSaved.current = false;
+      setForm(fromAlarm(alarm));
+    }
+  }, [alarm]);
+
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: typeof e === 'string' ? e : e.target.value }));
+
+  const problems = useMemo(() => {
+    const out = [];
+    if (!form.companyName.trim()) out.push('Company name is required.');
+    if (form.email && !EMAIL_RE.test(form.email.trim())) out.push('The contact email is not a valid address.');
+    if (form.phoneDigits && !/^\d{7,15}$/.test(form.phoneDigits.trim())) out.push('Phone digits must be 7 to 15 digits (no spaces or dashes).');
+    for (const k of ['primaryColor', 'darkColor']) if (form[k] && !HEX_RE.test(form[k])) out.push(`${k === 'primaryColor' ? 'Primary' : 'Dark'} colour must be a hex value like #F5A800.`);
+    if (form.emergencyNumber && !/^[\d\s+()-]{3,20}$/.test(form.emergencyNumber)) out.push('Emergency number should be digits (911, 1-800-…).');
+    if (/\s/.test(form.website.trim())) out.push('Website must not contain spaces.');
+    return out;
+  }, [form]);
+
+  async function save() {
+    if (problems.length) return setMsg(`Error: ${problems[0]}`);
+    setBusy('save');
+    setMsg('');
+    try {
+      const body = Object.fromEntries(FIELDS.map((k) => [k, String(form[k] || '').trim()]));
+      if (!body.phoneDigits && body.phone) body.phoneDigits = phoneToDigits(body.phone);
+      await api.patch('/api/settings/alarm/brand', body);
+      justSaved.current = true;
+      setMsg('Saved. New documents and emails use this branding from now on.');
+      onSaved && onSaved();
+    } catch (e) {
+      setMsg(`Error: ${errText(e)}`);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function upload(e) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!/^image\/(png|jpeg|svg\+xml)$/.test(file.type)) return setLogoMsg('Error: Use a PNG, JPEG or SVG file.');
+    if (file.size > MAX_LOGO) return setLogoMsg('Error: The logo must be 2 MB or smaller.');
+    setBusy('logo');
+    setLogoMsg('');
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      await api.upload('/api/settings/alarm/brand/logo', fd);
+      setLogoV((v) => v + 1);
+      setLogoMsg('Logo uploaded.');
+      onSaved && onSaved();
+    } catch (err) {
+      setLogoMsg(`Error: ${errText(err)}`);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function removeLogo() {
+    setBusy('logo');
+    setLogoMsg('');
+    try {
+      await api.del('/api/settings/alarm/brand/logo');
+      setLogoV((v) => v + 1);
+      setConfirmRemove(false);
+      setLogoMsg('Back to the bundled Apex Surveillance logo.');
+      onSaved && onSaved();
+    } catch (err) {
+      setLogoMsg(`Error: ${errText(err)}`);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  const logoBase = alarm.logoUrl || '/api/brand/logo';
+  const logoSrc = `${logoBase}${logoBase.includes('?') ? '&' : '?'}v=${logoV}`;
+  const customLogo = alarm.logoCustom != null ? Boolean(alarm.logoCustom) : Boolean(alarm.brand && alarm.brand.logoAsset);
+  const defaults = alarm.brandDefaults || null;
+  const primary = HEX_RE.test(form.primaryColor) ? form.primaryColor : '#F5A800';
+  const dark = HEX_RE.test(form.darkColor) ? form.darkColor : '#0B0B0B';
+  const previewVars = { '--cts-primary': primary, '--cts-dark': dark };
+  const footerLine = [form.companyName, form.phone, form.email, form.website].map((s) => String(s || '').trim()).filter(Boolean).join(' · ');
+
+  return (
+    <div className="card">
+      <div className="ct-head">
+        <h2>
+          <ShieldIcon /> Branding
+        </h2>
+        <div style={{ flex: 1 }} />
+        {customLogo ? <span className="badge ok">custom logo</span> : <span className="badge pending">bundled logo</span>}
+      </div>
+      <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+        Who the monitoring documents and emails come from. Every PDF header and footer, every contract email and the homeowner portal read these
+        values; the appointment side of the app (Genius / Treasure Hill) is not affected.
+      </p>
+
+      <div className="cts-brand-grid">
+        <div>
+          <Section title="Company">
+            <div className="cts-grid">
+              <Field label="Company name" htmlFor="br-companyName" help="Shown on everything: PDFs, emails, portal.">
+                <input id="br-companyName" value={form.companyName} onChange={set('companyName')} placeholder="Apex Surveillance" maxLength={120} />
+              </Field>
+              <Field label="Legal name" htmlFor="br-legalName" help="On the agreement signature block when it differs from the brand name.">
+                <input id="br-legalName" value={form.legalName} onChange={set('legalName')} placeholder="Apex Surveillance Inc." maxLength={120} />
+              </Field>
+              <Field label="Tagline" htmlFor="br-tagline" help="Under the logo on the cover page.">
+                <input id="br-tagline" value={form.tagline} onChange={set('tagline')} placeholder="Professional alarm monitoring" maxLength={120} />
+              </Field>
+              <Field label="Monitoring centre name" htmlFor="br-monitoringCentreName" help="Who answers the alarm: printed on the code sheet (“monitored by”).">
+                <input id="br-monitoringCentreName" value={form.monitoringCentreName} onChange={set('monitoringCentreName')} placeholder="Apex Monitoring" maxLength={120} />
+              </Field>
+            </div>
+          </Section>
+
+          <Section title="Contact">
+            <div className="cts-grid">
+              <Field label="Phone (as printed)" htmlFor="br-phone" help="Vanity format is fine: 1-844-420-APEX (2739).">
+                <input id="br-phone" value={form.phone} onChange={set('phone')} placeholder="1-844-420-APEX (2739)" />
+              </Field>
+              <Field label="Phone digits (tap-to-call)" htmlFor="br-phoneDigits" help="Digits only; used in tel: links and by the portal. Blank = derived from the phone above when you save.">
+                <div className="cts-inline" style={{ flexWrap: 'nowrap' }}>
+                  <input id="br-phoneDigits" value={form.phoneDigits} onChange={set('phoneDigits')} placeholder="18444202739" inputMode="numeric" />
+                  <button type="button" className="secondary small" onClick={() => setForm((f) => ({ ...f, phoneDigits: phoneToDigits(f.phone) }))} disabled={!form.phone} title="Convert the letters of the vanity number to keypad digits">
+                    Derive
+                  </button>
+                </div>
+              </Field>
+              <Field label="Email" htmlFor="br-email" help="Support address printed on documents and in email footers.">
+                <input id="br-email" type="email" value={form.email} onChange={set('email')} placeholder="info@apexsurveillance.com" />
+              </Field>
+              <Field label="Website" htmlFor="br-website">
+                <input id="br-website" value={form.website} onChange={set('website')} placeholder="apexsurveillance.com" maxLength={120} />
+              </Field>
+              <Field label="Emergency number" htmlFor="br-emergencyNumber" help="The emergency bar on the code sheet (“In an emergency call 911”).">
+                <input id="br-emergencyNumber" value={form.emergencyNumber} onChange={set('emergencyNumber')} placeholder="911" style={{ maxWidth: 200 }} />
+              </Field>
+              <Field label="Mailing address" htmlFor="br-address" wide help="Optional, one line (up to 200 characters), printed in the PDF footer.">
+                <input id="br-address" value={form.address} onChange={set('address')} placeholder="123 Example Rd, Suite 4, Toronto ON" maxLength={200} />
+              </Field>
+            </div>
+          </Section>
+
+          <Section title="Colours and names">
+            <div className="cts-grid">
+              <ColorField id="br-primaryColor" label="Primary colour" value={form.primaryColor} onChange={(v) => setForm((f) => ({ ...f, primaryColor: v }))} help="Rules, bullets, callouts and the email button." />
+              <ColorField id="br-darkColor" label="Dark colour" value={form.darkColor} onChange={(v) => setForm((f) => ({ ...f, darkColor: v }))} help="Cover band, headings and the portal bar." />
+              <Field label="Email sender name" htmlFor="br-emailFromName" help="The From name homeowners see on contract emails. Blank = the app-wide sender name in Settings.">
+                <input id="br-emailFromName" value={form.emailFromName} onChange={set('emailFromName')} placeholder="Apex Surveillance" />
+              </Field>
+              <Field label="Portal title" htmlFor="br-portalTitle" help="Heading of the homeowner portal and its login page.">
+                <input id="br-portalTitle" value={form.portalTitle} onChange={set('portalTitle')} placeholder="Homeowner portal" />
+              </Field>
+            </div>
+          </Section>
+
+          <Section title="Logo" hint="PNG, JPEG or SVG up to 2 MB; a wide logo on a transparent background works best. Used at about 1 inch wide in PDF headers and 2 inches on the cover.">
+            <div className="cts-logo">
+              <div className="cts-logo-box">
+                <img src={logoSrc} alt={`${form.companyName || 'Company'} logo`} />
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-start' }}>
+                <label className="cts-file-btn" style={{ margin: 0 }}>
+                  <input ref={fileRef} className="cts-file" type="file" accept="image/png,image/jpeg,image/svg+xml" onChange={upload} disabled={busy === 'logo'} />
+                  <span className="btn-link" style={{ cursor: busy === 'logo' ? 'wait' : 'pointer' }}>
+                    {busy === 'logo' ? 'Uploading…' : customLogo ? 'Replace logo' : 'Upload logo'}
+                  </span>
+                </label>
+                {customLogo && !confirmRemove && (
+                  <button type="button" className="secondary small" onClick={() => setConfirmRemove(true)} disabled={busy === 'logo'}>
+                    Remove (use bundled logo)
+                  </button>
+                )}
+                <Help>{customLogo ? 'A custom logo is stored in the database.' : 'Using the bundled Apex Surveillance logo.'}</Help>
+                <Msg msg={logoMsg} />
+              </div>
+            </div>
+            {confirmRemove && <ConfirmPanel text="Remove the uploaded logo? Documents and emails go back to the bundled Apex Surveillance logo." confirmLabel="Remove logo" danger busy={busy === 'logo'} onConfirm={removeLogo} onCancel={() => setConfirmRemove(false)} />}
+          </Section>
+        </div>
+
+        <aside aria-label="Branding preview" style={previewVars}>
+          <h3 style={{ margin: '6px 0 6px' }}>Live preview</h3>
+          <div className="cts-preview">
+            <div className="cts-preview-cap">PDF header and footer</div>
+            <div className="cts-doc-head">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                <img src={logoSrc} alt="" />
+                <div style={{ minWidth: 0 }}>
+                  <div className="cts-doc-title">{form.companyName || 'Company name'}</div>
+                  <div className="cts-doc-sub">{form.tagline || 'Tagline'}</div>
+                </div>
+              </div>
+              <div className="cts-doc-note">
+                Code sheet
+                <br />
+                Account AK84501
+              </div>
+            </div>
+            <div style={{ padding: '10px 18px', fontFamily: 'Helvetica, Arial, sans-serif', fontSize: 12, color: '#374151' }}>
+              <div style={{ fontWeight: 700, color: dark, borderBottom: `2px solid ${primary}`, display: 'inline-block', paddingBottom: 2, marginBottom: 6 }}>Your monitoring account</div>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <span style={{ width: 7, height: 7, background: primary, display: 'inline-block' }} />
+                Monitored by {form.monitoringCentreName || 'the monitoring centre'}
+              </div>
+            </div>
+            <div className="cts-doc-foot">
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{footerLine || 'Company · phone · email · website'}</span>
+              <span>Page 1 of 3</span>
+            </div>
+          </div>
+
+          <div className="cts-preview">
+            <div className="cts-preview-cap">Email</div>
+            <div className="cts-email-mock">
+              <div className="cts-email-brand">{form.companyName || 'Company name'}</div>
+              <p>Hi Alex,</p>
+              <p>Your monitoring agreement is signed. Set up your monthly payment to activate the service.</p>
+              <p>
+                <span className="cts-email-btn">Set up your monthly payment</span>
+              </p>
+              <div className="cts-email-foot">
+                {footerLine || 'Company · phone · email · website'}
+                {form.emailFromName ? (
+                  <div style={{ marginTop: 4 }}>
+                    From: <strong>{form.emailFromName}</strong>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
+          <div className="cts-preview">
+            <div className="cts-preview-cap">Homeowner portal</div>
+            <div className="cts-portal-bar">
+              <i aria-hidden="true" />
+              <img src={logoSrc} alt="" />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{form.portalTitle || 'Homeowner portal'}</span>
+            </div>
+            <div style={{ padding: '10px 16px', fontSize: 12.5, color: 'var(--text-soft)' }}>
+              Need help? {form.phone || 'phone'} · {form.email || 'email'}
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <Problems list={problems} dirty={dirty} />
+      <SaveBar busy={busy === 'save'} dirty={dirty} msg={msg} onSave={save} saveLabel="Save branding" disabled={problems.length > 0}>
+        {dirty && (
+          <button type="button" className="secondary" onClick={() => setForm(fromAlarm(alarm))} disabled={!!busy}>
+            Discard changes
+          </button>
+        )}
+        {defaults && (
+          <button type="button" className="secondary" onClick={() => setForm(fromAlarm({ brand: defaults }))} disabled={!!busy} title="Fill the form with the Apex Surveillance defaults (nothing is saved until you click Save)">
+            Use Apex defaults
+          </button>
+        )}
+      </SaveBar>
+    </div>
+  );
+}
