@@ -178,8 +178,9 @@ The task runs a **copy** of `start-server.ps1` kept outside the repo (`C:\genius
 ```powershell
 $repo = "C:\apps\Genius-Appointment-Assistant"
 New-Item -ItemType Directory -Force -Path C:\genius-tools | Out-Null
-Copy-Item "$repo\start-server.ps1" C:\genius-tools\start-server.ps1 -Force
 icacls C:\genius-tools /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" | Out-Null
+Copy-Item "$repo\start-server.ps1" C:\genius-tools\start-server.ps1 -Force
+icacls C:\genius-tools\start-server.ps1   # must list only BUILTIN\Administrators and NT AUTHORITY\SYSTEM
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File C:\genius-tools\start-server.ps1 -RepoDir `"$repo`" -ListenHost 127.0.0.1 -NoTask" -WorkingDirectory $repo
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $trigger.Delay = 'PT30S'   # let the MongoDB service come up first
@@ -194,6 +195,7 @@ Notes on that block:
 - `-NoTask` on the `$action` line makes the task's own run of `start-server.ps1` start node directly instead of "restarting through the task" (which would stop the very task it runs in). The script also recognises the SYSTEM account, but `-NoTask` keeps this safe if the task is ever changed to run as another account.
 - `ExecutionTimeLimit` zero matters: with the default 3-day limit the Task Scheduler would kill node after three days. `-Priority 4` runs node at normal process priority; the Task Scheduler default (7) is Below Normal, so under CPU contention with MongoDB, Caddy or Defender the API would be starved.
 - `RestartCount` / `RestartInterval` only retry a start that failed (the script exits 1 when `/api/health` does not answer, for example because MongoDB was still starting: the server gives up after 10 s and exits; the 30 s trigger delay avoids most of that). They do not restart a node that crashes later: the task then simply ends, and you restart with `start-server.ps1` by hand or at the next reboot.
+- The folder is locked down before the script is copied in, so the copy inherits only Administrators and SYSTEM. If the `icacls ...\start-server.ps1` line lists anyone else (`Authenticated Users`, `Users`), delete the file and run the `Copy-Item` line again.
 - The copy does not update itself: after any deploy that changes `start-server.ps1` in the repo, run the `Copy-Item` line again (the task uses the new file at its next start). `deploy.ps1` prints a NOTE when the two differ.
 - A run started by the Task Scheduler has no console: anything that fails before node starts (wrong `-RepoDir`, missing `.env` or `client\dist`, `npm.cmd` not found) is written to `C:\genius-tools\start-server.log`; once node runs, its output is in `logs\server.log` / `server.err.log` as usual.
 

@@ -174,7 +174,7 @@ if (Test-Path $ServerLog) { Move-Item -Force $ServerLog "$ServerLog.prev" }
 if (Test-Path $ServerErr) { Move-Item -Force $ServerErr "$ServerErr.prev" }
 
 # npm.cmd: on the PATH of this account, else the official installer's folder.
-$npm = (Get-Command npm.cmd -ErrorAction SilentlyContinue).Source
+$npm = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path
 if (-not $npm) { $npm = Join-Path $env:ProgramFiles "nodejs\npm.cmd" }
 if (-not (Test-Path -LiteralPath $npm)) {
     Write-Host "!! npm.cmd is not on the PATH of this account and not at $npm - see the machine PATH check in docs/vps-deploy-runbook.md section 4" -ForegroundColor Red
