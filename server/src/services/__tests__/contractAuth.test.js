@@ -141,6 +141,20 @@ t('production refuses the default JWT secret', () => {
 t('equal admin and portal secrets are refused everywhere', () => {
   assert.strictEqual(env.secretProblems({ nodeEnv: 'development', jwtSecret: 'same', portalSecret: 'same' }).length, 1);
 });
+t('production warns about the public .env.example secret and a derived encryption key', () => {
+  assert.strictEqual(env.secretWarnings({ nodeEnv: 'production', jwtSecret: env.EXAMPLE_JWT_SECRET, encryptionKeyDerived: false }).length, 1);
+  assert.strictEqual(env.secretWarnings({ nodeEnv: 'production', jwtSecret: 'a'.repeat(64), encryptionKeyDerived: true }).length, 1);
+  assert.strictEqual(env.secretWarnings({ nodeEnv: 'production', jwtSecret: env.EXAMPLE_JWT_SECRET, encryptionKeyDerived: true }).length, 2);
+  assert.deepStrictEqual(env.secretWarnings({ nodeEnv: 'production', jwtSecret: 'a'.repeat(64), encryptionKeyDerived: false }), []);
+  assert.deepStrictEqual(env.secretWarnings({ nodeEnv: 'development', jwtSecret: env.EXAMPLE_JWT_SECRET, encryptionKeyDerived: true }), []);
+});
+t('the startup log never prints the database password', () => {
+  const { redactMongoUrl } = require('../../config/db');
+  assert.strictEqual(redactMongoUrl('mongodb+srv://app_user:s3cretPass@cluster0.abcde.mongodb.net/genius?appName=x'), 'mongodb+srv://app_user:****@cluster0.abcde.mongodb.net/genius?appName=x');
+  assert.strictEqual(redactMongoUrl('mongodb://u:p%40ss@h1:27017,h2:27017/genius'), 'mongodb://u:****@h1:27017,h2:27017/genius');
+  assert.strictEqual(redactMongoUrl('mongodb://127.0.0.1:27017/genius'), 'mongodb://127.0.0.1:27017/genius');
+  assert.strictEqual(redactMongoUrl('mongodb://user@host/genius'), 'mongodb://user@host/genius');
+});
 
 group('lot statuses unchanged ("closed" lives in Lot.closing)');
 t('Lot.STATUSES and STOP_STATUSES', () => {
