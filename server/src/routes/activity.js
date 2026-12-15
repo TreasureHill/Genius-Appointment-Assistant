@@ -1,6 +1,7 @@
 const express = require('express');
 const MessageLog = require('../models/MessageLog');
 const LotEvent = require('../models/LotEvent');
+const { can } = require('../services/access');
 
 const router = express.Router();
 
@@ -19,7 +20,12 @@ const ACTOR_LABELS = {
 
 // Unified activity feed: MessageLog (email / SMS / calendly / call) merged with
 // LotEvent (status changes, lot closings, contract milestones), newest first,
-// paginated.
+// paginated. Genius Appointments staff only (index.js); users without Alarm
+// Monitoring access get none of its traces (docs/users-modules-design.md §2):
+// no contract milestones (LotEvent type 'contract', mirrored onto the lot by
+// services/contracts/eventLogger) and no contract emails (MessageLog
+// sendGroup 'contract:<id>:<kind>', services/contracts/emails) — left out in
+// the queries, so totals and pages count only what the user can see.
 //
 // Pagination across two collections without loading everything: the top
 // page*pageSize of the merged set is guaranteed to be within the top
@@ -32,6 +38,10 @@ router.get('/', async (req, res) => {
 
   const msgFilter = {};
   const evFilter = {};
+  if (!can(req.user, 'monitoring')) {
+    msgFilter.sendGroup = { $not: /^contract:/ };
+    evFilter.type = { $ne: 'contract' };
+  }
   if (project) {
     msgFilter.project = project;
     evFilter.project = project;

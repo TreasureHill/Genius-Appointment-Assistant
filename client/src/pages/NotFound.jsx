@@ -1,7 +1,9 @@
 import { Link, useLocation } from 'react-router-dom';
+import { useAuth } from '../auth.jsx';
 
 export default function NotFound() {
   const location = useLocation();
+  const { homePath, homeLabel } = useAuth();
   return (
     <div>
       <h1>Page not found</h1>
@@ -11,7 +13,7 @@ export default function NotFound() {
           stale, or the item it pointed to was deleted.
         </p>
         <p style={{ marginBottom: 0 }}>
-          <Link to="/">← Back to the dashboard</Link>
+          <Link to={homePath}>← Back to {homeLabel}</Link>
         </p>
       </div>
     </div>

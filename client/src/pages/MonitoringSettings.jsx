@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
+import { GuardedLink } from '../components/Access.jsx';
 import MonitoringNav from '../components/contracts/MonitoringNav.jsx';
 import { DocuSignCard, StripeCard } from '../components/contracts/SettingsCards.jsx';
 import { errText } from '../components/contracts/fmt.js';
@@ -17,9 +18,11 @@ import { useBeforeUnload } from '../components/contracts/settings/shared.jsx';
 import '../components/contracts/ct-admin.css';
 import '../components/contracts/settings/ct-settings.css';
 
-// Monitoring → Settings (/contracts/settings): everything configurable about
-// the alarm monitoring product, in tabs synced to ?tab=. GET /api/settings
-// feeds every form; each form PATCHes its own slice and calls `reload`.
+// Alarm Monitoring settings (/contracts/settings, monitoring managers):
+// everything configurable about the alarm monitoring product, in tabs synced
+// to ?tab=. GET /api/settings feeds every form; each form PATCHes its own
+// slice and calls `reload`. Email is Resend only (no provider choice): the
+// Genius Appointments settings (schedule, SMTP, Aria) are a separate page.
 // Forms report unsaved changes so a tab switch asks before discarding them
 // (and the browser warns before leaving the page).
 
@@ -43,7 +46,7 @@ const TAB_GROUPS = [
   {
     group: 'Connections',
     items: [
-      { key: 'email', label: 'Email provider', icon: 'send' },
+      { key: 'email', label: 'Email (Resend)', icon: 'send' },
       { key: 'integrations', label: 'Integrations', icon: 'plug' },
       { key: 'webhooks', label: 'Webhook log', icon: 'activity' },
     ],
@@ -236,7 +239,7 @@ export default function MonitoringSettings() {
   else if (tab === 'packages') panel = <PackagesForm alarm={alarm} stripe={settings.stripe || {}} onSaved={load} onDirty={dirtyFor.packages} tz={tz} />;
   else if (tab === 'reminders') panel = <RemindersForm alarm={alarm} onSaved={load} onDirty={dirtyFor.reminders} />;
   else if (tab === 'install') panel = <InstallDefaultsForm alarm={alarm} onSaved={load} onDirty={dirtyFor.install} />;
-  else if (tab === 'email') panel = <EmailProviderCard email={settings.email || {}} resend={settings.resend || {}} smtp={settings.smtp || {}} onSaved={load} tz={tz} />;
+  else if (tab === 'email') panel = <EmailProviderCard email={settings.email || {}} resend={settings.resend || {}} onSaved={load} tz={tz} />;
   else if (tab === 'email-templates' || tab === 'document-templates') {
     const kind = tab === 'email-templates' ? 'email' : 'pdf';
     panel = templateKey ? <TemplateEditor key={templateKey} templateKey={templateKey} kind={kind} onBack={() => openTemplate('')} onDirty={dirtyFor[tab]} tz={tz} /> : <TemplateList kind={kind} onOpen={openTemplate} tz={tz} />;
@@ -246,7 +249,6 @@ export default function MonitoringSettings() {
       <>
         <StripeCard stripe={settings.stripe || {}} onSaved={load} />
         <DocuSignCard docusign={settings.docusign || {}} onSaved={load} />
-        <EmailProviderCard email={settings.email || {}} resend={settings.resend || {}} smtp={settings.smtp || {}} onSaved={load} tz={tz} />
       </>
     );
   }
@@ -256,10 +258,14 @@ export default function MonitoringSettings() {
       <MonitoringNav />
       <div className="page-head">
         <div>
-          <h1 style={{ margin: 0 }}>Monitoring settings</h1>
+          <h1 style={{ margin: 0 }}>Alarm Monitoring settings</h1>
           <div className="muted" style={{ fontSize: 13 }}>
-            Branding, packages and pricing, reminder cadence, installation defaults, email and document templates, providers and the webhook log for the
-            alarm monitoring product. App-wide settings (schedule, Aria, reviews) stay in <Link to="/settings">Settings</Link>.
+            Branding, packages and pricing, reminder cadence, installation defaults, email and document templates, Resend, Stripe and DocuSign, and the
+            webhook log.{' '}
+            <GuardedLink module="appointments" level="manager" to="/settings">
+              Genius Appointments settings
+            </GuardedLink>{' '}
+            (schedule, SMTP, Calendly, Aria) are separate.
           </div>
         </div>
         {anyDirty && (
@@ -282,7 +288,7 @@ export default function MonitoringSettings() {
       )}
 
       <div className="cts-layout">
-        <nav className="cts-tabs" role="tablist" aria-label="Monitoring settings sections" aria-orientation={narrow ? 'horizontal' : 'vertical'} onKeyDown={onTabKey}>
+        <nav className="cts-tabs" role="tablist" aria-label="Alarm Monitoring settings sections" aria-orientation={narrow ? 'horizontal' : 'vertical'} onKeyDown={onTabKey}>
           {TAB_GROUPS.map((g) => (
             <div key={g.group} style={{ display: 'contents' }}>
               <div className="cts-tab-group" aria-hidden="true">

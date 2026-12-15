@@ -1,7 +1,7 @@
 /**
  * Branding + monitoring settings (S1): brandFor defaults / overrides /
  * phoneDigits, validateBrandInput, the pure settings validators and view
- * (validateAlarmInput, alarmView, emailInfo, logo sniffing), the public logo
+ * (validateAlarmInput, alarmView, emailView, logo sniffing), the public logo
  * route over HTTP (bundled PNG, ETag / 304), the Stripe catalog gate against
  * CONFIGURED packages, and stripeBootstrap.syncCatalog against a fake Stripe
  * client. No DB (mongoose is never connected → the bundled logo), no network.
@@ -20,7 +20,7 @@ const brandRouter = require('../../routes/brand');
 const bootstrap = require('../../scripts/stripeBootstrap');
 const { Binary } = require('mongoose').mongo;
 
-const { validateAlarmInput, alarmView, emailInfo, sniffImage, svgProblems } = settingsRouter;
+const { validateAlarmInput, alarmView, emailView, sniffImage, svgProblems } = settingsRouter;
 // The signing-form capability is read from signers.js; pin it per test so the
 // assertions hold whether or not that module has grown ANCHORS.packageFor yet.
 const withSignable = async (keys, fn) => {
@@ -340,7 +340,7 @@ t('every out-of-range / malformed field is a problem with its field name', () =>
   assert.ok(validateAlarmInput([1]).problems.length === 1);
 });
 
-group('alarmView / emailInfo');
+group('alarmView / emailView');
 t('alarmView fills defaults, derives the next account number, carries brand + configured packages + tax + the signing capability', async () => {
   const v = await withSignable(['basic', 'smart'], () => alarmView({ alarm: {} }));
   assert.deepStrictEqual(v.signing, { customPackages: false, signableKeys: ['basic', 'smart'] });
@@ -411,41 +411,40 @@ t('signableKeys reads signers.ANCHORS: the static basic / smart anchors today, n
   assert.strictEqual(info.customPackages, keys === null);
   assert.deepStrictEqual(info.signableKeys, keys || []);
 });
-t('emailInfo: auto = Resend when configured, else SMTP; falls back when mailer.providerInfo is missing', () => {
-  const mailer = require('../mailer');
-  const saved = { providerInfo: mailer.providerInfo, resend: { ...env.resend }, smtp: { ...env.smtp } };
+t('emailView: one entry per visible module, exactly provider / configured / from / fromName / health', () => {
+  const saved = { resend: { ...env.resend }, smtp: { ...env.smtp } };
   try {
-    delete mailer.providerInfo;
-    Object.assign(env.resend, { configured: false, from: '' });
     Object.assign(env.smtp, { configured: true, from: 'ops@example.com' });
-    let i = emailInfo({ email: { provider: 'auto' } });
-    assert.deepStrictEqual([i.provider, i.effectiveProvider, i.configured, i.from], ['auto', 'smtp', true, 'ops@example.com']);
-    Object.assign(env.resend, { configured: true, from: 'hello@resend.example' });
-    i = emailInfo({ email: { provider: 'auto' } });
-    assert.deepStrictEqual([i.effectiveProvider, i.configured, i.from], ['resend', true, 'hello@resend.example']);
-    i = emailInfo({ email: { provider: 'smtp' } });
-    assert.strictEqual(i.effectiveProvider, 'smtp');
-    i = emailInfo({ email: { provider: 'bogus' } });
-    assert.strictEqual(i.provider, 'auto');
-    assert.deepStrictEqual(i.options, ['auto', 'smtp', 'resend']);
-    assert.strictEqual(emailInfo({}).provider, 'auto');
-    // S3's providerInfo wins when present.
-    mailer.providerInfo = () => ({ provider: 'resend', configured: true, from: 'from-mailer@example.com' });
-    i = emailInfo({ email: { provider: 'smtp' } });
-    assert.deepStrictEqual([i.provider, i.effectiveProvider, i.from], ['smtp', 'resend', 'from-mailer@example.com']);
-    mailer.providerInfo = () => {
-      throw new Error('boom');
+    Object.assign(env.resend, { configured: false, from: 'hello@resend.example' });
+    const checked = new Date('2026-12-15T10:00:00Z');
+    const s = {
+      email: { provider: 'resend' }, // deprecated: ignored
+      emailFromName: 'Mariyam Amir - Treasure Hill',
+      smtpHealth: { ok: true, checkedAt: checked, message: 'SMTP connection OK' },
+      resendHealth: { ok: false, checkedAt: null, message: '' },
+      alarm: { brand: { companyName: 'Acme Security' } },
     };
-    const warn = console.warn;
-    console.warn = () => {};
-    try {
-      assert.strictEqual(emailInfo({ email: { provider: 'auto' } }).effectiveProvider, 'resend', 'falls back to the local rule');
-    } finally {
-      console.warn = warn;
-    }
+    const both = emailView(s, { appointments: true, monitoring: true });
+    assert.deepStrictEqual(Object.keys(both), ['appointments', 'monitoring']);
+    assert.deepStrictEqual(both.appointments, {
+      provider: 'smtp',
+      configured: true,
+      from: 'ops@example.com',
+      fromName: 'Mariyam Amir - Treasure Hill',
+      health: { ok: true, checkedAt: checked, message: 'SMTP connection OK' },
+    });
+    assert.deepStrictEqual(both.monitoring, {
+      provider: 'resend',
+      configured: false,
+      from: 'hello@resend.example',
+      fromName: 'Acme Security',
+      health: { ok: false, checkedAt: null, message: '' },
+    });
+    assert.deepStrictEqual(Object.keys(emailView(s, { appointments: true })), ['appointments']);
+    assert.deepStrictEqual(Object.keys(emailView(s, { monitoring: true })), ['monitoring']);
+    assert.deepStrictEqual(emailView(s, {}), {});
+    assert.strictEqual(settingsRouter.emailInfo, undefined, 'the provider-switch view is gone');
   } finally {
-    if (saved.providerInfo) mailer.providerInfo = saved.providerInfo;
-    else delete mailer.providerInfo;
     Object.assign(env.resend, saved.resend);
     Object.assign(env.smtp, saved.smtp);
   }
@@ -1027,8 +1026,19 @@ t('setup: stubbed models, router behind a fake admin session', async () => {
   stubModels();
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+  // The req.user middleware/auth sets for an admin (§4.2): manager on both modules.
   app.use((req, res, next) => {
-    req.user = { username: 'tester' };
+    req.user = {
+      id: 'u-admin',
+      sub: 'u-admin',
+      username: 'tester',
+      name: 'Tester',
+      role: 'admin',
+      admin: true,
+      active: true,
+      modules: { appointments: 'manager', monitoring: 'manager' },
+      mustChangePassword: false,
+    };
     next();
   });
   app.use('/api/settings', settingsRouter);
@@ -1257,32 +1267,12 @@ t('POST /alarm/packages/sync-stripe: 503 not_configured without Stripe', async (
     env.stripe.configured = saved;
   }
 });
-t('PATCH /email-provider: validates the choice and refuses an unconfigured provider', async () => {
-  const saved = { resend: { ...env.resend }, smtp: { ...env.smtp } };
-  try {
-    Object.assign(env.resend, { configured: false });
-    Object.assign(env.smtp, { configured: false });
-    const bogus = await request('PATCH', '/api/settings/email-provider', { json: { provider: 'sendgrid' } });
-    assert.strictEqual(bogus.status, 400);
-    assert.strictEqual(bogus.body.field, 'provider');
-    const resend = await request('PATCH', '/api/settings/email-provider', { json: { provider: 'resend' } });
-    assert.strictEqual(resend.status, 400);
-    assert.ok(/RESEND_API_KEY/.test(resend.body.message));
-    const smtp = await request('PATCH', '/api/settings/email-provider', { json: { provider: 'smtp' } });
-    assert.strictEqual(smtp.status, 400);
-    const auto = await quiet(() => request('PATCH', '/api/settings/email-provider', { json: { provider: 'auto' } }));
-    assert.strictEqual(auto.status, 200);
-    assert.strictEqual(auto.body.email.provider, 'auto');
-    assert.strictEqual(auto.body.resend.configured, false);
-    Object.assign(env.resend, { configured: true, from: 'hello@resend.example' });
-    const ok = await quiet(() => request('PATCH', '/api/settings/email-provider', { json: { provider: 'RESEND' } }));
-    assert.strictEqual(ok.status, 200);
-    assert.strictEqual(ok.body.email.provider, 'resend');
-    assert.strictEqual(routeState.doc.email.provider, 'resend');
-  } finally {
-    Object.assign(env.resend, saved.resend);
-    Object.assign(env.smtp, saved.smtp);
+t('PATCH /email-provider is gone (404): routing is fixed per module, the deprecated setting is never written', async () => {
+  for (const provider of ['resend', 'smtp', 'auto']) {
+    const r = await request('PATCH', '/api/settings/email-provider', { json: { provider } });
+    assert.strictEqual(r.status, 404);
   }
+  assert.strictEqual(routeState.doc.email.provider, 'auto', 'untouched schema default');
 });
 t('POST /test/resend: 503 not_configured without the key (health stored; same status as errors.js / sync-stripe), 400 on a bad address', async () => {
   const saved = { ...env.resend };
@@ -1302,11 +1292,14 @@ t('POST /test/resend: 503 not_configured without the key (health stored; same st
     Object.assign(env.resend, saved);
   }
 });
-t('GET /api/settings answers with the alarm view and the email provider block (stubbed Setting)', async () => {
+t('GET /api/settings answers with the alarm view and the per-module email block (stubbed Setting)', async () => {
   const r = await request('GET', '/api/settings');
   assert.strictEqual(r.status, 200, JSON.stringify(r.body).slice(0, 300));
   assert.strictEqual(r.body.alarm.brand.companyName, 'Acme Security');
-  assert.deepStrictEqual(r.body.email.options, ['auto', 'smtp', 'resend']);
+  assert.strictEqual(r.body.email.appointments.provider, 'smtp');
+  assert.strictEqual(r.body.email.monitoring.provider, 'resend');
+  assert.strictEqual(r.body.email.monitoring.fromName, 'Acme Security', 'the brand, not the appointments sender name');
+  assert.strictEqual(r.body.email.options, undefined, 'no provider choice any more');
   assert.strictEqual(typeof r.body.resend.configured, 'boolean');
   assert.ok(Array.isArray(r.body.alarm.packages));
   assert.ok(!JSON.stringify(r.body).includes('RESEND_API_KEY='), 'no secrets');

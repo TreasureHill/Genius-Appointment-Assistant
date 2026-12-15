@@ -1,9 +1,11 @@
 import { NavLink, useLocation } from 'react-router-dom';
+import { useAuth } from '../../auth.jsx';
 import { errText } from './fmt.js';
 import './ct-monitoring.css';
 
 // Sub-navigation shared by every alarm-monitoring page: Contracts · Clients ·
-// Revenue · Settings. Rendered at the top of each page, above its header. The
+// Revenue · Settings (Revenue and Settings for Alarm Monitoring managers
+// only). Rendered at the top of each page, above its header. The
 // optional `actions` slot (or children) sits on the right for page buttons
 // (Export CSV, New contract, Refresh…).
 //
@@ -14,8 +16,8 @@ import './ct-monitoring.css';
 const TABS = [
   { to: '/contracts', label: 'Contracts', icon: 'shield', hint: 'Agreements: signing, subscriptions and payments' },
   { to: '/contracts/clients', label: 'Clients', icon: 'users', hint: 'Every homeowner account: installation, documents, codes' },
-  { to: '/contracts/revenue', label: 'Revenue', icon: 'chart', hint: 'MRR, collections, churn and analytics' },
-  { to: '/contracts/settings', label: 'Settings', icon: 'sliders', hint: 'Branding, pricing, reminders and templates' },
+  { to: '/contracts/revenue', label: 'Revenue', icon: 'chart', hint: 'MRR, collections, churn and analytics', manager: true },
+  { to: '/contracts/settings', label: 'Settings', icon: 'sliders', hint: 'Branding, pricing, reminders, templates and email', manager: true },
 ];
 // /contracts/<one of these> is its own tab; any other /contracts/<id> is a
 // contract, which belongs to the Contracts tab.
@@ -227,13 +229,16 @@ export function UnavailableCard({ what = 'This page', error, onRetry, busy }) {
 
 export default function MonitoringNav({ actions, children }) {
   const { pathname } = useLocation();
+  const { can } = useAuth();
+  const manager = can('monitoring', 'manager');
+  const tabs = TABS.filter((t) => manager || !t.manager);
   const seg = pathname.split('/')[2] || '';
   const onContract = pathname.startsWith('/contracts') && !SUB_PAGES.has(seg);
   const slot = actions || children;
   return (
     <div className="ct-nav-row">
       <nav className="ct-nav" aria-label="Monitoring sections">
-        {TABS.map((t) => (
+        {tabs.map((t) => (
           <NavLink
             key={t.to}
             to={t.to}

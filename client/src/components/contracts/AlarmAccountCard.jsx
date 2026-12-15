@@ -1257,10 +1257,10 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
               {!sentLinks.urls.length
                 ? 'No portal user could be linked (does each purchaser have an email?).'
                 : sentLinks.revealed
-                  ? `${sentLinks.sent > 0 ? 'Emailed. ' : 'The email did not go out (check the email provider in Monitoring settings). '}The magic links are shown here for phone support; this is recorded in the history.`
+                  ? `${sentLinks.sent > 0 ? 'Emailed. ' : 'The email did not go out (Alarm Monitoring emails go through Resend: check Email (Resend) in Alarm Monitoring settings). '}The magic links are shown here for phone support; this is recorded in the history.`
                   : sentLinks.sent > 0
                     ? 'Emailed: each person received their own magic link. Below are the password-protected payment pages (no token), safe to read out: the homeowner logs in first.'
-                    : 'The email did not go out (check the email provider in Monitoring settings). Below are the password-protected payment pages; to read a one-click link to a homeowner, use “Send & show magic links”.'}
+                    : 'The email did not go out (Alarm Monitoring emails go through Resend: check Email (Resend) in Alarm Monitoring settings). Below are the password-protected payment pages; to read a one-click link to a homeowner, use “Send & show magic links”.'}
             </div>
             {sentLinks.urls.map((u) => (
               <div key={u.email || u.url} className="ct-acct-link">

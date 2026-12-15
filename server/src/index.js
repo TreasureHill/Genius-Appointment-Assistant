@@ -7,8 +7,9 @@ const cors = require('cors');
 
 const env = require('./config/env');
 const { connect: connectDb } = require('./config/db');
-const { requireAuth } = require('./middleware/auth');
+const { requireAuth, requireAdmin, requireModule, requireAnyModule, readsOrModule } = require('./middleware/auth');
 const {
+  migrateUsers,
   seedAdmin,
   seedStarterTemplates,
   migrateBookedToScheduled,
@@ -24,6 +25,7 @@ const { startWorkers } = require('./workers');
 
 // Routes
 const authRoutes = require('./routes/auth');
+const usersRoutes = require('./routes/users');
 const projectsRoutes = require('./routes/projects');
 const lotsRoutes = require('./routes/lots');
 const templatesRoutes = require('./routes/templates');
@@ -48,9 +50,39 @@ const contractsRoutes = require('./routes/contracts');
 
 const app = express();
 
-// Production runs behind Caddy on the same box: trust exactly one proxy hop so
-// req.ip (rate limits, portal lockouts) is the client, not 127.0.0.1.
-app.set('trust proxy', 1);
+// Production runs behind Caddy on the same box (docs/vps-deploy-runbook.md
+// §0: reverse_proxy to localhost / 127.0.0.1:4000). X-Forwarded-For is only
+// believed from a proxy on this machine or a private network (loopback,
+// link-local and unique-local addresses), so req.ip (rate limits, portal
+// lockouts) is the client behind Caddy, while a client reaching :4000
+// directly from the internet cannot choose its own address. (`trust proxy 1`
+// believed one hop from anyone, so rotating X-Forwarded-For dodged the
+// per-IP login limits whenever :4000 was reachable.)
+app.set('trust proxy', 'loopback, linklocal, uniquelocal');
+
+// Guards and routers must see one spelling of every path, so repeated
+// slashes in the path (never in the query) are collapsed before anything else
+// runs: /api/contracts//analytics is /api/contracts/analytics. Express's
+// prefix mounts swallow one extra slash while exact-path layers do not, which
+// once let monitoring staff step around the manager guards (those are now
+// also mounted path-for-path with their routers, below). Absolute-form
+// request targets (http://host//path, which Express routes too) keep their
+// scheme and host.
+function collapseSlashes(req, res, next) {
+  const url = typeof req.url === 'string' ? req.url : '';
+  const queryAt = url.indexOf('?');
+  const end = queryAt === -1 ? url.length : queryAt;
+  let start = 0;
+  if (url[0] !== '/') {
+    const scheme = url.slice(0, end).indexOf('://');
+    start = scheme === -1 ? -1 : url.indexOf('/', scheme + 3);
+  }
+  if (start !== -1 && start < end && url.slice(start, end).includes('//')) {
+    req.url = url.slice(0, start) + url.slice(start, end).replace(/\/{2,}/g, '/') + url.slice(end);
+  }
+  next();
+}
+app.use(collapseSlashes);
 
 // Credentialed CORS only for our own front end (and the Vite dev server). The
 // old `origin: true` reflected any site with cookies attached, which the
@@ -92,25 +124,47 @@ app.use('/api/portal', portalRoutes);
 // and cached; the upload/remove endpoints live under the authed /api/settings.
 app.use('/api/brand', brandRoutes);
 
-// Everything under /api below this line requires auth
+// Everything under /api below this line requires a staff session
+// (middleware/auth: a deactivated user, a stale token version or a pending
+// password change are refused here) and the module guard of its area —
+// docs/users-modules-design.md §2. Guards answer 403 forbidden.
 app.use('/api', requireAuth);
-app.use('/api/projects', projectsRoutes);
-app.use('/api/lots', lotsRoutes);
-app.use('/api/templates', templatesRoutes);
-app.use('/api/sheets', sheetsRoutes);
-app.use('/api/messages', messagesRoutes);
-app.use('/api/calls', callsRoutes);
-app.use('/api/queue', queueRoutes);
-app.use('/api/activity', activityRoutes);
-app.use('/api/dashboard', dashboardRoutes);
+const appointmentsStaff = requireModule('appointments');
+const monitoringStaff = requireModule('monitoring');
+// Both modules read projects and lots (monitoring starts contracts from them
+// and filters by project); only Genius Appointments changes them.
+const appointmentsData = readsOrModule(['appointments', 'monitoring'], 'appointments');
+
+app.use('/api/users', requireAdmin, usersRoutes);
+app.use('/api/admin', requireAdmin, adminRoutes);
+app.use('/api/projects', appointmentsData, projectsRoutes);
+app.use('/api/lots', appointmentsData, lotsRoutes);
+app.use('/api/templates', appointmentsStaff, templatesRoutes);
+app.use('/api/sheets', appointmentsStaff, sheetsRoutes);
+app.use('/api/messages', appointmentsStaff, messagesRoutes);
+app.use('/api/calls', appointmentsStaff, callsRoutes);
+app.use('/api/queue', appointmentsStaff, queueRoutes);
+app.use('/api/activity', appointmentsStaff, activityRoutes);
+app.use('/api/calendly', appointmentsStaff, calendlyRoutes);
+app.use('/api/reports', appointmentsStaff, reportsRoutes);
+app.use('/api/reviews', appointmentsStaff, reviewsRoutes);
+// Any module; the answer only carries the blocks the user's modules cover.
+app.use('/api/dashboard', requireAnyModule, dashboardRoutes);
+// Every signed-in user reads settings (filtered by module); routes/settings.js
+// guards each write / test endpoint with its module's manager level.
 app.use('/api/settings', settingsRoutes);
-app.use('/api/calendly', calendlyRoutes);
-app.use('/api/reports', reportsRoutes);
-app.use('/api/reviews', reviewsRoutes);
-app.use('/api/admin', adminRoutes);
+// Alarm Monitoring: staff for the daily work; for its managers revenue
+// analytics, the payments export and the webhook log
+// (contractsExtra.requireManagerPaths) and template edits
+// (contractTemplates.requireTemplateEditor: everything but reads and
+// previews). Each manager guard is mounted on the SAME path as the router(s)
+// it protects, so it sees the path they match. Never add an exact-path guard
+// such as app.get('/api/contracts/x', guard): a prefix mount swallows an
+// extra slash, so /api/contracts//x would reach the router past it.
+app.use('/api/contracts', monitoringStaff, contractsExtraRoutes.requireManagerPaths);
 // Monitoring v2 routers are mounted BEFORE routes/contracts.js: its /:id
 // routes would otherwise swallow /templates, /clients, /analytics, /webhooks…
-app.use('/api/contracts/templates', contractTemplatesRoutes);
+app.use('/api/contracts/templates', contractTemplatesRoutes.requireTemplateEditor, contractTemplatesRoutes);
 app.use('/api/contracts', contractsExtraRoutes);
 app.use('/api/contracts', contractsRoutes);
 
@@ -130,14 +184,26 @@ if (fs.existsSync(clientDist)) {
   });
 }
 
+// Unexpected errors (no HTTP status, or a 5xx) answer a bare server_error:
+// their message can carry internals (a database host and port, a library's
+// wording); the full error goes to the server log. Deliberate client errors
+// (express.json's 400, err.status = 409 …) keep their message.
 app.use((err, req, res, next) => {
-  console.error('[api error]', err.stack || err);
+  console.error('[api error]', (err && err.stack) || err);
   if (res.headersSent) return next(err);
-  res.status(err.status || 500).json({ error: err.message || 'server_error' });
+  const code = Number(err && (err.status || err.statusCode));
+  const status = Number.isInteger(code) && code >= 400 && code < 600 ? code : 500;
+  res.status(status).json({ error: status < 500 ? (err && err.message) || 'request_failed' : 'server_error' });
 });
+
+// The app itself, for tests: contractAccess.test.js mounts it on its own
+// server (stub routers, a database that never connects) to check this mount
+// table. Production listens in main().
+module.exports = app;
 
 async function main() {
   await connectDb();
+  await migrateUsers();
   await seedAdmin();
   await seedStarterTemplates();
   await migrateBookedToScheduled();

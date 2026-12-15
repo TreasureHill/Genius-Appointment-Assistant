@@ -3,29 +3,58 @@ const nodemailer = require('nodemailer');
 const env = require('../config/env');
 const Setting = require('../models/Setting');
 const { DEFAULT_FROM_NAME, buildFrom, prepareHtml, htmlToText } = require('./emailFormat');
+const { resolveBrand } = require('./contracts/templateDefaults');
+// Resend's configuration (RESEND_API_KEY + RESEND_FROM, never SMTP_FROM). The
+// sends themselves go through deps.resend() so tests can watch them.
+const resendConfig = require('./resend');
 
-// Outgoing email for the whole app. Two providers, one entry point:
-//   smtp   nodemailer over SMTP_HOST / SMTP_FROM (the original path)
-//   resend Resend's REST API (services/resend.js) over RESEND_API_KEY / RESEND_FROM
-// Settings → Email provider picks 'smtp', 'resend' or 'auto' (= Resend when
-// its key is set, else SMTP). Everything a message carries is shaped here the
-// same way for both providers (From line, link colours, hidden tail token,
-// plain-text part, high-importance headers), so switching provider changes
-// nothing a homeowner sees.
+// Outgoing email, routed by MODULE (docs/users-modules-design.md §4.5). The
+// route is fixed per module: no setting picks it and nothing falls back.
+//   appointments  Genius Appointments: the outbox sender, template test sends,
+//                 Aria call emails, the SMTP test. SMTP only: nodemailer over
+//                 SMTP_HOST / SMTP_FROM (the Office 365 mailbox), exactly as
+//                 before Resend existed. The default, so a caller that names
+//                 no module keeps today's behaviour.
+//   monitoring    Alarm Monitoring: every contract email (services/contracts/
+//                 emails.js), portal invites and resets, pay links, receipts,
+//                 reminders, admin alerts, the Resend test. Resend only
+//                 (services/resend.js over RESEND_API_KEY / RESEND_FROM).
 //
-// Dormant-safe: with neither provider configured sendEmail throws a clear
-// Error('No email provider configured …') and the callers' existing
-// error handling reports it; nothing crashes at require time.
+// Invariants (contractResend.test.js):
+//  - a module whose provider is not configured throws Error code
+//    'not_configured' (message NOT_CONFIGURED[module]); the mail is never
+//    re-routed through the other module's provider, whatever is configured.
+//    An unknown module throws code 'invalid_module' (never a silent SMTP send).
+//  - Setting.email.provider (the old auto / smtp / resend switch) is ignored.
+//  - the SMTP message is built byte for byte as before the split: From =
+//    SMTP_FROM with the Settings sender name (Setting.emailFromName, blank =
+//    the name in SMTP_FROM), links forced blue, hidden tail token, plain-text
+//    part from the HTML unless given, CC / BCC / Reply-To, attachments and
+//    the high-importance headers.
+//  - Resend messages are shaped the same way, but the sender name is Alarm
+//    Monitoring's own: fromName → Setting.alarm.brand.emailFromName → the name
+//    in RESEND_FROM → the brand company name. The Genius Appointments sender
+//    name is never used for monitoring email.
+//  - monitoring's address is RESEND_FROM only (resend.senderAddress /
+//    resend.isConfigured): config/env.js's stand-in of SMTP_FROM for a blank
+//    RESEND_FROM is ignored, so with RESEND_FROM unset monitoring is "not
+//    configured" — it never sends as, checks or shows the appointments
+//    mailbox, whatever SMTP_FROM and RESEND_API_KEY hold.
+//  - health lives on the Setting document: smtpHealth (appointments) and
+//    resendHealth (monitoring); statusFor only reads it, the Settings test
+//    buttons write it.
+//
+// Dormant-safe: nothing connects at require time; an unconfigured module
+// throws a clear error at send time and the callers' error handling reports it.
 
-const PROVIDERS = Object.freeze(['auto', 'smtp', 'resend']);
+const MODULES = Object.freeze(['appointments', 'monitoring']);
+const PROVIDER_FOR = Object.freeze({ appointments: 'smtp', monitoring: 'resend' });
+const NOT_CONFIGURED = Object.freeze({
+  appointments: 'SMTP is not configured: Genius Appointments emails are sent through SMTP only (SMTP_HOST, SMTP_FROM)',
+  monitoring: 'Resend is not configured: Alarm Monitoring emails are sent through Resend only (RESEND_API_KEY, RESEND_FROM)',
+});
 
 let transporter = null;
-
-// Injectable for tests (no DB, no network).
-const deps = {
-  getSetting: () => Setting.getSingleton(),
-  resend: () => require('./resend'),
-};
 
 function getTransporter() {
   if (!env.smtp.configured) return null;
@@ -39,8 +68,16 @@ function getTransporter() {
   return transporter;
 }
 
+// Injectable for tests (no DB, no network): the Setting read, the Resend
+// client and the SMTP transport ({ sendMail, verify } or null).
+const deps = {
+  getSetting: () => Setting.getSingleton(),
+  resend: () => require('./resend'),
+  smtpTransport: () => getTransporter(),
+};
+
 async function verifySmtp() {
-  const t = getTransporter();
+  const t = deps.smtpTransport();
   if (!t) return { ok: false, message: 'SMTP not configured' };
   try {
     await t.verify();
@@ -51,44 +88,39 @@ async function verifySmtp() {
 }
 
 // ---------------------------------------------------------------------------
-// Provider choice (pure)
+// Module routing (pure given env)
 // ---------------------------------------------------------------------------
 
-/**
- * Which provider a Setting.email.provider value resolves to (pure).
- * @param {string} settingValue 'auto' | 'smtp' | 'resend' (anything else = auto)
- * @param {{smtp: {configured: boolean}, resend: {configured: boolean}}} [e] env (tests inject)
- * @returns {'smtp'|'resend'}
- */
-function chooseProvider(settingValue, e = env) {
-  const v = PROVIDERS.includes(settingValue) ? settingValue : 'auto';
-  if (v === 'auto') return e && e.resend && e.resend.configured ? 'resend' : 'smtp';
-  return v;
+/** 'appointments' | 'monitoring', or throw code 'invalid_module'. */
+function moduleName(module) {
+  if (MODULES.includes(module)) return module;
+  const err = new Error(`Unknown email module "${String(module)}" (expected appointments or monitoring)`);
+  err.code = 'invalid_module';
+  throw err;
 }
 
-/** Can anything send email at all? (pure given env) */
-function isEmailConfigured(e = env) {
-  return Boolean((e.smtp && e.smtp.configured) || (e.resend && e.resend.configured));
+function notConfiguredError(module) {
+  const err = new Error(NOT_CONFIGURED[module]);
+  err.code = 'not_configured';
+  err.module = module;
+  return err;
 }
 
 /**
- * The effective provider for a Setting document (or none → 'auto').
- * @param {object} [setting] Setting doc / lean
- * @returns {{provider: 'smtp'|'resend', mode: 'auto'|'smtp'|'resend', configured: boolean, from: string, anyConfigured: boolean}}
+ * Can this module send email right now? appointments → SMTP configured,
+ * monitoring → Resend configured (RESEND_API_KEY + RESEND_FROM). Never looks
+ * at the other provider.
+ * @param {'appointments'|'monitoring'} module
+ * @returns {boolean} false for an unknown module
  */
-function providerInfo(setting) {
-  const raw = setting && setting.email && setting.email.provider;
-  const mode = PROVIDERS.includes(raw) ? raw : 'auto';
-  const provider = chooseProvider(mode);
-  const configured = provider === 'resend' ? Boolean(env.resend.configured) : Boolean(env.smtp.configured);
-  return {
-    provider,
-    mode,
-    configured,
-    from: (provider === 'resend' ? env.resend.from : env.smtp.from) || '',
-    anyConfigured: isEmailConfigured(),
-  };
+function isConfiguredFor(module) {
+  if (module === 'appointments') return Boolean(env.smtp.configured);
+  if (module === 'monitoring') return resendConfig.isConfigured();
+  return false;
 }
+
+// The address each module sends from: SMTP_FROM / RESEND_FROM ('' when unset).
+const addressFor = (module) => String((module === 'monitoring' ? resendConfig.senderAddress() : env.smtp.from) || '');
 
 async function loadSetting() {
   try {
@@ -98,56 +130,118 @@ async function loadSetting() {
   }
 }
 
-// The sender name from Settings → Email. Blank there means "use the name in
-// the FROM address, if any"; a database hiccup falls back to the default.
-// Pass the Setting you already loaded to save a read.
+// The Genius Appointments sender name from Settings → Email. Blank there
+// means "use the name in SMTP_FROM, if any"; no Setting (a database hiccup)
+// falls back to the default.
+function appointmentsSenderName(setting) {
+  if (!setting) return DEFAULT_FROM_NAME;
+  return setting.emailFromName ?? DEFAULT_FROM_NAME;
+}
+
+// Kept for callers that only want the appointments sender name. Pass the
+// Setting you already loaded to save a read.
 async function senderName(setting) {
-  const s = setting === undefined ? await loadSetting() : setting;
-  if (!s) return DEFAULT_FROM_NAME;
-  return s.emailFromName ?? DEFAULT_FROM_NAME;
+  return appointmentsSenderName(setting === undefined ? await loadSetting() : setting);
+}
+
+// The display name inside an address ('Genius <g@x>' → 'Genius'), '' when none.
+function addressName(raw) {
+  const from = buildFrom(raw, '');
+  return from && typeof from === 'object' ? from.name : '';
 }
 
 /**
- * "Test" button in Settings: verify whichever provider is in effect.
- * @returns {Promise<{ok: boolean, message: string, provider: 'smtp'|'resend'}>}
+ * The sender name a module's email carries (pure given env), also while its
+ * address is not configured yet:
+ *   appointments: fromName || Setting.emailFromName || the name in SMTP_FROM
+ *   monitoring:   fromName || brand.emailFromName || the name in RESEND_FROM || brand.companyName
  */
-async function verifyEmailProvider() {
-  const info = providerInfo(await loadSetting());
-  if (info.provider === 'resend') {
-    const r = await deps.resend().verifyResend();
-    return { ...r, provider: 'resend' };
+function nameFor(module, setting, fromName) {
+  const explicit = String(fromName || '').trim();
+  if (module === 'monitoring') {
+    const brand = resolveBrand(setting);
+    return explicit || brand.emailFromName || addressName(addressFor('monitoring')) || brand.companyName || '';
   }
-  const r = await verifySmtp();
-  return { ...r, provider: 'smtp' };
+  return explicit || String(appointmentsSenderName(setting) || '').trim() || addressName(env.smtp.from);
 }
 
-// `cc` takes the other buyers on a lot: one email, the first buyer on To and
-// the rest CC'd. Every link is forced blue (so a clicked link doesn't turn
-// purple), each send carries a hidden token so Gmail never folds the
-// signature away as "repeated content", and the plain-text part is built from
-// the HTML unless the template has its own.
+/**
+ * The From a module's email carries (pure given env): nodemailer's
+ * { name, address }, a bare address, or undefined without an address.
+ * SMTP_FROM for appointments, RESEND_FROM for monitoring, named by nameFor.
+ */
+function fromFor(module, setting, fromName) {
+  return buildFrom(addressFor(module), nameFor(module, setting, fromName));
+}
+
+// A health subdocument as plain data ({ ok, checkedAt, message }), null when absent.
+function healthOf(h) {
+  if (!h) return null;
+  return { ok: Boolean(h.ok), checkedAt: h.checkedAt || null, message: String(h.message || '') };
+}
+
+/**
+ * What Settings shows for one module's email route (pure given env).
+ * @param {'appointments'|'monitoring'} module
+ * @param {object} [setting] Setting doc / lean; without it fromName uses the
+ *   defaults and health is null
+ * @returns {{module: string, provider: 'smtp'|'resend', configured: boolean, from: string, fromName: string,
+ *   health: {ok: boolean, checkedAt: Date|null, message: string}|null}}
+ * @throws code 'invalid_module'
+ */
+function statusFor(module, setting) {
+  const m = moduleName(module);
+  const s = setting || null;
+  return {
+    module: m,
+    provider: PROVIDER_FOR[m],
+    configured: isConfiguredFor(m),
+    from: addressFor(m),
+    fromName: nameFor(m, s),
+    health: healthOf(s && (m === 'monitoring' ? s.resendHealth : s.smtpHealth)),
+  };
+}
+
+/**
+ * "Test" buttons in Settings: verify the module's own provider. Never throws.
+ * @param {'appointments'|'monitoring'} module
+ * @returns {Promise<{ok: boolean, message: string, provider: 'smtp'|'resend'|''}>}
+ */
+async function verifyFor(module) {
+  let m;
+  try {
+    m = moduleName(module);
+  } catch (err) {
+    return { ok: false, message: err.message, provider: '' };
+  }
+  const provider = PROVIDER_FOR[m];
+  if (!isConfiguredFor(m)) return { ok: false, message: NOT_CONFIGURED[m], provider };
+  try {
+    const r = m === 'monitoring' ? await deps.resend().verifyResend() : await verifySmtp();
+    return { ok: Boolean(r && r.ok), message: String((r && r.message) || ''), provider };
+  } catch (err) {
+    return { ok: false, message: (err && err.message) || String(err), provider };
+  }
+}
+
+// `module` picks the route (see the header). `cc` takes the other buyers on a
+// lot: one email, the first buyer on To and the rest CC'd. Every link is
+// forced blue (so a clicked link doesn't turn purple), each send carries a
+// hidden token so Gmail never folds the signature away as "repeated
+// content", and the plain-text part is built from the HTML unless the
+// template has its own.
 //
 // `bcc` (string or list) and `attachments` (nodemailer attachment objects,
 // e.g. { filename, content: Buffer, contentType }) pass straight through —
 // the alarm monitoring emails BCC the internal contracts inbox and attach the
-// signed agreement. `fromName` overrides the Settings sender name for one
+// signed agreement. `fromName` overrides the module's sender name for one
 // message (the monitoring brand name on contract emails).
-async function sendEmail({ to, cc, bcc, replyTo, subject, html, text, highImportance, attachments, fromName }) {
-  if (!isEmailConfigured()) {
-    throw new Error('No email provider configured (set SMTP_HOST + SMTP_FROM, or RESEND_API_KEY + RESEND_FROM)');
-  }
+async function sendEmail({ module = 'appointments', to, cc, bcc, replyTo, subject, html, text, highImportance, attachments, fromName } = {}) {
+  const m = moduleName(module);
+  if (!isConfiguredFor(m)) throw notConfiguredError(m);
   const setting = await loadSetting();
-  const info = providerInfo(setting);
-  if (!info.configured) {
-    throw new Error(
-      info.provider === 'resend'
-        ? 'Resend is not configured (set RESEND_API_KEY and RESEND_FROM), or switch the email provider to SMTP in Settings'
-        : 'SMTP is not configured (set SMTP_HOST and SMTP_FROM), or switch the email provider to Resend in Settings'
-    );
-  }
-  const name = String(fromName || '').trim() || (await senderName(setting));
   const message = {
-    from: buildFrom(info.from, name),
+    from: fromFor(m, setting, fromName),
     to,
     subject,
     html: prepareHtml(html, { tailToken: crypto.randomBytes(6).toString('hex') }) || undefined,
@@ -166,7 +260,7 @@ async function sendEmail({ to, cc, bcc, replyTo, subject, html, text, highImport
       Importance: 'High',
     };
   }
-  if (info.provider === 'resend') {
+  if (m === 'monitoring') {
     return deps.resend().sendViaResend({
       from: message.from,
       to: message.to,
@@ -180,21 +274,24 @@ async function sendEmail({ to, cc, bcc, replyTo, subject, html, text, highImport
       headers: message.headers,
     });
   }
-  const t = getTransporter();
-  if (!t) throw new Error('SMTP not configured');
+  const t = deps.smtpTransport();
+  if (!t) throw notConfiguredError('appointments');
   const r = await t.sendMail(message);
   return { messageId: r.messageId };
 }
 
 module.exports = {
-  PROVIDERS,
+  MODULES,
+  PROVIDER_FOR,
+  NOT_CONFIGURED,
   getTransporter,
   verifySmtp,
-  verifyEmailProvider,
   sendEmail,
   senderName,
-  chooseProvider,
-  isEmailConfigured,
-  providerInfo,
+  isConfiguredFor,
+  statusFor,
+  verifyFor,
+  nameFor,
+  fromFor,
   _deps: deps,
 };

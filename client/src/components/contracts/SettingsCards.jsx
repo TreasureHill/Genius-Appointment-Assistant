@@ -1,14 +1,14 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
 import { api } from '../../api';
 import { SIGNING_MODE_LABEL, fmtMoney } from './bits.jsx';
 import { copyText, errText } from './fmt.js';
 import { ShieldIcon } from './LotContractCard.jsx';
 import './ct-admin.css';
 
-// Settings → alarm monitoring: billing switches, the Stripe connection and
-// the DocuSign connection. Secrets live in .env only; GET /api/settings
-// reports them as booleans and these cards never ask for them.
+// Alarm Monitoring settings → Integrations: the Stripe connection and the
+// DocuSign connection (plus the older billing switches card). Secrets live
+// in .env only; GET /api/settings reports them as booleans and these cards
+// never ask for them.
 
 function Dot({ ok, label, title }) {
   return (
@@ -354,48 +354,6 @@ export function DocuSignCard({ docusign = {}, onSaved }) {
       <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
         In DocuSign Admin → Connect: enable HMAC and add a key (put it in DOCUSIGN_CONNECT_HMAC_KEYS), and allow envelope-level Connect.
         {docusign.redirectUri ? ` Consent redirect URI: ${docusign.redirectUri}.` : ''}
-      </div>
-    </div>
-  );
-}
-
-// Settings → pointer to Monitoring → Settings (/contracts/settings), where
-// the v2 monitoring configuration lives (branding, packages and pricing,
-// reminder cadence, installation defaults, templates, webhook log).
-const MONITORING_TABS = [
-  ['branding', 'Branding'],
-  ['packages', 'Packages & pricing'],
-  ['reminders', 'Reminders & emails'],
-  ['install', 'Installation defaults'],
-  ['email-templates', 'Email templates'],
-  ['document-templates', 'Document templates'],
-  ['email', 'Email provider'],
-  ['webhooks', 'Webhook log'],
-];
-
-export function MonitoringLinkCard() {
-  return (
-    <div className="card" id="monitoring-settings">
-      <div className="ct-head">
-        <h2>
-          <ShieldIcon /> Monitoring settings
-        </h2>
-        <div style={{ flex: 1 }} />
-        <Link to="/contracts/settings" className="btn-link">
-          Open Monitoring → Settings
-        </Link>
-      </div>
-      <p className="muted" style={{ margin: '0 0 8px', fontSize: 13 }}>
-        Branding, packages, reminders and templates live in Monitoring → Settings: the company name and logo on every document and email, package
-        prices and tax, the reminder and nudge cadence, installation defaults, the editable email and PDF templates, and the Stripe / DocuSign webhook
-        log.
-      </p>
-      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-        {MONITORING_TABS.map(([key, label]) => (
-          <Link key={key} to={`/contracts/settings?tab=${key}`} className="chip" style={{ border: '1px solid var(--border)', background: '#fff' }}>
-            {label}
-          </Link>
-        ))}
       </div>
     </div>
   );

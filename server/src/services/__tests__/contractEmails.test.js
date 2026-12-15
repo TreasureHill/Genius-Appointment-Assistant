@@ -4,7 +4,9 @@ const env = require('../../config/env');
 const emails = require('../contracts/emails');
 
 // Contract email builders (pure) and sendContractEmail with its I/O stubbed
-// through emails._deps — no SMTP, no database. v2: the brand layout (Apex
+// through emails._deps — no mail provider, no database. Alarm Monitoring email
+// goes through Resend only: the skip reason is resend_not_configured and the
+// real seams are checked against the mailer with fake transports. v2: the brand layout (Apex
 // Surveillance defaults), the pay_link / welcome_packet kinds, the pay button
 // in the welcome email and the template-first rendering seam (_deps.renderEmail).
 
@@ -35,6 +37,7 @@ const ctx = (data, over = {}) => ({ contract: { ...contract, ...over }, setting,
 const textOf = (html) => html.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ');
 // The real seams, captured before any stub replaces them.
 const defaultEmailConfigured = emails._deps.emailConfigured;
+const defaultSendEmail = emails._deps.sendEmail;
 const defaultGetSetting = emails._deps.getSetting;
 
 group('links');
@@ -269,26 +272,53 @@ t('admin alerts go to contractsCcEmail, falling back to the owner', () => {
   assert.strictEqual(r.to, 'genius@treasurehill.com');
   assert.strictEqual(r.bcc, '');
 });
+t('adminAlertRecipient names the address and where it comes from (the alarm settings view shows it)', () => {
+  assert.deepStrictEqual(emails.adminAlertRecipient(setting), { address: 'contracts@treasurehill.com', source: 'contracts_inbox' });
+  assert.deepStrictEqual(emails.adminAlertRecipient({ ...setting, alarm: { contractsCcEmail: '  Ops@Apex.Test ' } }), { address: 'ops@apex.test', source: 'contracts_inbox' });
+  const noCc = { ...setting, alarm: { ...setting.alarm, contractsCcEmail: '' } };
+  assert.deepStrictEqual(emails.adminAlertRecipient(noCc), { address: 'genius@treasurehill.com', source: 'owner' });
+  assert.deepStrictEqual(emails.adminAlertRecipient({ alarm: {}, owner: { email: '' } }), { address: '', source: 'none' });
+  assert.deepStrictEqual(emails.adminAlertRecipient(null), { address: '', source: 'none' });
+  // resolveRecipients uses exactly that address; an explicit `to` still wins.
+  assert.strictEqual(emails.resolveRecipients({ contract, kind: 'admin_alert', setting: noCc }).to, emails.adminAlertRecipient(noCc).address);
+  assert.strictEqual(emails.resolveRecipients({ contract, kind: 'admin_alert', to: 'x@y.test', setting: noCc }).to, 'x@y.test');
+  assert.strictEqual(emails.resolveRecipients({ contract, kind: 'admin_alert', setting: { alarm: {}, owner: {} } }).to, '');
+});
 
-group('email provider check (the real seam, env-driven)');
-t('emailConfigured follows Settings → Email provider: Resend-only sends, SMTP forced without SMTP does not', () => {
+group('Alarm Monitoring email route (the real seams, env-driven)');
+t('emailConfigured is Resend only: SMTP never counts and the old provider setting is ignored', () => {
   const saved = { smtp: env.smtp.configured, resend: env.resend.configured };
   try {
-    env.smtp.configured = false;
-    env.resend.configured = true;
-    assert.strictEqual(defaultEmailConfigured({}), true, 'auto → Resend');
-    assert.strictEqual(defaultEmailConfigured(null), true);
-    assert.strictEqual(defaultEmailConfigured({ email: { provider: 'resend' } }), true);
-    assert.strictEqual(defaultEmailConfigured({ email: { provider: 'smtp' } }), false, 'forced SMTP with no SMTP_HOST');
     env.smtp.configured = true;
     env.resend.configured = false;
-    assert.strictEqual(defaultEmailConfigured({}), true, 'auto → SMTP');
-    assert.strictEqual(defaultEmailConfigured({ email: { provider: 'resend' } }), false, 'forced Resend with no key');
+    assert.strictEqual(defaultEmailConfigured({}), false, 'SMTP alone cannot send Alarm Monitoring email');
+    assert.strictEqual(defaultEmailConfigured({ email: { provider: 'smtp' } }), false, 'the deprecated switch is ignored');
+    env.resend.configured = true;
+    assert.strictEqual(defaultEmailConfigured({}), true);
+    assert.strictEqual(defaultEmailConfigured(null), true);
     env.smtp.configured = false;
+    assert.strictEqual(defaultEmailConfigured({ email: { provider: 'smtp' } }), true, 'Resend only, whatever the old switch says');
+    env.resend.configured = false;
     assert.strictEqual(defaultEmailConfigured({}), false, 'nothing configured');
   } finally {
     env.smtp.configured = saved.smtp;
     env.resend.configured = saved.resend;
+  }
+});
+t('the default send seam always asks the mailer for the monitoring route', async () => {
+  const mailer = require('../mailer');
+  const real = mailer.sendEmail;
+  const seen = [];
+  mailer.sendEmail = async (m) => {
+    seen.push(m);
+    return { messageId: 'x' };
+  };
+  try {
+    await defaultSendEmail({ to: 'jane@example.com', subject: 's', html: '<p>x</p>' });
+    await defaultSendEmail({ module: 'appointments', to: 'jane@example.com', subject: 's', html: '<p>x</p>' });
+    assert.deepStrictEqual(seen.map((m) => m.module), ['monitoring', 'monitoring'], 'even a caller asking for appointments');
+  } finally {
+    mailer.sendEmail = real;
   }
 });
 t('the settings read answers null at once without a database (no mongoose buffering wait)', async () => {
@@ -355,10 +385,11 @@ t('never throws: SMTP failure → ok:false, failed log + email_failed event', as
   assert.strictEqual(calls.logs[0].status, 'failed');
   assert.strictEqual(calls.events[0].type, 'email_failed');
 });
-t('no email provider / no recipient / unknown kind are reported, not thrown', async () => {
+t('Resend not configured / no recipient / unknown kind are reported, not thrown', async () => {
   const calls = stub({ smtp: false });
-  assert.deepStrictEqual(await emails.sendContractEmail({ contract, kind: 'canceled' }), { ok: false, skipped: 'smtp_not_configured' });
-  assert.strictEqual(calls.logs.length, 0, 'nothing logged when no provider can send');
+  assert.deepStrictEqual(await emails.sendContractEmail({ contract, kind: 'canceled' }), { ok: false, skipped: 'resend_not_configured' });
+  assert.strictEqual(calls.logs.length, 0, 'nothing logged when Resend cannot send');
+  assert.strictEqual(calls.sent.length, 0);
   stub();
   assert.deepStrictEqual(await emails.sendContractEmail({ contract: { ...contract, purchasers: [] }, kind: 'canceled' }), { ok: false, skipped: 'no_recipient' });
   const r = await emails.sendContractEmail({ contract, kind: 'nope' });
@@ -449,6 +480,100 @@ t('test sends: [Test] subject, no internal BCC, test sendGroup, plain email_sent
   await emails.sendContractEmail({ contract, kind: 'canceled', data: {}, force: true, test: true });
   assert.strictEqual(failing.events[0].type, 'email_failed');
   assert.match(failing.events[0].message, /^Test: Cancellation email to .* failed: /);
+});
+t('every contract email asks for the monitoring route (Resend), never the appointments one', async () => {
+  const calls = stub();
+  await emails.sendContractEmail({ contract, kind: 'receipt', data: { payment: { totalCents: 3728 } } });
+  await emails.sendContractEmail({ contract, kind: 'welcome', to: 'jane@example.com', data: { actionUrl: 'https://x/a', hasPassword: false }, test: true, force: true });
+  await emails.sendAdminAlert({ alertKind: 'declined', title: 'Declined' });
+  assert.strictEqual(calls.sent.length, 3);
+  assert.deepStrictEqual(calls.sent.map((m) => m.module), ['monitoring', 'monitoring', 'monitoring']);
+});
+t('through the real mailer: SMTP configured + Resend unset → skipped, SMTP never touched; both configured → Resend only', async () => {
+  const mailer = require('../mailer');
+  const resend = require('../resend');
+  const savedEnv = { smtp: { ...env.smtp }, resend: { ...env.resend } };
+  const savedMailer = { ...mailer._deps };
+  const savedRequest = resend._deps.request;
+  const smtpSent = [];
+  let smtpAsked = 0;
+  const resendRequests = [];
+  try {
+    Object.assign(env.smtp, { host: 'smtp.treasurehill.test', from: 'mariyama@treasurehill.test', configured: true });
+    Object.assign(env.resend, { apiKey: '', from: '', configured: false });
+    mailer._deps.smtpTransport = () => {
+      smtpAsked += 1;
+      return { sendMail: async (m) => smtpSent.push(m) && { messageId: '<smtp@x>' }, verify: async () => true };
+    };
+    mailer._deps.getSetting = async () => ({ ...setting, emailFromName: 'Mariyam Amir - Treasure Hill' });
+    resend._deps.request = async (opts) => {
+      resendRequests.push(opts);
+      return { status: 200, data: { id: 'em_contract' } };
+    };
+    const calls = stub();
+    emails._deps.emailConfigured = defaultEmailConfigured;
+    emails._deps.sendEmail = defaultSendEmail;
+    // Resend unset: skipped before anything is sent or logged, SMTP never asked.
+    assert.deepStrictEqual(await emails.sendContractEmail({ contract, kind: 'canceled', data: {} }), { ok: false, skipped: 'resend_not_configured' });
+    assert.deepStrictEqual([smtpAsked, smtpSent.length, resendRequests.length, calls.logs.length], [0, 0, 0, 0]);
+    // Both configured: the contract email goes to Resend; SMTP still untouched.
+    Object.assign(env.resend, { apiKey: 're_test_key', from: 'no-reply@apex.test', configured: true });
+    const r = await emails.sendContractEmail({ contract, kind: 'canceled', data: {} });
+    assert.deepStrictEqual(r, { ok: true, messageId: 'em_contract' });
+    assert.strictEqual(resendRequests.length, 1);
+    assert.strictEqual(resendRequests[0].url, 'https://api.resend.com/emails');
+    assert.strictEqual(resendRequests[0].data.from, 'Apex Surveillance <no-reply@apex.test>', 'the brand, never the appointments sender name');
+    assert.deepStrictEqual(resendRequests[0].data.to, ['jane@example.com']);
+    assert.deepStrictEqual([smtpAsked, smtpSent.length], [0, 0]);
+  } finally {
+    Object.assign(env.smtp, savedEnv.smtp);
+    Object.assign(env.resend, savedEnv.resend);
+    Object.assign(mailer._deps, savedMailer);
+    resend._deps.request = savedRequest;
+  }
+});
+t('RESEND_API_KEY set but RESEND_FROM blank (config/env.js stands SMTP_FROM in): skipped, never posted to Resend as the appointments mailbox', async () => {
+  const mailer = require('../mailer');
+  const resend = require('../resend');
+  const mailbox = 'Mariyam Amir - Treasure Hill <mariyama@treasurehill.test>';
+  const savedEnv = { smtp: { ...env.smtp }, resend: { ...env.resend } };
+  const savedProcessEnv = { RESEND_FROM: process.env.RESEND_FROM, SMTP_FROM: process.env.SMTP_FROM };
+  const savedMailer = { ...mailer._deps };
+  const savedRequest = resend._deps.request;
+  const resendRequests = [];
+  let smtpAsked = 0;
+  try {
+    delete process.env.RESEND_FROM;
+    process.env.SMTP_FROM = mailbox;
+    Object.assign(env.smtp, { host: 'smtp.treasurehill.test', from: mailbox, configured: true });
+    Object.assign(env.resend, { apiKey: 're_test_key', from: mailbox, configured: true });
+    mailer._deps.smtpTransport = () => {
+      smtpAsked += 1;
+      return null;
+    };
+    mailer._deps.getSetting = async () => ({ ...setting, emailFromName: 'Mariyam Amir - Treasure Hill' });
+    resend._deps.request = async (opts) => {
+      resendRequests.push(opts);
+      return { status: 200, data: { id: 'em_wrong_sender' } };
+    };
+    const calls = stub();
+    emails._deps.emailConfigured = defaultEmailConfigured;
+    emails._deps.sendEmail = defaultSendEmail;
+    for (const kind of ['welcome', 'pay_link', 'receipt', 'canceled']) {
+      const r = await emails.sendContractEmail({ contract, kind, to: kind === 'welcome' || kind === 'pay_link' ? 'jane@example.com' : undefined, data: { actionUrl: 'https://x/portal/', payLinkUrl: 'https://x/portal/pay', payment: { totalCents: 3728, subtotalCents: 3299, taxCents: 429 } } });
+      assert.deepStrictEqual(r, { ok: false, skipped: 'resend_not_configured' }, kind);
+    }
+    assert.deepStrictEqual([resendRequests.length, smtpAsked, calls.logs.length, calls.events.length], [0, 0, 0, 0]);
+  } finally {
+    for (const [k, v] of Object.entries(savedProcessEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    Object.assign(env.smtp, savedEnv.smtp);
+    Object.assign(env.resend, savedEnv.resend);
+    Object.assign(mailer._deps, savedMailer);
+    resend._deps.request = savedRequest;
+  }
 });
 t('sendAdminAlert works without a contract', async () => {
   const calls = stub();

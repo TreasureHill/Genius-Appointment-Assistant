@@ -273,7 +273,12 @@ async function signedAttachment(c) {
  * contract's payLink.sentCount / lastSentAt + one 'paylink_sent' event record
  * that it went out. The signed agreement PDF (ContractDocument
  * agreement_signed) is attached. Bumps portal.inviteCount. Never throws for
- * email failures (reported per user).
+ * email failures (reported per user). When nothing could go out only because
+ * Resend is not configured (every result 'resend_not_configured': Alarm
+ * Monitoring email has no other route) the run is not counted as a failure
+ * (portal.inviteFailures drives the tail worker's backoff and its give-up),
+ * and a forced run gives invitedAt back too, so the welcome goes out on the
+ * tail worker's first pass once Resend is set up.
  * @param {object} contract
  * @param {{actor?: string, user?: string, force?: boolean}} [opts]
  *        force:true = admin "Resend invite" (ignores the invitedAt claim, new tokens)
@@ -296,6 +301,7 @@ async function inviteContractUsers(contract, { actor = 'system', user = '', forc
   const payLinkSentTo = [];
 
   const now = deps.now();
+  const priorInvitedAt = (c.portal && c.portal.invitedAt) || null;
   if (force) {
     await AlarmContract.updateOne({ _id: c._id }, { $set: { 'portal.invitedAt': now } });
   } else {
@@ -361,6 +367,7 @@ async function inviteContractUsers(contract, { actor = 'system', user = '', forc
 
   const sent = results.filter((r) => r.ok).length;
   const priorFailures = (c.portal && c.portal.inviteFailures) || 0;
+  const resendMissing = !sent && results.length > 0 && results.every((r) => r.error === 'resend_not_configured');
   if (sent > 0) {
     await AlarmContract.updateOne(
       { _id: c._id },
@@ -379,14 +386,20 @@ async function inviteContractUsers(contract, { actor = 'system', user = '', forc
       });
     }
   } else if (!force) {
-    // Nothing went out (no email on file, SMTP down …): give the claim back
+    // Nothing went out (no email on file, Resend down …): give the claim back
     // so the contract shows "not invited" and Resend invite / a retry works.
-    // The failure count drives the contract tail worker's backoff.
+    // The failure count drives the contract tail worker's backoff; Resend not
+    // being configured is not a failure of this contract (see the doc).
     await AlarmContract.updateOne({ _id: c._id, 'portal.invitedAt': now }, { $set: { 'portal.invitedAt': null } });
-    await AlarmContract.updateOne(
-      { _id: c._id },
-      { $inc: { 'portal.inviteFailures': 1 }, $set: { 'portal.lastInviteFailureAt': now } }
-    );
+    if (!resendMissing) {
+      await AlarmContract.updateOne(
+        { _id: c._id },
+        { $inc: { 'portal.inviteFailures': 1 }, $set: { 'portal.lastInviteFailureAt': now } }
+      );
+    }
+  } else if (resendMissing) {
+    // A forced run that could not send at all: back to what invitedAt was.
+    await AlarmContract.updateOne({ _id: c._id, 'portal.invitedAt': now }, { $set: { 'portal.invitedAt': priorInvitedAt } });
   }
   // One history line per outage, not one per automatic retry.
   if (!sent && (force || priorFailures === 0)) {

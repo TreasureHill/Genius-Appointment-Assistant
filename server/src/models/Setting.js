@@ -138,7 +138,9 @@ const SettingSchema = new mongoose.Schema(
       autoSendInvoices: { type: Boolean, default: true },
       sendFailedPaymentEmails: { type: Boolean, default: true },
       // Internal copy: DocuSign carbon copy, BCC on every contract email, and
-      // the inbox for internal alerts (falls back to owner.email when blank).
+      // the inbox for internal alerts. Blank = alerts go to the Genius
+      // Appointments owner.email (emails.adminAlertRecipient); the alarm
+      // settings view shows which one applies (alertEmail).
       contractsCcEmail: { type: String, default: '', trim: true, lowercase: true },
       defaultSigningMode: { type: String, enum: ['remote', 'in_person', 'paper'], default: 'remote' },
       // Printed on the agreement and stored on each contract. Bump when legal
@@ -171,7 +173,9 @@ const SettingSchema = new mongoose.Schema(
         emergencyNumber: { type: String, default: '911' },
         primaryColor: { type: String, default: '#F5A800' },
         darkColor: { type: String, default: '#0B0B0B' },
-        // Sender name for contract emails; blank = the global emailFromName.
+        // Sender name for contract emails (Resend); blank = the name in
+        // RESEND_FROM, else companyName (services/mailer.js nameFor). Never
+        // the Genius Appointments emailFromName below.
         emailFromName: { type: String, default: '' },
         logoAsset: { type: String, default: '' },
         portalTitle: { type: String, default: 'Homeowner portal' },
@@ -214,8 +218,11 @@ const SettingSchema = new mongoose.Schema(
         appName: { type: String, default: 'Alarm.com app' },
       },
     },
-    // Outgoing email provider for the whole app: 'auto' = Resend when
-    // RESEND_API_KEY is set, else SMTP. services/mailer.js decides.
+    // DEPRECATED and ignored (docs/users-modules-design.md §1): email routing
+    // is fixed per module in services/mailer.js — Genius Appointments email
+    // goes through SMTP only, Alarm Monitoring email through Resend only — and
+    // PATCH /api/settings/email-provider is gone. Kept on the schema so older
+    // documents read cleanly; nothing writes or reads it any more.
     email: {
       provider: { type: String, enum: ['auto', 'smtp', 'resend'], default: 'auto' },
     },
@@ -327,9 +334,9 @@ const SettingSchema = new mongoose.Schema(
     senderPaused: { type: Boolean, default: false },
     remindersPaused: { type: Boolean, default: false },
     emailHighImportance: { type: Boolean, default: false },
-    // Sender name homeowners see in their inbox ("Mariyam Amir - Treasure
-    // Hill" rather than the bare "mariyama" mailbox). Blank = the name in
-    // SMTP_FROM, if it has one.
+    // Genius Appointments sender name homeowners see in their inbox
+    // ("Mariyam Amir - Treasure Hill" rather than the bare "mariyama"
+    // mailbox) on SMTP email only. Blank = the name in SMTP_FROM, if it has one.
     emailFromName: { type: String, default: DEFAULT_FROM_NAME },
   },
   { timestamps: true }

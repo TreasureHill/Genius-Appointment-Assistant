@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
+import { GuardedLink } from '../components/Access.jsx';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
 import { useTimezone } from '../timezone.jsx';
 import { fmtDateTime, relativeTime, tzAbbrev } from '../time';
 import TrendChart from '../components/reviews/TrendChart.jsx';
@@ -143,11 +145,11 @@ export default function Reviews() {
       .then(([c]) => {
         if (c && !c.serpapiKeySet && c.counts.reviews === 0) setSetupOpen(true);
       })
-      .catch((e) => setErr(e.message));
+      .catch((e) => setErr(authErrorText(e, 'The reviews could not be loaded.')));
   }, [loadConfig, loadReps]);
 
   useEffect(() => {
-    loadStats().catch((e) => setErr(e.message));
+    loadStats().catch((e) => setErr(authErrorText(e, 'The reviews could not be loaded.')));
   }, [loadStats]);
 
   useEffect(() => {
@@ -193,7 +195,7 @@ export default function Reviews() {
   const tz = stats?.timezone || ctxTz;
   const win = stats?.window;
 
-  if (err && !stats) return <div className="error">{err}</div>;
+  if (err && !stats) return <div className="card alert alert-err">{err}</div>;
   if (!stats || !config) return <div className="muted">Loading…</div>;
 
   const w = stats.week;
@@ -393,7 +395,11 @@ export default function Reviews() {
         {setupOpen && <SetupCard config={config} tz={tz} onSaved={refreshAll} onSync={sync} syncing={syncing} />}
       </details>
       <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
-        Week boundaries and dates use the sending-schedule timezone from <Link to="/settings">Settings</Link>.
+        Week boundaries and dates use the sending-schedule timezone from{' '}
+        <GuardedLink module="appointments" level="manager" to="/settings">
+          Settings
+        </GuardedLink>
+        .
       </div>
     </div>
   );

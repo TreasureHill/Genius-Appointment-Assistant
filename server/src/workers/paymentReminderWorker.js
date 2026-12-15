@@ -4,7 +4,12 @@ const { resolveScheduleTimezone } = require('../services/sendWindow');
 const schedule = require('../services/contracts/schedule');
 
 // Monitoring payment emails on a schedule (hourly at minute 23), only inside
-// the send window (sendWindow.isWithinSendWindow, falling back to 9:00–18:00).
+// Alarm Monitoring's sending hours: 9:00–18:00 every day in the business
+// timezone (withinMonitoringHours). The Genius Appointments send windows
+// (Setting.schedule.sendWindows, an appointments manager's setting) never
+// gate these emails: the two modules' settings are separate
+// (docs/users-modules-design.md §1). The timezone is the shared one
+// (Setting.schedule.timezone, shown to every user).
 // Every knob lives in Setting.alarm (Monitoring → Settings → Reminders):
 //  - "upcoming payment" reminder reminderDaysBefore days before
 //    billing.currentPeriodEnd for ACTIVE contracts (schedule.isReminderDue),
@@ -101,6 +106,18 @@ function failureAnchor(c, openPayment) {
   }
   const b = (c && c.billing) || {};
   return b.lastFailureAt ? new Date(b.lastFailureAt) : null;
+}
+
+/**
+ * Is it Alarm Monitoring's sending time? (pure) 9:00–18:00 every day in the
+ * business timezone: schedule.isWithinReminderHours with no send windows. The
+ * Genius Appointments send windows are deliberately not passed (see the header).
+ * @param {object} setting Setting doc / lean (only its timezone is read)
+ * @param {Date} [now]
+ * @returns {boolean}
+ */
+function withinMonitoringHours(setting, now = new Date()) {
+  return schedule.isWithinReminderHours({ sendWindows: null, now, tz: resolveScheduleTimezone(setting) });
 }
 
 // Effective nudge count: a pre-cadence contract nudged once has count 0.
@@ -251,14 +268,15 @@ async function latestMissedPayment(contractId) {
  */
 async function runOnce({ now = new Date() } = {}) {
   if (running) return { skipped: 'running' };
-  if (!mailer().isEmailConfigured()) return { skipped: 'email_not_configured' };
+  // Alarm Monitoring email goes through Resend only: without it there is
+  // nothing to send (SMTP never stands in).
+  if (!mailer().isConfiguredFor('monitoring')) return { skipped: 'resend_not_configured' };
   running = true;
   try {
     const { AlarmContract, PortalUser, Setting } = models();
     const setting = await Setting.getSingleton();
     const tz = resolveScheduleTimezone(setting);
-    const sendWindows = setting.schedule && setting.schedule.sendWindows;
-    if (!schedule.isWithinReminderHours({ sendWindows, now, tz })) return { skipped: 'outside_send_window' };
+    if (!withinMonitoringHours(setting, now)) return { skipped: 'outside_send_window' };
 
     const cfg = reminderConfig(setting.alarm || {});
     const opts = { now, tz, ...cfg };
@@ -471,7 +489,7 @@ function start() {
   cron.schedule('23 * * * *', () => {
     runOnce().catch((e) => console.error('[payment-reminders]', e.message));
   });
-  console.log('[payment-reminders] worker started (hourly at :23, inside the send window)');
+  console.log('[payment-reminders] worker started (hourly at :23, 9:00–18:00 in the business timezone)');
 }
 
-module.exports = { start, runOnce, dueActions, reminderConfig, failureAnchor, sendNudge, tokenSafeKind, futureDate };
+module.exports = { start, runOnce, dueActions, reminderConfig, failureAnchor, sendNudge, tokenSafeKind, futureDate, withinMonitoringHours };

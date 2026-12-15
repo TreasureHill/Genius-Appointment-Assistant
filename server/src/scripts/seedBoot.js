@@ -91,12 +91,57 @@ async function migrateGeniusEmailTemplate() {
   }
 }
 
+// The first account, from ADMIN_USER / ADMIN_PASS, only while there is none.
+// Always an admin (the User schema's default role is 'member').
 async function seedAdmin() {
   const count = await User.countDocuments();
   if (count > 0) return;
   const passwordHash = await bcrypt.hash(env.admin.pass, 10);
-  await User.create({ username: env.admin.user.toLowerCase(), passwordHash, role: 'admin' });
+  await User.create({ username: env.admin.user.toLowerCase(), passwordHash, role: 'admin', createdBy: 'seed', updatedBy: 'seed' });
   console.log(`[seed] created admin user "${env.admin.user}"`);
+}
+
+// Users and roles (docs/users-modules-design.md §3). Accounts from before
+// roles hold only username / passwordHash / role and were all admins (the old
+// schema knew no other role), so every missing field gets its default and a
+// missing role becomes 'admin': nobody loses access or is logged out by the
+// deploy (tokenVersion 0 = the old tokens' missing `tv`). A stored role —
+// 'admin' included — is never touched. One raw statement per field, each
+// matching only documents that lack it, so a re-run writes nothing. Runs on
+// every boot; never blocks startup.
+const USER_FIELD_DEFAULTS = Object.freeze({
+  role: 'admin',
+  name: '',
+  email: '',
+  'modules.appointments': 'none',
+  'modules.monitoring': 'none',
+  active: true,
+  mustChangePassword: false,
+  tokenVersion: 0,
+  lastLoginAt: null,
+  createdBy: '',
+  updatedBy: '',
+});
+
+/**
+ * @returns {Promise<{filled: Object<string, number>, failed: string[]}>}
+ *   documents updated per field (only non-zero counts) and fields whose write failed
+ */
+async function migrateUsers() {
+  const result = { filled: {}, failed: [] };
+  for (const [field, value] of Object.entries(USER_FIELD_DEFAULTS)) {
+    try {
+      const r = await User.collection.updateMany({ [field]: { $exists: false } }, { $set: { [field]: value } });
+      if (r && r.modifiedCount) result.filled[field] = r.modifiedCount;
+    } catch (err) {
+      result.failed.push(field);
+      console.error(`[migration] users: could not default ${field}:`, err.message);
+    }
+  }
+  if (result.filled.role) console.log(`[migration] users: ${result.filled.role} account(s) from before roles kept as admin`);
+  const others = Object.entries(result.filled).filter(([f]) => f !== 'role');
+  if (others.length) console.log(`[migration] users: filled defaults (${others.map(([f, n]) => `${f} ×${n}`).join(', ')})`);
+  return result;
 }
 
 async function seedStarterTemplates() {
@@ -247,6 +292,9 @@ module.exports = {
   ACCOUNT_COUNTER_FILTER,
   firstAccountNumber,
   seedAdmin,
+  migrateUsers,
+  // exported for the tests (contractAccess.test.js)
+  USER_FIELD_DEFAULTS,
   seedStarterTemplates,
   seedReviewReps,
   migrateBookedToScheduled,

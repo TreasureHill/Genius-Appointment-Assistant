@@ -16,11 +16,92 @@ const { resolveScheduleTimezone } = require('../services/sendWindow');
 const elevenlabs = require('../services/elevenlabs');
 const ariaCall = require('../services/ariaCall');
 const { GROUP_KEY_EXPR } = require('../services/sendGroups');
+const { can } = require('../services/access');
+const { requireModule } = require('../middleware/auth');
 
+// Lots (docs/users-modules-design.md §2): both modules read them, only Genius
+// Appointments changes them (index.js mounts readsOrModule in front, so a
+// reader has at least one module and a writer has appointments). Every answer
+// carries only what the reader's modules cover:
+//
+//   - Shared: the lot itself (SHARED_LOT_FIELDS: number, address, model,
+//     buyers, appointment status, closing, project, timestamps) and when its
+//     appointment starts. Alarm Monitoring starts contracts from these (the
+//     same fields as GET /api/contracts/candidate-lots).
+//   - Alarm Monitoring (staff or manager): `alarmContract` (the current
+//     contract's id) on every lot, the board's contract badge (`contract` on
+//     each row), the lot page's contract card (`contract` on GET /:id), the
+//     contract milestones mirrored onto the lot (LotEvent type 'contract',
+//     services/contracts/eventLogger) and the contract emails (MessageLog
+//     sendGroup 'contract:<id>:<kind>', services/contracts/emails). Without
+//     monitoring access those keys are absent, those rows are left out of
+//     lists and counts, and a refusal caused by a contract (delete, reopen)
+//     does not say which contract or in what state.
+//   - Genius Appointments: every other lot field (call and transcript,
+//     Calendly event, notes, reminders, bounces…), the board's
+//     `pendingMessages` and `comms`, the lot page's `queued` sends, its
+//     appointment messages and status changes, and the call recording.
+//     Without appointments access (a monitoring-only reader) the lot is cut
+//     down to the shared fields plus its contract, `queued` is absent and only
+//     contract emails, contract milestones and closings are listed. A new lot
+//     field therefore stays hidden from monitoring-only readers until it is
+//     added to SHARED_LOT_FIELDS.
 const router = express.Router();
+
+const SHARED_LOT_FIELDS = ['_id', 'project', 'lotNumber', 'address', 'model', 'buyers', 'status', 'closing', 'createdAt', 'updatedAt'];
+const MONITORING_LOT_FIELDS = ['alarmContract'];
+
+// The reader's modules (index.js's guard already refused readers with none).
+const scopeOf = (req) => ({ appointments: can(req.user, 'appointments'), monitoring: can(req.user, 'monitoring') });
+
+/**
+ * A lot as this reader may see it (pure; see the header). Unchanged with both
+ * modules; without monitoring no `alarmContract`; without appointments only
+ * the shared fields, `calendlyEvent.startTime` and (with monitoring)
+ * `alarmContract`. Takes a Mongoose document or a lean object and returns
+ * the input itself when nothing is hidden, else a new plain object.
+ */
+function lotView(lot, scope) {
+  if (!lot || (scope.appointments && scope.monitoring)) return lot;
+  const o = typeof lot.toJSON === 'function' ? lot.toJSON() : { ...lot };
+  if (scope.appointments) {
+    for (const k of MONITORING_LOT_FIELDS) delete o[k];
+    return o;
+  }
+  const out = {};
+  for (const k of SHARED_LOT_FIELDS) if (o[k] !== undefined) out[k] = o[k];
+  out.calendlyEvent = { startTime: (o.calendlyEvent && o.calendlyEvent.startTime) || null };
+  if (scope.monitoring) for (const k of MONITORING_LOT_FIELDS) if (o[k] !== undefined) out[k] = o[k];
+  return out;
+}
+
+// Query fragments for the module split (fresh objects: Mongoose casts
+// filters in place).
+const withoutContractEvents = () => ({ type: { $ne: 'contract' } });
+const withoutContractEmails = () => ({ sendGroup: { $not: /^contract:/ } });
+
+// The lot's messages this reader may see: appointment messages need
+// appointments access, contract emails monitoring access.
+function messageScope(scope) {
+  if (scope.appointments && scope.monitoring) return {};
+  return scope.appointments ? withoutContractEmails() : { sendGroup: /^contract:/ };
+}
+
+// Its timeline: status changes need appointments access, contract milestones
+// monitoring access; closings are shared.
+function eventScope(scope) {
+  if (scope.appointments && scope.monitoring) return {};
+  return scope.appointments ? withoutContractEvents() : { type: { $in: ['contract', 'closing'] } };
+}
+
+// A refusal caused by a contract, worded for a reader without monitoring
+// access: that the lot has one, never which or in what state.
+const CONTRACT_KEEPS_LOT = 'This lot has an Alarm Monitoring contract, which is kept as a record; the lot can’t be deleted.';
+const CONTRACT_BLOCKS_REOPEN = 'This lot has an Alarm Monitoring contract in progress, so it can’t be reopened; ask someone with Alarm Monitoring access.';
 
 router.get('/', async (req, res) => {
   const { project, projects, status, q, closed, limit = 200 } = req.query;
+  const scope = scopeOf(req);
   const filter = {};
   if (projects) {
     const ids = String(projects).split(',').map((s) => s.trim()).filter(Boolean);
@@ -44,50 +125,58 @@ router.get('/', async (req, res) => {
       { 'buyers.phone': r },
     ];
   }
-  const lots = await Lot.find(filter)
+  const found = await Lot.find(filter)
     .populate('project', 'name')
     .sort({ updatedAt: -1 })
     .limit(Math.min(Number(limit) || 200, 1000))
     .lean();
+  const lots = found.map((l) => lotView(l, scope));
 
-  // Attach per-lot count of queued SENDS (lot × channel, not per recipient) so
-  // the board can surface "X queued" without a second round-trip.
   if (lots.length) {
-    const lotIds = lots.map((l) => l._id);
-    const counts = await Outbox.aggregate([
-      { $match: { lot: { $in: lotIds }, status: { $in: ['pending', 'sending'] } } },
-      { $group: { _id: { lot: '$lot', g: GROUP_KEY_EXPR } } },
-      { $group: { _id: '$_id.lot', n: { $sum: 1 } } },
-    ]);
-    const map = new Map(counts.map((c) => [String(c._id), c.n]));
-    for (const l of lots) l.pendingMessages = map.get(String(l._id)) || 0;
+    const lotIds = found.map((l) => l._id);
+    if (scope.appointments) {
+      // Attach per-lot count of queued SENDS (lot × channel, not per
+      // recipient) so the board can surface "X queued" without a second
+      // round-trip.
+      const counts = await Outbox.aggregate([
+        { $match: { lot: { $in: lotIds }, status: { $in: ['pending', 'sending'] } } },
+        { $group: { _id: { lot: '$lot', g: GROUP_KEY_EXPR } } },
+        { $group: { _id: '$_id.lot', n: { $sum: 1 } } },
+      ]);
+      const map = new Map(counts.map((c) => [String(c._id), c.n]));
+      for (const l of lots) l.pendingMessages = map.get(String(l._id)) || 0;
 
-    // Per-lot communication breakdown (sends by MessageLog type) so the board
-    // can show which channels have been used with small icons. A text to the
-    // buyer and the co-buyer in one round counts once.
-    const commsRows = await MessageLog.aggregate([
-      { $match: { lot: { $in: lotIds } } },
-      { $group: { _id: { lot: '$lot', type: '$type', g: GROUP_KEY_EXPR } } },
-      { $group: { _id: { lot: '$_id.lot', type: '$_id.type' }, n: { $sum: 1 } } },
-    ]);
-    const commsMap = new Map();
-    for (const r of commsRows) {
-      const lid = String(r._id.lot);
-      const entry = commsMap.get(lid) || {};
-      entry[r._id.type] = r.n;
-      commsMap.set(lid, entry);
+      // Per-lot communication breakdown (sends by MessageLog type) so the
+      // board can show which channels have been used with small icons. A
+      // text to the buyer and the co-buyer in one round counts once.
+      // Contract emails count only for readers with monitoring access.
+      const commsRows = await MessageLog.aggregate([
+        { $match: { lot: { $in: lotIds }, ...(scope.monitoring ? {} : withoutContractEmails()) } },
+        { $group: { _id: { lot: '$lot', type: '$type', g: GROUP_KEY_EXPR } } },
+        { $group: { _id: { lot: '$_id.lot', type: '$_id.type' }, n: { $sum: 1 } } },
+      ]);
+      const commsMap = new Map();
+      for (const r of commsRows) {
+        const lid = String(r._id.lot);
+        const entry = commsMap.get(lid) || {};
+        entry[r._id.type] = r.n;
+        commsMap.set(lid, entry);
+      }
+      for (const l of lots) l.comms = commsMap.get(String(l._id)) || {};
     }
-    for (const l of lots) l.comms = commsMap.get(String(l._id)) || {};
 
     // Current alarm monitoring contract per lot (number + status pill on the
     // board). `alarmContract` stays the id; the summary goes in `contract`.
-    const contracts = await AlarmContract.find({ lot: { $in: lotIds }, isCurrent: true })
-      .select('lot number status needsAttention package')
-      .lean();
-    const contractMap = new Map(contracts.map((c) => [String(c.lot), c]));
-    for (const l of lots) {
-      const c = contractMap.get(String(l._id));
-      l.contract = c ? { _id: c._id, number: c.number, status: c.status, needsAttention: c.needsAttention || '', package: c.package || null } : null;
+    // Monitoring access only (see the header).
+    if (scope.monitoring) {
+      const contracts = await AlarmContract.find({ lot: { $in: lotIds }, isCurrent: true })
+        .select('lot number status needsAttention package')
+        .lean();
+      const contractMap = new Map(contracts.map((c) => [String(c.lot), c]));
+      for (const l of lots) {
+        const c = contractMap.get(String(l._id));
+        l.contract = c ? { _id: c._id, number: c.number, status: c.status, needsAttention: c.needsAttention || '', package: c.package || null } : null;
+      }
     }
   }
 
@@ -97,16 +186,33 @@ router.get('/', async (req, res) => {
 router.get('/:id', async (req, res) => {
   const lot = await Lot.findById(req.params.id).populate('project');
   if (!lot) return res.status(404).json({ error: 'not_found' });
+  const scope = scopeOf(req);
   const [history, queued, events, contract] = await Promise.all([
-    MessageLog.find({ lot: lot._id }).sort({ createdAt: -1 }).limit(200).lean(),
-    Outbox.find({ lot: lot._id, status: { $in: ['pending', 'sending'] } })
-      .populate('templateId', 'name')
-      .sort({ sendAfter: 1 })
+    MessageLog.find({ lot: lot._id, ...messageScope(scope) })
+      .sort({ createdAt: -1 })
+      .limit(200)
       .lean(),
-    LotEvent.find({ lot: lot._id }).sort({ createdAt: -1 }).limit(200).lean(),
-    loadContractSummary(lot._id),
+    scope.appointments
+      ? Outbox.find({ lot: lot._id, status: { $in: ['pending', 'sending'] } })
+          .populate('templateId', 'name')
+          .sort({ sendAfter: 1 })
+          .lean()
+      : null,
+    LotEvent.find({ lot: lot._id, ...eventScope(scope) })
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean(),
+    scope.monitoring ? loadContractSummary(lot._id) : null,
   ]);
-  res.json({ lot, history, queued, events, contract });
+  // `queued` only with appointments access and `contract` only with
+  // monitoring access (absent, not null, without it).
+  res.json({
+    lot: lotView(lot, scope),
+    history,
+    ...(scope.appointments ? { queued } : {}),
+    events,
+    ...(scope.monitoring ? { contract } : {}),
+  });
 });
 
 // Summary of the lot's current alarm monitoring contract for the lot card:
@@ -140,7 +246,7 @@ router.post('/', async (req, res) => {
   if (!project || !lotNumber) return res.status(400).json({ error: 'project_and_lotNumber_required' });
   try {
     const lot = await Lot.create({ project, lotNumber, address, model, buyers, status, notes });
-    res.status(201).json(lot);
+    res.status(201).json(lotView(lot, scopeOf(req)));
   } catch (err) {
     if (err.code === 11000) return res.status(409).json({ error: 'duplicate_lot_number' });
     throw err;
@@ -178,7 +284,7 @@ router.patch('/:id', async (req, res) => {
       { $set: { status: 'cancelled', lastError: `lot status changed to ${lot.status}` } }
     );
   }
-  res.json(lot);
+  res.json(lotView(lot, scopeOf(req)));
 });
 
 router.post('/:id/status', async (req, res) => {
@@ -204,7 +310,7 @@ router.post('/:id/status', async (req, res) => {
       { $set: { status: 'cancelled', lastError: `lot status changed to ${status}` } }
     );
   }
-  res.json(lot);
+  res.json(lotView(lot, scopeOf(req)));
 });
 
 // Home closing. Deliberately separate from the appointment `status` (see the
@@ -213,6 +319,7 @@ router.post('/:id/status', async (req, res) => {
 // monitoring contract is past draft (and not declined / voided), so a signed
 // or billing contract can't be orphaned on an "open" lot.
 router.post('/:id/closing', async (req, res) => {
+  const scope = scopeOf(req);
   const { closed, closingDate } = req.body || {};
   if (typeof closed !== 'boolean') return res.status(400).json({ error: 'validation_failed', message: '`closed` must be true or false' });
   const before = await Lot.findById(req.params.id).select('project closing').lean();
@@ -232,7 +339,7 @@ router.post('/:id/closing', async (req, res) => {
     }
     const prevDate = before.closing && before.closing.closingDate ? new Date(before.closing.closingDate).getTime() : null;
     if (wasClosed && prevDate === date.getTime()) {
-      return res.json(await Lot.findById(req.params.id).populate('project'));
+      return res.json(lotView(await Lot.findById(req.params.id).populate('project'), scope));
     }
     update = {
       'closing.closed': true,
@@ -241,12 +348,14 @@ router.post('/:id/closing', async (req, res) => {
     };
     message = wasClosed ? `Closing date changed to ${fmtDay(date)}` : `Lot marked closed (closing ${fmtDay(date)})`;
   } else {
-    if (!wasClosed) return res.json(await Lot.findById(req.params.id).populate('project'));
+    if (!wasClosed) return res.json(lotView(await Lot.findById(req.params.id).populate('project'), scope));
     const current = await AlarmContract.findOne({ lot: before._id, isCurrent: true }).select('number status').lean();
     if (!canReopenLot(current && current.status)) {
       return res.status(409).json({
         error: 'contract_in_progress',
-        message: `Contract ${current.number} is ${current.status.replace(/_/g, ' ')}; void or cancel it before reopening the lot.`,
+        message: scope.monitoring
+          ? `Contract ${current.number} is ${current.status.replace(/_/g, ' ')}; void or cancel it before reopening the lot.`
+          : CONTRACT_BLOCKS_REOPEN,
       });
     }
     update = { 'closing.closed': false, 'closing.closingDate': null, 'closing.closedAt': null, 'closing.closedBy': '' };
@@ -264,7 +373,7 @@ router.post('/:id/closing', async (req, res) => {
     actor: 'user',
     message,
   });
-  res.json(lot);
+  res.json(lotView(lot, scope));
 });
 
 // "Nov 3, 2026" for a date-only value stored at 12:00 UTC.
@@ -277,13 +386,14 @@ function fmtDay(d) {
 router.delete('/:id', async (req, res) => {
   const contract = await AlarmContract.findOne({ lot: req.params.id }).sort({ isCurrent: -1, createdAt: -1 }).select('number status').lean();
   if (contract) {
-    return res.status(409).json({
-      error: 'contract_in_progress',
-      message:
+    let message = CONTRACT_KEEPS_LOT;
+    if (scopeOf(req).monitoring) {
+      message =
         contract.status === 'draft'
           ? `This lot has draft monitoring contract ${contract.number}; delete the draft first.`
-          : `This lot has monitoring contract ${contract.number} (${contract.status.replace(/_/g, ' ')}), which is kept as a record; the lot can't be deleted.`,
-    });
+          : `This lot has monitoring contract ${contract.number} (${contract.status.replace(/_/g, ' ')}), which is kept as a record; the lot can't be deleted.`;
+    }
+    return res.status(409).json({ error: 'contract_in_progress', message });
   }
   const lot = await Lot.findByIdAndDelete(req.params.id);
   if (!lot) return res.status(404).json({ error: 'not_found' });
@@ -296,7 +406,9 @@ router.post('/bulk-delete', async (req, res) => {
   if (!Array.isArray(ids) || ids.length === 0) {
     return res.status(400).json({ error: 'ids_required' });
   }
-  // Lots with a monitoring contract are kept (see DELETE /:id).
+  // Lots with a monitoring contract are kept (see DELETE /:id). Which ids were
+  // kept is told to every writer (the board keeps them on screen), never
+  // which contract or in what state.
   const withContracts = (await AlarmContract.distinct('lot', { lot: { $in: ids } })).map(String);
   const deletable = ids.filter((id) => !withContracts.includes(String(id)));
   await Outbox.deleteMany({ lot: { $in: deletable } });
@@ -318,7 +430,7 @@ router.post('/:id/clear-bounce', async (req, res) => {
     { new: true }
   );
   if (!lot) return res.status(404).json({ error: 'not_found' });
-  res.json(lot);
+  res.json(lotView(lot, scopeOf(req)));
 });
 
 router.post('/:id/send', async (req, res) => {
@@ -352,7 +464,7 @@ router.post('/:id/call', async (req, res) => {
   try {
     const result = await ariaCall.dispatchCall({ lotId: req.params.id, buyerRole });
     const lot = await Lot.findById(req.params.id).populate('project');
-    res.json({ ...result, lot });
+    res.json({ ...result, lot: lotView(lot, scopeOf(req)) });
   } catch (err) {
     const mapped = CALL_ERROR_HTTP[err.code];
     if (mapped) return res.status(mapped[0]).json({ error: err.code, message: mapped[1] });
@@ -368,8 +480,10 @@ router.post('/:id/call', async (req, res) => {
 
 // Stream the recording for this lot's most recent call. Proxied through the
 // server because the ElevenLabs audio endpoint needs the API key — we never
-// expose that to the browser.
-router.get('/:id/recording', async (req, res) => {
+// expose that to the browser. Call audio is Genius Appointments work: the
+// guard sits on the route itself (index.js lets monitoring staff read lots),
+// never as an exact-path layer in index.js (see contractsExtra's guard).
+router.get('/:id/recording', requireModule('appointments'), async (req, res) => {
   const lot = await Lot.findById(req.params.id).select('call').lean();
   if (!lot) return res.status(404).json({ error: 'not_found' });
   const cid = lot.call?.conversationId;

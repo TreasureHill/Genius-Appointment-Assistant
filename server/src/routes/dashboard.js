@@ -11,20 +11,39 @@ const { resolveScheduleTimezone } = require('../services/sendWindow');
 const { scheduleStatus } = require('../services/outboxPlanner');
 const { GROUP_KEY_EXPR } = require('../services/sendGroups');
 const contractMetrics = require('../services/contracts/metrics');
+const { can } = require('../services/access');
 
+// GET /api/dashboard — any module (index.js: requireAnyModule); the answer
+// carries only what the user's modules cover (docs/users-modules-design.md §2):
+//
+//   everyone                 timezone, health {}
+//   Genius Appointments      lotsByStatus, outboxByStatus, schedule, nextSendAt,
+//                            callQueue, messages, recent, warnings, perProject,
+//                            unmatchedCalendly, bouncedLots, recentFailures,
+//                            health.{smtp, twilio, calendly, lastCalendlySync,
+//                            senderPaused, remindersPaused, aria}
+//   Alarm Monitoring         alarm (the tiles; null when it failed),
+//                            health.{stripe, docusign}
+//
+// A block the user cannot see is absent (not null) and its queries never
+// run. Without monitoring access the message counts (messages.last24h …) and
+// lists (recent, recentFailures) also leave out contract emails (MessageLog
+// sendGroup 'contract:<id>:<kind>', services/contracts/emails).
 const router = express.Router();
 
 // Sends (lot × channel × round) by type and direction since `since` — a text
-// to the buyer and co-buyer in one round counts once.
-const sendsSince = (since) =>
+// to the buyer and co-buyer in one round counts once. `messageScope` narrows
+// the rows counted.
+const sendsSince = (since, messageScope) =>
   MessageLog.aggregate([
-    { $match: { createdAt: { $gte: since } } },
+    { $match: { createdAt: { $gte: since }, ...messageScope() } },
     { $group: { _id: { type: '$type', direction: '$direction', g: GROUP_KEY_EXPR } } },
     { $group: { _id: { type: '$_id.type', direction: '$_id.direction' }, n: { $sum: 1 } } },
   ]);
 
-router.get('/', async (req, res) => {
-  const now = new Date();
+// The Genius Appointments numbers. `messageScope` narrows the message counts
+// and lists.
+async function appointmentNumbers(now, setting, messageScope) {
   const since = (days) => new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
 
   const [
@@ -36,21 +55,20 @@ router.get('/', async (req, res) => {
     recent,
     warnings,
     perProject,
-    setting,
     unmatchedCalendly,
     unmatchedCalendlyList,
     bouncedLots,
     recentFailures,
     nextSend,
     callCounts,
-    alarm,
+    schedule,
   ] = await Promise.all([
     Lot.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
     Outbox.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
-    sendsSince(since(1)),
-    sendsSince(since(7)),
-    sendsSince(since(30)),
-    MessageLog.find({})
+    sendsSince(since(1), messageScope),
+    sendsSince(since(7), messageScope),
+    sendsSince(since(30), messageScope),
+    MessageLog.find({ ...messageScope() })
       .sort({ createdAt: -1 })
       .limit(25)
       .populate('project', 'name')
@@ -107,7 +125,6 @@ router.get('/', async (req, res) => {
       },
       { $sort: { name: 1 } },
     ]),
-    Setting.getSingleton(),
     CalendlyUnmatch.countDocuments({ status: 'unmatched' }),
     CalendlyUnmatch.find({ status: 'unmatched' })
       .sort({ lastSeenAt: -1 })
@@ -119,7 +136,7 @@ router.get('/', async (req, res) => {
       .sort({ lastBounceAt: -1 })
       .limit(20)
       .lean(),
-    MessageLog.find({ status: 'failed', direction: 'out' })
+    MessageLog.find({ status: 'failed', direction: 'out', ...messageScope() })
       .sort({ createdAt: -1 })
       .limit(15)
       .populate('project', 'name')
@@ -130,11 +147,7 @@ router.get('/', async (req, res) => {
       { $match: { status: { $in: ['queued', 'calling'] } } },
       { $group: { _id: '$status', n: { $sum: 1 } } },
     ]),
-    // Monitoring tiles. A failure here must not take the whole dashboard down.
-    contractMetrics.dashboardBlock().catch((err) => {
-      console.warn('[dashboard] alarm block failed', err.message);
-      return null;
-    }),
+    scheduleStatus(setting),
   ]);
 
   const shape = (rows) => {
@@ -156,11 +169,10 @@ router.get('/', async (req, res) => {
   const callsByStatus = {};
   for (const r of callCounts) callsByStatus[r._id] = r.n;
 
-  res.json({
+  return {
     lotsByStatus: lotByStatus,
     outboxByStatus,
-    timezone: resolveScheduleTimezone(setting),
-    schedule: await scheduleStatus(setting),
+    schedule,
     nextSendAt: nextSend ? nextSend.sendAfter : null,
     callQueue: { calling: callsByStatus.calling || 0, queued: callsByStatus.queued || 0 },
     messages: {
@@ -174,33 +186,69 @@ router.get('/', async (req, res) => {
     unmatchedCalendly: { count: unmatchedCalendly, recent: unmatchedCalendlyList },
     bouncedLots,
     recentFailures,
-    alarm,
+  };
+}
+
+function appointmentsHealth(setting) {
+  return {
+    smtp: setting.smtpHealth,
+    twilio: setting.twilioHealth,
+    calendly: setting.calendlyHealth,
+    lastCalendlySync: setting.lastCalendlySync,
+    senderPaused: setting.senderPaused,
+    remindersPaused: !!setting.remindersPaused,
+    aria: {
+      ok: env.elevenlabs.dispatchable,
+      message: env.elevenlabs.dispatchable
+        ? 'ready to call'
+        : env.elevenlabs.configured
+          ? 'agent id / phone id missing in .env'
+          : 'ELEVENLABS_API_KEY not set',
+    },
+  };
+}
+
+// Same shape as smtp/twilio ({ok, checkedAt, message}) plus whether the
+// integration is set up at all; the last Settings → Test result.
+function monitoringHealth(setting) {
+  return {
+    stripe: {
+      configured: env.stripe.configured,
+      mode: env.stripe.mode,
+      ...healthOf(setting.stripeHealth, env.stripe.configured, 'STRIPE_SECRET_KEY not set'),
+    },
+    docusign: {
+      configured: env.docusign.configured,
+      ...healthOf(setting.docusignHealth, env.docusign.configured, 'DocuSign keys not set in .env'),
+    },
+  };
+}
+
+router.get('/', async (req, res) => {
+  const appointments = can(req.user, 'appointments');
+  const monitoring = can(req.user, 'monitoring');
+  const now = new Date();
+  const messageScope = () => (monitoring ? {} : { sendGroup: { $not: /^contract:/ } });
+
+  const setting = await Setting.getSingleton();
+  const [numbers, alarm] = await Promise.all([
+    appointments ? appointmentNumbers(now, setting, messageScope) : null,
+    // Monitoring tiles. A failure here must not take the whole dashboard down.
+    monitoring
+      ? contractMetrics.dashboardBlock().catch((err) => {
+          console.warn('[dashboard] alarm block failed', err.message);
+          return null;
+        })
+      : null,
+  ]);
+
+  res.json({
+    timezone: resolveScheduleTimezone(setting),
+    ...(numbers || {}),
+    ...(monitoring ? { alarm } : {}),
     health: {
-      smtp: setting.smtpHealth,
-      twilio: setting.twilioHealth,
-      calendly: setting.calendlyHealth,
-      lastCalendlySync: setting.lastCalendlySync,
-      senderPaused: setting.senderPaused,
-      remindersPaused: !!setting.remindersPaused,
-      aria: {
-        ok: env.elevenlabs.dispatchable,
-        message: env.elevenlabs.dispatchable
-          ? 'ready to call'
-          : env.elevenlabs.configured
-            ? 'agent id / phone id missing in .env'
-            : 'ELEVENLABS_API_KEY not set',
-      },
-      // Same shape as smtp/twilio ({ok, checkedAt, message}) plus whether the
-      // integration is set up at all; the last Settings → Test result.
-      stripe: {
-        configured: env.stripe.configured,
-        mode: env.stripe.mode,
-        ...healthOf(setting.stripeHealth, env.stripe.configured, 'STRIPE_SECRET_KEY not set'),
-      },
-      docusign: {
-        configured: env.docusign.configured,
-        ...healthOf(setting.docusignHealth, env.docusign.configured, 'DocuSign keys not set in .env'),
-      },
+      ...(appointments ? appointmentsHealth(setting) : {}),
+      ...(monitoring ? monitoringHealth(setting) : {}),
     },
   });
 });

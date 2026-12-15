@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { GuardedLink } from '../components/Access.jsx';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
 import { fmtDateTime } from '../time';
@@ -727,9 +728,9 @@ function ProjectLotLine({ r, lotNumber }) {
       {name}
       {name && lotNumber ? ' · ' : ''}
       {r.lot && r.lot._id ? (
-        <Link to={`/lots/${r.lot._id}`} onClick={stop}>
+        <GuardedLink module="appointments" to={`/lots/${r.lot._id}`} onClick={stop}>
           Lot {r.lot.lotNumber}
-        </Link>
+        </GuardedLink>
       ) : lotNumber ? (
         `Lot ${lotNumber}`
       ) : (
@@ -1441,7 +1442,11 @@ export default function Clients() {
 
       <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
         Account numbers, codes and documents are created when an agreement completes. Open a client to edit installation details, PIN holders and the call
-        list; branding, pricing, reminders and document templates are in <Link to="/contracts/settings">Monitoring settings</Link>.
+        list; branding, pricing, reminders and document templates are in{' '}
+        <GuardedLink module="monitoring" level="manager" to="/contracts/settings">
+          Alarm Monitoring settings
+        </GuardedLink>
+        .
       </div>
 
       {reveal && <RevealCodesModal row={reveal} onClose={() => setReveal(null)} />}

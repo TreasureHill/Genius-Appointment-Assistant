@@ -207,6 +207,9 @@ export function errText(e) {
     document_too_large: 'The file is larger than 15 MB.',
     invalid_document: 'That file could not be used.',
     not_implemented: 'This part is not available yet.',
+    forbidden: 'Your account does not have access to this.',
+    password_change_required: 'Set your own password first.',
+    resend_not_configured: 'Resend is not configured, so Alarm Monitoring emails are not being sent.',
   };
   return known[code] || code || 'Something went wrong';
 }

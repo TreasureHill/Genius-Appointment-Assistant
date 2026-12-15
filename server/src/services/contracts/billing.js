@@ -39,6 +39,7 @@ const { logContractEvent } = require('./eventLogger');
 // emails.js / portal code may grow a dependency on this module; require it
 // lazily so a cycle can never hand us a half-initialised export object.
 const emails = () => require('./emails');
+const mailer = () => require('../mailer');
 
 // Activation hook (design §4.6 / §4.9): the first time a contract goes active,
 // generate + email the welcome packet (services/contracts/contractDocuments,
@@ -1122,6 +1123,10 @@ async function recomputeBillingAggregates(contractId) {
 // error) for the reconciler to retry (≤ MAX_EMAIL_ATTEMPTS). A send the gates
 // skipped ('disabled' / 'no_recipient') keeps its claim with error
 // 'skipped:<reason>' and is final — only force (admin button) re-sends it.
+// 'resend_not_configured' (Alarm Monitoring email goes through Resend only)
+// is not a failed try: the claim is released WITHOUT counting the attempt,
+// keeping attempts ≥ 1 so retryPendingEmails sends it once Resend is set up
+// (MAX_EMAIL_ATTEMPTS stays for real failures).
 async function sendWithClaim(paymentId, field, kind, { force = false, actor = 'system', user = '', data }) {
   const now = new Date();
   const stale = new Date(now.getTime() - EMAIL_CLAIM_STALE_MS);
@@ -1163,6 +1168,12 @@ async function sendWithClaim(paymentId, field, kind, { force = false, actor = 's
     await ContractPayment.updateOne({ _id: paymentId }, { $set: { [f('sentAt')]: new Date(), [f('error')]: '' } });
   } else if (r.skipped === 'disabled' || r.skipped === 'no_recipient') {
     await ContractPayment.updateOne({ _id: paymentId }, { $set: { [f('error')]: `skipped:${r.skipped}` } });
+  } else if (r.skipped === 'resend_not_configured') {
+    const before = Math.max(0, Number((claimed[field] || {}).attempts || 1) - 1);
+    await ContractPayment.updateOne(
+      { _id: paymentId },
+      { $set: { [f('claimedAt')]: null, [f('error')]: 'resend_not_configured', [f('attempts')]: Math.max(1, before) } }
+    );
   } else {
     await ContractPayment.updateOne(
       { _id: paymentId },
@@ -1200,8 +1211,11 @@ async function sendFailureForPayment(paymentId, { force = false, actor = 'system
   });
 }
 
-// Reconciler: email claims that failed (or crashed) and still have attempts left.
+// Reconciler: email claims that failed (or crashed) and still have attempts
+// left. Nothing to do while Resend is not configured: those rows wait, their
+// attempts uncounted (sendWithClaim), and go out on the first run after.
 async function retryPendingEmails({ limit = 50, now = new Date(), actor = 'stripe_reconciler' } = {}) {
+  if (!mailer().isConfiguredFor('monitoring')) return 0;
   const stale = new Date(now.getTime() - EMAIL_CLAIM_STALE_MS);
   const pending = (field, status) => ({
     status,

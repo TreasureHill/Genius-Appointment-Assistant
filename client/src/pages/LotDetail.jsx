@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
 import StatusBadge from '../components/StatusBadge.jsx';
 import { useTimezone } from '../timezone.jsx';
 import { fmtDateTime, fmtDayLabel, fmtTime, relativeTime, tzAbbrev } from '../time';
 import LotContractCard, { ShieldIcon } from '../components/contracts/LotContractCard.jsx';
 import { fmtDay } from '../components/contracts/fmt.js';
+import { useAuth } from '../auth.jsx';
+import { GuardedLink } from '../components/Access.jsx';
 
 const ROLES = [
   { key: 'buyer', label: 'Buyer' },
@@ -174,7 +177,11 @@ function CallWithAria({ lot, ariaCfg, calling, callMsg, onCall, tz }) {
       )}
       {notConfigured && (
         <div className="error" style={{ fontSize: 13 }}>
-          Aria calling isn’t configured yet. Add your ElevenLabs keys in <Link to="/settings">Settings</Link>.
+          Aria calling isn’t configured yet. Add your ElevenLabs keys in{' '}
+          <GuardedLink module="appointments" level="manager" to="/settings">
+            Settings
+          </GuardedLink>
+          .
         </div>
       )}
       {callMsg && (
@@ -199,7 +206,11 @@ function CallWithAria({ lot, ariaCfg, calling, callMsg, onCall, tz }) {
           ) : (
             <>
               No first-message override was sent for this call — the agent used its ElevenLabs dashboard
-              greeting. Set one in <Link to="/settings">Settings → Aria</Link>.
+              greeting. Set one in{' '}
+              <GuardedLink module="appointments" level="manager" to="/settings">
+                Settings → Aria
+              </GuardedLink>
+              .
             </>
           )}
         </div>
@@ -283,6 +294,9 @@ function CallWithAria({ lot, ariaCfg, calling, callMsg, onCall, tz }) {
 
 export default function LotDetail() {
   const { id } = useParams();
+  // The alarm monitoring card and contract milestones need Alarm Monitoring
+  // access (the server leaves the contract out without it, too).
+  const monitoring = useAuth().can('monitoring');
   const [data, setData] = useState(null);
   const [templates, setTemplates] = useState([]);
   const [cfg, setCfg] = useState(null);
@@ -294,6 +308,7 @@ export default function LotDetail() {
   const [sendBusy, setSendBusy] = useState(false);
   const [sendMsg, setSendMsg] = useState('');
   const [queueMsg, setQueueMsg] = useState('');
+  const [loadErr, setLoadErr] = useState('');
   const { timezone: ctxTz } = useTimezone();
   const tz = cfg?.schedule?.timezone || ctxTz;
 
@@ -325,7 +340,7 @@ export default function LotDetail() {
   }
 
   useEffect(() => {
-    load();
+    load().catch((e) => setLoadErr(authErrorText(e, 'This lot could not be loaded.')));
     // Settings give us the Aria status (why the Call button is disabled) and
     // the send window / timezone (when a queued message will go out).
     api.get('/api/settings').then((s) => setCfg(s || null)).catch(() => {});
@@ -492,8 +507,8 @@ export default function LotDetail() {
   }
 
   const timeline = useMemo(
-    () => (data ? buildTimeline(data.history || [], data.events || []) : []),
-    [data]
+    () => (data ? buildTimeline(data.history || [], (data.events || []).filter((e) => monitoring || e.type !== 'contract')) : []),
+    [data, monitoring]
   );
 
   // One row per send (lot × channel): the email to every buyer, or the texts
@@ -529,6 +544,13 @@ export default function LotDetail() {
     return out;
   }, [data]);
 
+  if (!data && loadErr)
+    return (
+      <div>
+        <h1>Lot</h1>
+        <div className="card alert alert-err">{loadErr}</div>
+      </div>
+    );
   if (!data) return <div className="muted">Loading…</div>;
   const { lot, queued } = data;
   const calEvent = lot.calendlyEvent;
@@ -673,7 +695,7 @@ export default function LotDetail() {
         </div>
       )}
 
-      <LotContractCard lot={lot} contract={data.contract || null} alarm={cfg?.alarm} tz={tz} onChanged={reloadContract} />
+      {monitoring && <LotContractCard lot={lot} contract={data.contract || null} alarm={cfg?.alarm} tz={tz} onChanged={reloadContract} />}
 
       <CallWithAria
         lot={lot}

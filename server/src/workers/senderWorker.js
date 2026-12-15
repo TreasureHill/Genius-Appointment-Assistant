@@ -119,7 +119,9 @@ async function drainOnce() {
       try {
         let providerId = '';
         if (claimed.type === 'email') {
+          // Genius Appointments email: SMTP only (mailer routes by module).
           const info = await sendEmail({
+            module: 'appointments',
             to: claimed.to,
             cc: claimed.cc,
             subject: claimed.renderedSubject,

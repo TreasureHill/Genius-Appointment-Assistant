@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useAuth } from '../auth.jsx';
+import { GuardedLink } from '../components/Access.jsx';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
 import { fmtDateTime } from '../time';
@@ -142,6 +144,8 @@ function CancelModal({ contract, busy, onCancel, onClose }) {
 export default function ContractDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
+  // Lot pages belong to Genius Appointments.
+  const canAppointments = useAuth().can('appointments');
   const { timezone: tz } = useTimezone();
   const [d, setD] = useState(null);
   const [loadErr, setLoadErr] = useState('');
@@ -283,7 +287,7 @@ export default function ContractDetail() {
       const r = await act('delete', () => api.del(`/api/contracts/${id}`), null);
       if (r) {
         if (r.restored) navigate(`/contracts/${r.restored}`);
-        else if (lot) navigate(`/lots/${lot._id}`);
+        else if (lot && canAppointments) navigate(`/lots/${lot._id}`);
         else navigate('/contracts');
       }
     } else if (dlg.kind === 'reminder') {
@@ -436,7 +440,9 @@ export default function ContractDetail() {
             {lot ? (
               <>
                 {' · '}
-                <Link to={`/lots/${lot._id}`}>Lot {lot.lotNumber}</Link>
+                <GuardedLink module="appointments" to={`/lots/${lot._id}`}>
+                  Lot {lot.lotNumber}
+                </GuardedLink>
               </>
             ) : p.lotNumber ? (
               ` · Lot ${p.lotNumber}`
@@ -785,7 +791,11 @@ export default function ContractDetail() {
               )}
               {g.paymentRemindersEnabled === false && (
                 <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
-                  (global reminders are off in <Link to="/contracts/settings?tab=reminders">Monitoring settings › Reminders &amp; emails</Link>)
+                  (global reminders are off in{' '}
+                  <GuardedLink module="monitoring" level="manager" to="/contracts/settings?tab=reminders">
+                    Alarm Monitoring settings › Reminders &amp; emails
+                  </GuardedLink>
+                  )
                 </span>
               )}
             </label>
@@ -794,7 +804,11 @@ export default function ContractDetail() {
               Email a receipt after each payment
               {g.autoSendInvoices === false && (
                 <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
-                  (automatic receipts are off in <Link to="/contracts/settings?tab=reminders">Monitoring settings › Reminders &amp; emails</Link>)
+                  (automatic receipts are off in{' '}
+                  <GuardedLink module="monitoring" level="manager" to="/contracts/settings?tab=reminders">
+                    Alarm Monitoring settings › Reminders &amp; emails
+                  </GuardedLink>
+                  )
                 </span>
               )}
             </label>

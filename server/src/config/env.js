@@ -43,9 +43,9 @@ const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: toInt(process.env.PORT, 4000),
   // Interface to listen on. Blank = all interfaces (dev, LAN testing). In
-  // production behind Caddy on the same box set 127.0.0.1 (deploy.ps1 does):
-  // with `trust proxy 1`, a client reaching :4000 directly could otherwise
-  // pick its own X-Forwarded-For and dodge the per-IP login rate limits.
+  // production behind Caddy on the same box set 127.0.0.1 (deploy.ps1 does).
+  // index.js only believes X-Forwarded-For from loopback / private-network
+  // proxies; HOST=127.0.0.1 still keeps :4000 off the network entirely.
   host: (process.env.HOST || '').trim(),
   appUrl: process.env.APP_URL || 'http://localhost:4000',
   mongoUrl: process.env.MONGO_URL || 'mongodb://127.0.0.1:27017/genius',
@@ -116,12 +116,12 @@ const env = {
   hst: {
     registrationNumber: process.env.HST_REGISTRATION_NUMBER || '',
   },
-  // Resend (https://resend.com) as an outgoing email provider. Settings →
-  // Email provider picks SMTP or Resend ('auto' = Resend when the key is set).
-  // RESEND_FROM falls back to SMTP_FROM.
+  // Resend (https://resend.com): Alarm Monitoring email only (services/mailer.js
+  // routes by module; Genius Appointments email is SMTP only). RESEND_FROM is
+  // required with the key and never falls back to SMTP_FROM.
   resend: {
     apiKey: process.env.RESEND_API_KEY || '',
-    from: process.env.RESEND_FROM || process.env.SMTP_FROM || '',
+    from: process.env.RESEND_FROM || '',
   },
   // Key for secrets stored encrypted in Mongo (alarm panel codes). Blank =
   // derived from JWT_SECRET; set it explicitly in production and back it up:

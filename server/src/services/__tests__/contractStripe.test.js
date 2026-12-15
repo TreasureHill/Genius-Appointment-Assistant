@@ -956,6 +956,49 @@ t('closing a signed contract that never set up payment: open Checkout expired, c
   assert.strictEqual(contractNow(c).status, 'canceled');
 });
 
+t('Resend not configured: a receipt is skipped without using up its attempts, waits, and goes out on the first reconcile after Resend is set up', async () => {
+  const mailer = require('../mailer');
+  const stubbed = emails.sendContractEmail;
+  const savedIs = mailer.isConfiguredFor;
+  let configured = false;
+  const c = makeContract({ billing: { status: 'active', subscriptionId: 'sub_rnc', customerId: 'cus_rnc' } });
+  const pay = {
+    _id: new mongoose.Types.ObjectId(),
+    contract: c._id,
+    stripeInvoiceId: 'in_rnc',
+    status: 'paid',
+    receiptEmail: { claimedAt: null, sentAt: null, error: '', attempts: 0 },
+    failureEmail: { claimedAt: null, sentAt: null, error: '', attempts: 0 },
+  };
+  db.payments.push(pay);
+  const late = [];
+  mailer.isConfiguredFor = (m) => (m === 'monitoring' ? configured : savedIs(m));
+  emails.sendContractEmail = async (a) => {
+    if (!configured) return { ok: false, skipped: 'resend_not_configured' };
+    late.push(String(a.contract._id));
+    return { ok: true, messageId: 'm-late' };
+  };
+  try {
+    for (let i = 0; i < 5; i += 1) {
+      assert.deepStrictEqual(await billing.sendReceiptForPayment(pay._id), { ok: false, skipped: 'resend_not_configured' });
+      assert.deepStrictEqual(
+        [pay.receiptEmail.attempts, pay.receiptEmail.claimedAt, pay.receiptEmail.sentAt, pay.receiptEmail.error],
+        [1, null, null, 'resend_not_configured'],
+        `try ${i + 1}: never counted past 1, claim released`
+      );
+    }
+    assert.strictEqual(await billing.retryPendingEmails(), 0, 'the reconciler waits while Resend is not configured');
+    configured = true;
+    assert.ok((await billing.retryPendingEmails()) >= 1);
+    assert.ok(pay.receiptEmail.sentAt instanceof Date, 'sent once Resend is set up');
+    assert.strictEqual(pay.receiptEmail.attempts, 2);
+    assert.ok(late.includes(String(c._id)));
+  } finally {
+    mailer.isConfiguredFor = savedIs;
+    emails.sendContractEmail = stubbed;
+  }
+});
+
 t('teardown', () => {
   restorers.forEach((r) => r());
   Object.assign(env.stripe, savedEnv);

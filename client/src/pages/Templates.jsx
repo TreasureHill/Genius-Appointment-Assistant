@@ -1,11 +1,16 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
 
 export default function Templates() {
   const [list, setList] = useState([]);
+  const [err, setErr] = useState('');
   useEffect(() => {
-    api.get('/api/templates').then(setList);
+    api
+      .get('/api/templates')
+      .then((r) => setList(Array.isArray(r) ? r : []))
+      .catch((e) => setErr(authErrorText(e, 'The templates could not be loaded.')));
   }, []);
 
   return (
@@ -16,6 +21,7 @@ export default function Templates() {
           + new
         </Link>
       </h1>
+      {err && <div className="card alert alert-err">{err}</div>}
 
       <div className="card" style={{ padding: 0 }}>
         <table>

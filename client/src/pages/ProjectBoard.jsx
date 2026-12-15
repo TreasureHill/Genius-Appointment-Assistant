@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
 import StatusBadge from '../components/StatusBadge.jsx';
 import MultiSelect from '../components/MultiSelect.jsx';
 import { useTimezone } from '../timezone.jsx';
 import { fmtDayLabel, fmtTime, tzAbbrev } from '../time';
 import { CONTRACT_STATUS_META } from '../components/contracts/bits.jsx';
 import { fmtDay } from '../components/contracts/fmt.js';
+import { useAuth } from '../auth.jsx';
+import { GuardedLink } from '../components/Access.jsx';
 
 const BOARD_PAGE_SIZES = [25, 50, 100, 200];
 
@@ -306,6 +309,8 @@ function AddLotModal({ projects, defaultProjectId, onClose, onCreated }) {
 
 export default function ProjectBoard() {
   const [searchParams, setSearchParams] = useSearchParams();
+  // Contract badges link into Alarm Monitoring: only with access to it.
+  const monitoring = useAuth().can('monitoring');
   const [projects, setProjects] = useState([]);
   const [selectedProjectIds, setSelectedProjectIds] = useState(
     () => new Set(parseIds(searchParams.get('project') || localStorage.getItem('board:project') || ''))
@@ -363,7 +368,7 @@ export default function ProjectBoard() {
           return arr.length ? new Set([arr[0]._id]) : new Set();
         });
       })
-      .catch((e) => setLoadError('Could not load projects: ' + e.message));
+      .catch((e) => setLoadError('Could not load projects: ' + authErrorText(e)));
     api
       .get('/api/settings')
       .then((s) => setMaxReminders(s?.schedule?.maxReminders ?? null))
@@ -391,7 +396,7 @@ export default function ProjectBoard() {
       })
       .catch((e) => {
         setLots([]);
-        setLoadError('Could not load lots: ' + e.message);
+        setLoadError('Could not load lots: ' + authErrorText(e));
       });
   }, [selectedIdsKey]);
 
@@ -776,7 +781,11 @@ export default function ProjectBoard() {
         <button onClick={() => setShowAdd(true)}>+ Add lot</button>
         <div className="muted" style={{ fontSize: 12 }}>
           Queued messages go out inside the send window — see when on the <Link to="/queue">Queue</Link>,
-          change the window in <Link to="/settings">Settings</Link>.
+          change the window in{' '}
+          <GuardedLink module="appointments" level="manager" to="/settings">
+            Settings
+          </GuardedLink>
+          .
         </div>
       </div>
 
@@ -851,7 +860,7 @@ export default function ProjectBoard() {
             className={`chip${filter.closed ? ' active' : ''}`}
             onClick={() => setFilter({ ...filter, closed: !filter.closed })}
             aria-pressed={filter.closed}
-            title="Only lots whose home has closed (alarm monitoring agreements)"
+            title={monitoring ? 'Only lots whose home has closed (alarm monitoring agreements)' : 'Only lots whose home has closed'}
           >
             Closed lots ({closedCount})
           </button>
@@ -1014,7 +1023,7 @@ export default function ProjectBoard() {
                             {lot.pendingMessages} queued
                           </Link>
                         )}
-                        {lot.contract && (
+                        {monitoring && lot.contract && (
                           <Link
                             to={`/contracts/${lot.contract._id}`}
                             className={`badge ${lot.contract.needsAttention ? 'err' : CONTRACT_STATUS_META[lot.contract.status]?.badge || 'pending'}`}

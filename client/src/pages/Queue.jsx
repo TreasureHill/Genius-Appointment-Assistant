@@ -1,6 +1,9 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { GuardedLink } from '../components/Access.jsx';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
+import { useAuth } from '../auth.jsx';
 import { useTimezone } from '../timezone.jsx';
 import { dateKey, fmtDateTime, fmtDayLabel, fmtTime, relativeTime, tzAbbrev } from '../time';
 
@@ -213,6 +216,8 @@ function QueueRow({ it, tz, selected, onToggle, open, onOpen, detail, onSendNow,
 
 export default function Queue() {
   const [searchParams, setSearchParams] = useSearchParams();
+  // Pausing all sending is a Genius Appointments manager action.
+  const canPause = useAuth().can('appointments', 'manager');
   const { timezone: ctxTz } = useTimezone();
   const [data, setData] = useState(null);
   const [err, setErr] = useState('');
@@ -239,7 +244,7 @@ export default function Queue() {
         setData(d);
         setErr('');
       } catch (e) {
-        if (!quiet) setErr(e.message);
+        if (!quiet) setErr(authErrorText(e, 'The queue could not be loaded.'));
       }
     },
     [project, type, lotFilter]
@@ -403,7 +408,7 @@ export default function Queue() {
     }
   }
 
-  if (err && !data) return <div className="error">{err}</div>;
+  if (err && !data) return <div className="card alert alert-err">{err}</div>;
   if (!data) return <div className="muted">Loading…</div>;
 
   const sched = data.schedule || {};
@@ -423,9 +428,11 @@ export default function Queue() {
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className={sched.senderPaused ? '' : 'secondary'} onClick={togglePause} disabled={busy}>
-            {sched.senderPaused ? '▶ Resume sending' : '❚❚ Pause sending'}
-          </button>
+          {canPause && (
+            <button className={sched.senderPaused ? '' : 'secondary'} onClick={togglePause} disabled={busy}>
+              {sched.senderPaused ? '▶ Resume sending' : '❚❚ Pause sending'}
+            </button>
+          )}
           <button className="secondary" onClick={replan} disabled={busy || counts.total === 0} title="Re-space everything queued from now using the current pacing and send windows">
             Re-plan queue
           </button>
@@ -461,9 +468,9 @@ export default function Queue() {
               <span>no days enabled</span>
             </>
           )}
-          <Link to="/settings" style={{ fontSize: 12 }}>
+          <GuardedLink module="appointments" level="manager" to="/settings" style={{ fontSize: 12 }} fallback={null}>
             edit
-          </Link>
+          </GuardedLink>
         </div>
         <div className="strip-item">
           <span className="strip-label">Reminders</span>
@@ -719,8 +726,11 @@ export default function Queue() {
         to each of its phones, sent together. Messages leave in the order above, {sched.pacing?.minSec}–{sched.pacing?.maxSec}{' '}
         seconds apart, only inside the send window ({tz}). New batches line up after whatever is already queued.{' '}
         <em>Send now</em> skips the window and pacing for one message. <em>Cancel</em> removes it for good (the lot's reminder
-        count is not reduced). Change the window, pacing or timezone in <Link to="/settings">Settings</Link> — the queue re-plans
-        itself when you save.
+        count is not reduced). Change the window, pacing or timezone in{' '}
+        <GuardedLink module="appointments" level="manager" to="/settings">
+          Settings
+        </GuardedLink>{' '}
+        — the queue re-plans itself when you save.
       </div>
     </div>
   );

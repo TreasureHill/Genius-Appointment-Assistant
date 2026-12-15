@@ -2,6 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const env = require('../config/env');
 const { contractError, sendError } = require('../services/contracts/errors');
+const { requireModule } = require('../middleware/auth');
 
 // Admin API extras for the monitoring product (design §4.7, S3), mounted at
 // /api/contracts BEFORE routes/contracts.js so these fixed paths never fall
@@ -12,7 +13,11 @@ const { contractError, sendError } = require('../services/contracts/errors');
 //   GET  /payments.csv?from&to&project         payments export
 //   GET  /webhooks?provider=&status=&limit=    WebhookEvent log (no payloads)
 //   POST /webhooks/:id/retry                   replay one failed / stale event
-// Sits behind the admin requireAuth wall (req.user). Errors go through
+// Sits behind the requireAuth wall (req.user) and the Alarm Monitoring guards
+// that index.js mounts in front of it (docs/users-modules-design.md §2):
+// monitoring staff for /clients and /clients.csv; monitoring managers for
+// /analytics, /payments.csv and /webhooks* (router.requireManagerPaths, see
+// "Access guard" at the end). Errors go through
 // services/contracts/errors.sendError like the main contracts router. Every
 // query value is validated here; nothing is forwarded to Mongo as-is.
 const router = express.Router();
@@ -264,7 +269,49 @@ router.post(
   })
 );
 
-router.helpers = { publicWebhookRow, oneOf, intParam, WEBHOOK_STATUSES, WEBHOOK_PROVIDERS, MAX_WEBHOOK_ROWS };
+// ---------------------------------------------------------------------------
+// Access guard (docs/users-modules-design.md §2)
+// ---------------------------------------------------------------------------
+//
+// Revenue analytics, the payments export and the webhook log (with its
+// retries) are a monitoring manager's; /clients and /clients.csv are staff
+// work. index.js mounts this guard on the SAME `/api/contracts` path as the
+// routers that answer there (app.use('/api/contracts', monitoringStaff,
+// router.requireManagerPaths)), so it sees exactly the path they match.
+// Never guard these paths with an exact-path layer of their own
+// (app.get('/api/contracts/analytics', …)): Express's prefix mount swallows
+// one extra slash, so /api/contracts//analytics reached this router as
+// /analytics while such a guard never matched it. The check is therefore as
+// wide as any spelling a router could match: the first non-empty path
+// segment, percent-decoded and lowercased (trailing, doubled or encoded
+// slashes and upper case included), for every method. The router itself
+// stays mountable on its own (contractAnalytics.test.js mounts it bare).
+
+const MANAGER_SEGMENTS = new Set(['analytics', 'payments.csv', 'webhooks']);
+
+/** Does this path (relative to /api/contracts) need a monitoring manager? Pure. */
+function isManagerPath(path) {
+  let p = String(path || '');
+  try {
+    p = decodeURIComponent(p);
+  } catch {
+    // A malformed escape: judge the raw path (no router decodes it either).
+  }
+  const first = p.toLowerCase().split('/').find((s) => s && s !== '.') || '';
+  return MANAGER_SEGMENTS.has(first);
+}
+
+const requireMonitoringManager = requireModule('monitoring', 'manager');
+
+// Manager paths need a monitoring manager; everything else passes through to
+// the next guard / router.
+function requireManagerPaths(req, res, next) {
+  if (!isManagerPath(req.path)) return next();
+  return requireMonitoringManager(req, res, next);
+}
+
+router.requireManagerPaths = requireManagerPaths;
+router.helpers = { publicWebhookRow, oneOf, intParam, isManagerPath, WEBHOOK_STATUSES, WEBHOOK_PROVIDERS, MAX_WEBHOOK_ROWS };
 router._deps = deps;
 
 module.exports = router;

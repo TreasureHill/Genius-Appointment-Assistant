@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
+import { useAuth } from '../auth.jsx';
+import { GuardedLink } from '../components/Access.jsx';
 import Tile from '../components/Tile.jsx';
 import MultiSelect from '../components/MultiSelect.jsx';
 import ContractsChart from '../components/contracts/ContractsChart.jsx';
@@ -80,6 +82,8 @@ export default function Contracts() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const { timezone: tz } = useTimezone();
+  // The global switches below change Alarm Monitoring settings: managers only.
+  const manager = useAuth().can('monitoring', 'manager');
   const [settings, setSettings] = useState(null);
   const [summary, setSummary] = useState(null);
   const [rows, setRows] = useState(null);
@@ -252,24 +256,28 @@ export default function Contracts() {
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button
-            type="button"
-            className={alarm.paymentRemindersEnabled === false ? '' : 'secondary'}
-            onClick={() => toggleGlobal('reminders', 'paymentRemindersEnabled')}
-            disabled={!!toggling}
-            title="Every contract's upcoming payment reminder (each contract can also turn its own off)"
-          >
-            Reminders: {alarm.paymentRemindersEnabled === false ? 'off' : 'on'}
-          </button>
-          <button
-            type="button"
-            className={alarm.autoSendInvoices === false ? '' : 'secondary'}
-            onClick={() => toggleGlobal('auto-invoices', 'autoSendInvoices')}
-            disabled={!!toggling}
-            title="Email a receipt after every payment"
-          >
-            Auto invoices: {alarm.autoSendInvoices === false ? 'off' : 'on'}
-          </button>
+          {manager && (
+            <>
+              <button
+                type="button"
+                className={alarm.paymentRemindersEnabled === false ? '' : 'secondary'}
+                onClick={() => toggleGlobal('reminders', 'paymentRemindersEnabled')}
+                disabled={!!toggling}
+                title="Every contract's upcoming payment reminder (each contract can also turn its own off)"
+              >
+                Reminders: {alarm.paymentRemindersEnabled === false ? 'off' : 'on'}
+              </button>
+              <button
+                type="button"
+                className={alarm.autoSendInvoices === false ? '' : 'secondary'}
+                onClick={() => toggleGlobal('auto-invoices', 'autoSendInvoices')}
+                disabled={!!toggling}
+                title="Email a receipt after every payment"
+              >
+                Auto invoices: {alarm.autoSendInvoices === false ? 'off' : 'on'}
+              </button>
+            </>
+          )}
           <button type="button" className="secondary" onClick={exportCsv} disabled={exporting} title="The table below with its filters, every page">
             {exporting ? 'Exporting…' : 'Export CSV'}
           </button>
@@ -288,7 +296,11 @@ export default function Contracts() {
             ))}
           </ul>
           <div style={{ marginTop: 4 }}>
-            <Link to="/contracts/settings?tab=integrations">Open monitoring settings</Link>
+            {manager ? (
+              <Link to="/contracts/settings?tab=integrations">Open Alarm Monitoring settings</Link>
+            ) : (
+              <span className="muted">An Alarm Monitoring manager can finish the set-up in Alarm Monitoring settings.</span>
+            )}
           </div>
         </div>
       )}
@@ -451,9 +463,9 @@ export default function Contracts() {
                     {r.project?.name || ''}
                   </div>
                   {r.lot?._id ? (
-                    <Link to={`/lots/${r.lot._id}`} onClick={(e) => e.stopPropagation()}>
+                    <GuardedLink module="appointments" to={`/lots/${r.lot._id}`} onClick={(e) => e.stopPropagation()}>
                       Lot {r.lot.lotNumber}
-                    </Link>
+                    </GuardedLink>
                   ) : (
                     '—'
                   )}
@@ -532,10 +544,12 @@ export default function Contracts() {
           </button>
         </div>
       )}
-      <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
-        Branding, package prices, reminders, templates and the Stripe / DocuSign connections are in{' '}
-        <Link to="/contracts/settings">Monitoring settings</Link>.
-      </div>
+      {manager && (
+        <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
+          Branding, package prices, reminders, templates, Resend and the Stripe / DocuSign connections are in{' '}
+          <Link to="/contracts/settings">Alarm Monitoring settings</Link>.
+        </div>
+      )}
 
       {newOpen && (
         <NewContractModal

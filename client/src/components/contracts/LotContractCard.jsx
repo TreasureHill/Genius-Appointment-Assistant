@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { GuardedLink } from '../Access.jsx';
 import { api } from '../../api';
 import { fmtDateTime } from '../../time';
 import Tile from '../Tile.jsx';
@@ -796,7 +797,11 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
                 Payment reminders before each charge
                 {g.paymentRemindersEnabled === false && (
                   <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
-                    (global reminders are off in <Link to="/contracts/settings?tab=reminders">Monitoring settings</Link>)
+                    (global reminders are off in{' '}
+                    <GuardedLink module="monitoring" level="manager" to="/contracts/settings?tab=reminders">
+                      Alarm Monitoring settings
+                    </GuardedLink>
+                    )
                   </span>
                 )}
               </label>
@@ -810,7 +815,11 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
                 Email a receipt after each payment
                 {g.autoSendInvoices === false && (
                   <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
-                    (automatic receipts are off in <Link to="/contracts/settings?tab=reminders">Monitoring settings</Link>)
+                    (automatic receipts are off in{' '}
+                    <GuardedLink module="monitoring" level="manager" to="/contracts/settings?tab=reminders">
+                      Alarm Monitoring settings
+                    </GuardedLink>
+                    )
                   </span>
                 )}
               </label>
