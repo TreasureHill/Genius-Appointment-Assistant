@@ -1,6 +1,7 @@
 // Formatting + small utilities for the admin contract screens (lot card,
 // Contracts page, contract detail, send dialog). Kept apart from bits.jsx so
 // the shared badge/label module stays small.
+import { SERVER_ERROR_TEXT } from '../../access.js';
 
 // Closing and signed dates are date-only values the server stores at 12:00
 // UTC, so they are formatted in UTC: the same calendar day in every zone.
@@ -210,6 +211,9 @@ export function errText(e) {
     forbidden: 'Your account does not have access to this.',
     password_change_required: 'Set your own password first.',
     resend_not_configured: 'Resend is not configured, so Alarm Monitoring emails are not being sent.',
+    // An unexpected failure: the server answers { error: 'server_error' }
+    // only (api.js already puts this sentence in err.message).
+    server_error: SERVER_ERROR_TEXT,
   };
   return known[code] || code || 'Something went wrong';
 }

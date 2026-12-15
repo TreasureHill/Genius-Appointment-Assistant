@@ -237,8 +237,11 @@ export default function MonitoringSettings() {
   else if (!settings && err) panel = <div className="error">{err}</div>;
   else if (tab === 'branding') panel = <BrandingForm alarm={alarm} onSaved={load} onDirty={dirtyFor.branding} />;
   else if (tab === 'packages') panel = <PackagesForm alarm={alarm} stripe={settings.stripe || {}} onSaved={load} onDirty={dirtyFor.packages} tz={tz} />;
-  else if (tab === 'reminders') panel = <RemindersForm alarm={alarm} onSaved={load} onDirty={dirtyFor.reminders} />;
-  else if (tab === 'install') panel = <InstallDefaultsForm alarm={alarm} onSaved={load} onDirty={dirtyFor.install} />;
+  else if (tab === 'reminders') {
+    // The email hours are in the shared business timezone (read-only here).
+    const zone = settings.timezone || (settings.schedule && settings.schedule.timezone) || tz;
+    panel = <RemindersForm alarm={alarm} onSaved={load} onDirty={dirtyFor.reminders} timezone={zone} timezoneSource={settings.schedule && settings.schedule.timezoneSource} />;
+  } else if (tab === 'install') panel = <InstallDefaultsForm alarm={alarm} onSaved={load} onDirty={dirtyFor.install} />;
   else if (tab === 'email') panel = <EmailProviderCard email={settings.email || {}} resend={settings.resend || {}} onSaved={load} tz={tz} />;
   else if (tab === 'email-templates' || tab === 'document-templates') {
     const kind = tab === 'email-templates' ? 'email' : 'pdf';
@@ -260,7 +263,7 @@ export default function MonitoringSettings() {
         <div>
           <h1 style={{ margin: 0 }}>Alarm Monitoring settings</h1>
           <div className="muted" style={{ fontSize: 13 }}>
-            Branding, packages and pricing, reminder cadence, installation defaults, email and document templates, Resend, Stripe and DocuSign, and the
+            Branding, packages and pricing, reminder cadence and email hours, installation defaults, email and document templates, Resend, Stripe and DocuSign, and the
             webhook log.{' '}
             <GuardedLink module="appointments" level="manager" to="/settings">
               Genius Appointments settings

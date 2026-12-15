@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { useAuth } from '../auth.jsx';
 import { api } from '../api';
 import { ContractStatusBadge, SignerBadge } from '../components/contracts/bits.jsx';
 import { ROLE_LABEL, errText } from '../components/contracts/fmt.js';
@@ -30,8 +29,6 @@ const POLLS = 12;
 export default function ContractSigningReturn() {
   const { id } = useParams();
   const [params] = useSearchParams();
-  // "Back to the lot" only for staff who can open lot pages (Genius Appointments).
-  const canAppointments = useAuth().can('appointments');
   const event = params.get('event') || '';
   const justSigned = event === 'signing_complete' ? params.get('recipientId') || '' : '';
   const [d, setD] = useState(null);
@@ -151,7 +148,7 @@ export default function ContractSigningReturn() {
         <Link to={`/contracts/${id}`} onClick={staffGo}>
           open the contract
         </Link>
-        {c && c.lot && c.lot._id && canAppointments ? (
+        {c && c.lot && c.lot._id ? (
           <>
             {' · '}
             <Link to={`/lots/${c.lot._id}`} onClick={staffGo}>

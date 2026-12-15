@@ -19,11 +19,14 @@ with two modules and separate email routing. Every track builds against this fil
   - Held, not lost (as built): while Resend is not configured, receipts and
     failed-payment emails (the `ContractPayment` claims), welcome emails
     (portal invites) and welcome packets (contracts activated within the last
-    7 days) are not counted as attempts and go out on the first reconciler /
-    tail-worker run after Resend is set; scheduled reminders go out when next
-    due. Cancellation emails, admin alerts and homeowner password resets are
-    not held. Staff actions answer 503 `not_configured` (Send pay link still
-    creates the links and says they were not emailed).
+    7 days; an older one is sent with *Send to homeowner* on the contract
+    page) are not counted as attempts and go out on the first reconciler /
+    tail-worker run after Resend is set (both run about 45 s after the
+    restart that loads the new `.env`); scheduled reminders go out when next
+    due, inside the email hours below. Cancellation emails, admin alerts and
+    homeowner password resets are not held. Staff actions answer 503
+    `not_configured` (Send pay link still creates the links and says they
+    were not emailed).
   - `Setting.email.provider` (auto/smtp/resend) is deprecated and ignored;
     `PATCH /api/settings/email-provider` is removed (404).
   - Contract admin alerts go to `alarm.contractsCcEmail` (the *Internal copy*
@@ -35,16 +38,21 @@ with two modules and separate email routing. Every track builds against this fil
     `Setting.schedule.sendWindows`, in the shared timezone), edited in Alarm
     Monitoring → Settings → Reminders & emails → Email hours. Emails triggered
     by an action or event go out immediately. On upgrade the windows are
-    copied once from the Genius Appointments send windows; after that the two
-    are independent and the Genius Appointments windows never gate Alarm
-    Monitoring email.
+    copied once from the Genius Appointments send windows (a week with every
+    day off is stored as 09:00–18:00 every day, the fallback hours the
+    reminders used then); after that the two are independent and the Genius
+    Appointments windows never gate Alarm Monitoring email. The copy
+    (`seedBoot.migrateAlarmSendWindows`) runs first at boot, and first in
+    `npm run reconcile:calendly` (the one script that saves the settings),
+    since a Mongoose save would store the default hours instead.
 - **Two modules**: `appointments` (Genius Appointments) and `monitoring`
   (Alarm Monitoring). Navigation, pages, API guards and settings are split by
   module.
 - **Users and roles**: role `admin` (everything, both modules as manager, Users
   page, system actions) or `member` with per-module access
   `none | staff | manager`. Staff do the daily work of a module; managers also
-  change that module's settings (and, in Alarm Monitoring, see Revenue).
+  change that module's settings (and, in Alarm Monitoring, see Revenue, the
+  payments CSV and the webhook log, and edit the contract templates).
 - **No staff emails.** Admins create users with a temporary password and the
   user must change it at first login. Admins reset passwords the same way. This
   keeps staff-account email out of both mail routes. Admins also edit names,
@@ -59,7 +67,7 @@ with two modules and separate email routing. Every track builds against this fil
 | Users | `/api/users/*` | admin |
 | System | `/api/admin/*` (wipe) | admin |
 | Appointments pages | `/api/templates`, `/api/sheets`, `/api/messages`, `/api/calls`, `/api/queue`, `/api/activity`, `/api/calendly`, `/api/reports`, `/api/reviews` | appointments ≥ staff |
-| Projects, lots (read) | `GET /api/projects*`, `GET /api/lots*` | appointments ≥ staff **or** monitoring ≥ staff (monitoring reads them to start contracts and to filter by project); answers trimmed per module (below) |
+| Projects, lots (read) | `GET /api/projects*`, `GET /api/lots*` | appointments ≥ staff **or** monitoring ≥ staff (monitoring reads them to start contracts, to filter by project and for the read-only Board and lot pages, §5); answers trimmed per module (below) |
 | Projects, lots (write) | non-GET `/api/projects*`, `/api/lots*` | appointments ≥ staff, except `POST /api/lots/:id/closing` (mark closed, change the closing date, reopen): appointments ≥ staff **or** monitoring ≥ staff, since the Mark closed control sits in the lot page's Alarm monitoring card (a monitoring-only caller gets the trimmed lot back; the reopen rule and its per-module 409 message are unchanged). Decided on the `/api/lots` mount (`index.js`, `lotsAccess`) on the path the lots router sees: POST and `/<one segment>/closing`, any case, one optional trailing slash; every other lot write stays appointments only |
 | Call recording | `GET /api/lots/:id/recording` | appointments ≥ staff |
 | Dashboard | `GET /api/dashboard` | any module; response filtered (no `alarm` block or Stripe / DocuSign health without monitoring; no appointment numbers without appointments) |
@@ -168,10 +176,14 @@ POST /change-password (authenticate) { currentPassword, newPassword } → profil
 ```
 
 As built: login tries the username first, then the email when the input
-contains `@`. `/login` and `/change-password` each allow 20 requests per 15
-minutes per IP (`express-rate-limit`; the IP is the client's because only
-loopback / private proxies are trusted for `X-Forwarded-For`). The new
-password must also differ from the current one (400 `weak_password`).
+contains `@`. `/login` allows 20 failed sign-ins per 15 minutes per IP
+(`skipSuccessfulRequests`: a successful sign-in is not counted, so a shared
+office IP is not locked out) and `/change-password` 20 requests per 15
+minutes per IP (`express-rate-limit`, 429 once over; the IP is the client's
+because only loopback / private proxies are trusted for `X-Forwarded-For`).
+A login without both fields answers 400 `username_and_password_required`.
+The new password must also differ from the current one (400
+`weak_password`).
 
 `/api/users` (requireAdmin):
 
@@ -184,7 +196,9 @@ POST   /:id/reset-password   { password } → profile (mustChangePassword: true,
 
 Rules: 409 `invalid_state` when the change would leave no active admin, when an
 admin deactivates or demotes themself, or on a duplicate username/email.
-Every change bumps `tokenVersion` when role, modules or active change, and calls `invalidateUser`.
+A change of role, active or (for a member) modules bumps `tokenVersion` (an
+admin's stored modules have no effect, so changing them does not). Every
+change calls `invalidateUser`.
 
 As built: `POST /` answers 201; create / update validation failures are 400
 `validation_failed { field, message, problems }`, a weak reset password 400
@@ -223,8 +237,12 @@ body may not carry a password (use reset-password).
     Genius Appointments owner email.
   - `sendWindows`: the Alarm Monitoring email hours (§1), same shape as
     `schedule.sendWindows`; written with `PATCH /api/settings/alarm
-    { sendWindows }` (monitoring manager), refused unless at least one day
-    stays on.
+    { sendWindows }` (monitoring manager): any days and fields, merged over
+    the stored week, and the merged week is checked: every enabled day needs
+    a valid 'HH:MM' start before its end (a stored time that is not 'HH:MM',
+    e.g. a blank or '9:00' one copied from the appointment send windows, is
+    reported on `sendWindows.<day>.start` / `.end` like one sent; a day that
+    stays off may keep any times), and at least one day stays on.
 - `/test/resend { to? }` checks the key and the domain (503 `not_configured`,
   400 `provider_check_failed`) and, with `to`, sends a test through Resend;
   `/test/smtp` goes through `verifyFor('appointments')` only.
@@ -265,10 +283,12 @@ As built:
   `Setting.alarm.sendWindows` in the shared timezone, never
   `Setting.schedule.sendWindows`.
 - `resend_not_configured` never burns a retry budget: the `ContractPayment`
-  email claims release without counting the attempt (attempts stay ≥ 1 so
-  `billing.retryPendingEmails` picks them up), the welcome-packet attempt is
-  given back, invite failures are not counted, and `retryPendingEmails` and
-  the tail worker's email steps do not run until Resend is configured.
+  email claims are released with the attempt count they had before (error
+  `resend_not_configured`, which `billing.retryPendingEmails` picks up
+  besides failed sends, so a held email still gets all 3 real tries), the
+  welcome-packet attempt is given back, invite failures are not counted, and
+  `retryPendingEmails` and the tail worker's email steps do not run until
+  Resend is configured.
 
 ## 5. Client contracts
 
@@ -297,6 +317,14 @@ As built:
   choice. MonitoringNav hides Revenue and Settings for monitoring staff.
 - Dashboard hides alarm tiles without monitoring access; Lot detail hides the
   alarm card; Board hides contract badges.
+- Board and lot pages (`/board`, `/lots/:id`, as built): open with either
+  module (`access.js` `LOT_PAGE_MODULES`; in the sidebar they belong to
+  Genius Appointments, so a monitoring-only user keeps the Alarm Monitoring
+  menu there). Without appointments access both are read-only (the Board
+  says so; the lot page shows a read-only *Lot details* card instead of the
+  appointment cards), apart from the Alarm monitoring card (Mark closed,
+  Change date, Reopen lot, the contract). Monitoring-only users reach them
+  from Contracts, Clients, a contract page or the New contract dialog.
 - Staff-visible differences (as built): Genius Appointments staff get no
   Settings item, no Pause sending on the Queue and no Sync now on Calendly
   events; Alarm Monitoring staff get no Revenue or Settings (menu and
@@ -344,12 +372,16 @@ Recorded as built; the sections above carry the details.
   call recording needs appointments access (§2).
 - Message history, Queue sent counts, Dashboard counts and lists, and
   Activity hide contract emails without monitoring access (§2).
-- Lot closing stays a Genius Appointments write (no monitoring exception);
-  in the app it takes both modules (§2).
+- Lot closing (`POST /api/lots/:id/closing`: mark closed, change the date,
+  reopen) is open to Alarm Monitoring staff too, decided on the `/api/lots`
+  mount; every other lot write stays Genius Appointments only (§2). The
+  Board and lot pages open for them too, read-only but for the Alarm
+  monitoring card (§5).
 - Unexpected errors answer `{ error: 'server_error' }` (details in the
   `[api error]` log lines); `X-Forwarded-For` is trusted only from loopback
   and private-network proxies (`trust proxy 'loopback, linklocal,
   uniquelocal'`).
-- Login and change-password are rate-limited (20 per 15 minutes per IP);
-  passwords are 10–200 characters (§4.1, §4.3).
+- Login is rate-limited to 20 failed sign-ins per 15 minutes per IP and
+  change-password to 20 requests per 15 minutes per IP; passwords are
+  10–200 characters (§4.1, §4.3).
 - The Account page does not edit the name; admins do (§5).

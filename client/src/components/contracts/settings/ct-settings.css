@@ -907,3 +907,139 @@
 .cts-modal .ct-actions {
   margin-top: 14px;
 }
+
+/* ---- Email hours (RemindersForm → EmailHoursEditor) ------------------------ */
+/* The .schedule-* rows of the appointment send windows (styles.css), plus the
+   error under a row and, in a narrow card (phones, the tab rail beside a
+   small window), a stacked row: day and summary, then the two times. */
+.cts-hours {
+  container: cts-hours / inline-size;
+}
+.cts-hours .schedule-row {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+/* Wide enough for "09:00 AM" and the picker icon (110px cuts AM/PM off). */
+.cts-hours .schedule-row input[type="time"] {
+  width: 132px;
+}
+.cts-hours .schedule-row.has-error {
+  border-color: var(--danger);
+}
+.cts-hours input[type="time"][aria-invalid="true"],
+.cts-hours input[type="checkbox"][aria-invalid="true"] {
+  border-color: var(--danger);
+  outline-color: var(--danger);
+}
+.cts-hours-error {
+  flex: 1 0 100%;
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.cts-hours-week-error {
+  margin-top: 8px;
+  color: var(--danger);
+  font-size: 13px;
+  font-weight: 500;
+}
+@container cts-hours (max-width: 600px) {
+  .cts-hours .schedule-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    column-gap: 6px;
+    row-gap: 6px;
+    padding: 9px 10px;
+  }
+  .cts-hours .schedule-day {
+    grid-column: 1 / 3;
+    grid-row: 1;
+    width: auto;
+  }
+  .cts-hours .schedule-summary {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
+    margin-left: 0;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .cts-hours .cts-hours-start {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .cts-hours .cts-hours-to {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .cts-hours .cts-hours-end {
+    grid-column: 3;
+    grid-row: 2;
+  }
+  .cts-hours .schedule-row input[type="time"] {
+    width: 100%;
+    min-width: 0;
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+  .cts-hours .cts-hours-error {
+    grid-column: 1 / -1;
+    grid-row: 3;
+  }
+}
+/* A very narrow card (a 320px phone): too tight for two times side by side
+   with their AM/PM, so each gets its own line; the summary under the day
+   still reads "9:00 AM – 9:00 PM". */
+@container cts-hours (max-width: 270px) {
+  .cts-hours .schedule-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cts-hours .schedule-day,
+  .cts-hours .schedule-summary,
+  .cts-hours .cts-hours-start,
+  .cts-hours .cts-hours-end,
+  .cts-hours .cts-hours-error {
+    grid-column: 1;
+  }
+  .cts-hours .schedule-summary {
+    grid-row: 2;
+    justify-self: start;
+    text-align: left;
+  }
+  .cts-hours .cts-hours-start {
+    grid-row: 3;
+  }
+  .cts-hours .cts-hours-to {
+    display: none;
+  }
+  .cts-hours .cts-hours-end {
+    grid-row: 4;
+  }
+  .cts-hours .cts-hours-error {
+    grid-row: 5;
+  }
+}
+
+/* Where internal alerts go (under the contracts inbox field). */
+.cts-alert-target strong {
+  color: var(--text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.cts-alert-target.is-warn {
+  color: var(--warn);
+  font-weight: 500;
+}
+
+/* A form shown read-only (no save rights): <fieldset disabled> around it. */
+.cts-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.cts-fieldset:disabled .cts-switch {
+  cursor: not-allowed;
+  opacity: 0.6;
+}

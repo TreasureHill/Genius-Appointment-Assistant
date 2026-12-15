@@ -532,7 +532,7 @@ t('through the real mailer: SMTP configured + Resend unset → skipped, SMTP nev
     resend._deps.request = savedRequest;
   }
 });
-t('RESEND_API_KEY set but RESEND_FROM blank (config/env.js stands SMTP_FROM in): skipped, never posted to Resend as the appointments mailbox', async () => {
+t('RESEND_API_KEY set but RESEND_FROM blank, env.resend.from built the old way (SMTP_FROM standing in): skipped, never posted to Resend as the appointments mailbox', async () => {
   const mailer = require('../mailer');
   const resend = require('../resend');
   const mailbox = 'Mariyam Amir - Treasure Hill <mariyama@treasurehill.test>';

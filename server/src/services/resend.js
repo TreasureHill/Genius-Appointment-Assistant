@@ -18,11 +18,14 @@ const env = require('../config/env');
 // transport (no network).
 //
 // The sender is RESEND_FROM and nothing else (senderAddress / isConfigured,
-// which mailer.js routes on). config/env.js still fills a blank RESEND_FROM
-// with SMTP_FROM, a leftover of the old provider switch; that address is the
-// Genius Appointments mailbox, so it is ignored here: a blank RESEND_FROM
-// means Resend is not configured, whatever SMTP_FROM holds, and Alarm
-// Monitoring never sends as (or shows) the appointments mailbox.
+// which mailer.js routes on): config/env.js reads env.resend.from from
+// RESEND_FROM only (before the modules were split it filled a blank
+// RESEND_FROM with SMTP_FROM, the Genius Appointments mailbox). A blank
+// RESEND_FROM means Resend is not configured, whatever SMTP_FROM holds, and
+// Alarm Monitoring never sends as (or shows) the appointments mailbox; as a
+// second line of defence, isSmtpFallback also ignores an env.resend.from that
+// equals SMTP_FROM while RESEND_FROM itself is blank (an env object built the
+// old way).
 //
 // Owner: S3 (tests: contractResend.test.js).
 
@@ -177,9 +180,10 @@ function summarizeDomains(domains, from) {
 // Configuration: RESEND_API_KEY + RESEND_FROM (read at call time)
 // ---------------------------------------------------------------------------
 
-// Is env.resend.from only config/env.js's SMTP_FROM stand-in for a blank
-// RESEND_FROM? (See the header.) An explicit RESEND_FROM always counts, even
-// when it names the same mailbox as SMTP_FROM.
+// Is env.resend.from SMTP_FROM standing in for a blank RESEND_FROM, the way
+// config/env.js used to build it? config/env.js no longer does, so this only
+// guards an env object built the old way (see the header). An explicit
+// RESEND_FROM always counts, even when it names the same mailbox as SMTP_FROM.
 function isSmtpFallback() {
   if (String(process.env.RESEND_FROM || '').trim()) return false;
   const smtpFrom = String(process.env.SMTP_FROM || '').trim();

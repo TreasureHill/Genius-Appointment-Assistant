@@ -376,7 +376,7 @@ t('Sunday off by default: a Setting with no hours stored uses the schema default
   doc.alarm.sendWindows.sunday.enabled = true;
   assert.strictEqual(withinMonitoringHours(doc, D('2026-06-14T16:23:00Z')), true, 'the monitoring manager opening Sunday opens it');
 });
-t('documented fallback: every day off (only a value copied at the upgrade can be; PATCH refuses it) or no hours at all → schedule.isWithinReminderHours’ 9:00–18:00 every day', () => {
+t('documented fallback: every day off (never stored by the app: PATCH refuses it, and the upgrade copy stores these very hours instead) or no hours at all → schedule.isWithinReminderHours’ 9:00–18:00 every day', () => {
   const Setting = require('../../models/Setting');
   const allOff = week(() => ({ enabled: false, start: '08:00', end: '17:00' }));
   const doc = new Setting({ schedule: { timezone: TZ }, alarm: { sendWindows: allOff } });

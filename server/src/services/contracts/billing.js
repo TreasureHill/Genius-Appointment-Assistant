@@ -399,7 +399,7 @@ async function alertTaxChanged(c, { from, to }) {
       title: `${c.number}: payment blocked, the tax rate changed since signing`,
       lines: [
         `The homeowner tried to set up payment, but ${line}.`,
-        'Stripe cannot charge a tax rate the signed agreement does not state. Either regenerate and re-sign the agreement at the new rate, or restore the previous rate under Monitoring → Settings → Packages & pricing.',
+        'Stripe cannot charge a tax rate the signed agreement does not state. Either regenerate and re-sign the agreement at the new rate, or restore the previous rate under Alarm Monitoring → Settings → Packages & pricing.',
       ],
     });
   } catch (err) {
@@ -1124,9 +1124,10 @@ async function recomputeBillingAggregates(contractId) {
 // skipped ('disabled' / 'no_recipient') keeps its claim with error
 // 'skipped:<reason>' and is final — only force (admin button) re-sends it.
 // 'resend_not_configured' (Alarm Monitoring email goes through Resend only)
-// is not a failed try: the claim is released WITHOUT counting the attempt,
-// keeping attempts ≥ 1 so retryPendingEmails sends it once Resend is set up
-// (MAX_EMAIL_ATTEMPTS stays for real failures).
+// is not a failed try: the claim is released with the attempt count it had
+// before this claim and error 'resend_not_configured', which retryPendingEmails
+// also picks up once Resend is set up; the email still gets all
+// MAX_EMAIL_ATTEMPTS real tries.
 async function sendWithClaim(paymentId, field, kind, { force = false, actor = 'system', user = '', data }) {
   const now = new Date();
   const stale = new Date(now.getTime() - EMAIL_CLAIM_STALE_MS);
@@ -1169,10 +1170,11 @@ async function sendWithClaim(paymentId, field, kind, { force = false, actor = 's
   } else if (r.skipped === 'disabled' || r.skipped === 'no_recipient') {
     await ContractPayment.updateOne({ _id: paymentId }, { $set: { [f('error')]: `skipped:${r.skipped}` } });
   } else if (r.skipped === 'resend_not_configured') {
+    // `claimed` holds the count after this claim's $inc.
     const before = Math.max(0, Number((claimed[field] || {}).attempts || 1) - 1);
     await ContractPayment.updateOne(
       { _id: paymentId },
-      { $set: { [f('claimedAt')]: null, [f('error')]: 'resend_not_configured', [f('attempts')]: Math.max(1, before) } }
+      { $set: { [f('claimedAt')]: null, [f('error')]: 'resend_not_configured', [f('attempts')]: before } }
     );
   } else {
     await ContractPayment.updateOne(
@@ -1212,16 +1214,22 @@ async function sendFailureForPayment(paymentId, { force = false, actor = 'system
 }
 
 // Reconciler: email claims that failed (or crashed) and still have attempts
-// left. Nothing to do while Resend is not configured: those rows wait, their
-// attempts uncounted (sendWithClaim), and go out on the first run after.
+// left, and those held while Resend was not configured (error
+// 'resend_not_configured', attempts uncounted by sendWithClaim). A row no
+// send was ever tried for (attempts 0, no error: an older invoice the
+// reconciler brought in) is never picked up. Nothing to do while Resend is
+// not configured: the held rows wait and go out on the first run after.
 async function retryPendingEmails({ limit = 50, now = new Date(), actor = 'stripe_reconciler' } = {}) {
   if (!mailer().isConfiguredFor('monitoring')) return 0;
   const stale = new Date(now.getTime() - EMAIL_CLAIM_STALE_MS);
   const pending = (field, status) => ({
     status,
     [`${field}.sentAt`]: null,
-    [`${field}.attempts`]: { $gt: 0, $lt: MAX_EMAIL_ATTEMPTS },
-    $or: [{ [`${field}.claimedAt`]: null }, { [`${field}.claimedAt`]: { $lt: stale }, [`${field}.error`]: { $in: ['', null] } }],
+    [`${field}.attempts`]: { $lt: MAX_EMAIL_ATTEMPTS },
+    $and: [
+      { $or: [{ [`${field}.attempts`]: { $gt: 0 } }, { [`${field}.error`]: 'resend_not_configured' }] },
+      { $or: [{ [`${field}.claimedAt`]: null }, { [`${field}.claimedAt`]: { $lt: stale }, [`${field}.error`]: { $in: ['', null] } }] },
+    ],
   });
   let retried = 0;
   const receipts = await ContractPayment.find(pending('receiptEmail', 'paid')).select('_id').limit(limit).lean();

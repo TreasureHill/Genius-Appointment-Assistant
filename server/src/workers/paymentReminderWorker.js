@@ -11,13 +11,15 @@ const schedule = require('../services/contracts/schedule');
 // (Setting.schedule.sendWindows, an appointments manager's setting) never
 // gate these emails: the two modules' settings are separate
 // (docs/users-modules-design.md §1); existing installs started from a copy of
-// them (seedBoot.migrateAlarmSendWindows). With every day off (only a copied
-// value can be: PATCH /api/settings/alarm refuses it) the hours fall back to
-// 9:00–18:00 every day (schedule.isWithinReminderHours) rather than holding
-// these emails for good. Only the scheduled emails below wait for the hours;
-// emails a person or an event triggers (signing invites, pay links, receipts,
+// them (seedBoot.migrateAlarmSendWindows). With every day off (the app never
+// stores that: PATCH /api/settings/alarm refuses it, and the copy of such a
+// week stores 09:00–18:00 every day instead; only a value written outside
+// the app can be) the hours fall back to 9:00–18:00 every day
+// (schedule.isWithinReminderHours) rather than holding these emails for
+// good. Only the scheduled emails below wait for the hours;
+// emails a person or an event triggers (portal invites, pay links, receipts,
 // welcome packets, admin alerts) are sent at once by their own code.
-// Every knob lives in Setting.alarm (Monitoring → Settings → Reminders):
+// Every knob lives in Setting.alarm (Alarm Monitoring → Settings → Reminders & emails):
 //  - "upcoming payment" reminder reminderDaysBefore days before
 //    billing.currentPeriodEnd for ACTIVE contracts (schedule.isReminderDue),
 //    claimed per period on reminders.lastRemindedPeriodEnd; claim reverted

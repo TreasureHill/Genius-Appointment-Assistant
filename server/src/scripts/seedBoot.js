@@ -6,6 +6,7 @@ const Setting = require('../models/Setting');
 const Rep = require('../models/Rep');
 const env = require('../config/env');
 const { resolveScheduleTimezone } = require('../services/sendWindow');
+const { REMINDER_FALLBACK_HOURS } = require('../services/contracts/schedule');
 const { replanPendingOutbox } = require('../services/outboxPlanner');
 const { rerenderPending } = require('../services/enqueue');
 const { geniusAppointmentHtml, isLegacyGeniusEmail, extractCalendlyUrl } = require('../services/emailPresets');
@@ -261,7 +262,7 @@ async function migrateAlarmDefaults() {
     result.accountCounterArmed = (r && r.modifiedCount) > 0;
     if (result.accountCounterArmed) {
       console.log(
-        `[migration] armed the monitoring account counter at ${ACCOUNT_COUNTER_DEFAULTS['alarm.accountSeq']} (next number ${firstAccountNumber()}); change it in Contracts → Settings → Installation defaults before the first agreement completes`
+        `[migration] armed the monitoring account counter at ${ACCOUNT_COUNTER_DEFAULTS['alarm.accountSeq']} (next number ${firstAccountNumber()}); change it in Alarm Monitoring → Settings → Installation defaults before the first agreement completes`
       );
     }
   } catch (err) {
@@ -276,27 +277,35 @@ async function migrateAlarmDefaults() {
 // (schedule.sendWindows), so every stored Setting document whose RAW data has
 // no alarm.sendWindows gets a copy of its own stored schedule.sendWindows
 // (all seven days; a missing day or field takes the default) and keeps
-// exactly the hours it has today. A document with no send windows stored is
-// left alone: the schema defaults, the same as the appointment defaults it
-// was using, apply. Raw collection only; the write re-checks that nothing is
-// stored (a stored alarm.sendWindows is never overwritten), so a re-run
-// writes nothing. index.js runs this before anything can save the singleton:
-// any Mongoose save of it stores the schema defaults of every missing path,
-// alarm.sendWindows included, and the copy would never happen. Runs on every
-// boot; a failure is logged and never blocks startup.
+// exactly the hours it has today. A week with no day on is the one
+// exception: the worker did not stop then, it fell back to 09:00–18:00 every
+// day (schedule.isWithinReminderHours), so that is what is stored, as seven
+// days on (REMINDER_FALLBACK_HOURS): the settings page shows what is sent and
+// the week passes the PATCH /settings/alarm rules. A document with no send
+// windows stored is left alone: the schema defaults, the same as the
+// appointment defaults it was using, apply. Raw collection only; the write
+// re-checks that nothing is stored (a stored alarm.sendWindows is never
+// overwritten), so a re-run writes nothing. index.js (and
+// scripts/reconcileCalendly.js) run this before anything can save the
+// singleton: any Mongoose save of it stores the schema defaults of every
+// missing path, alarm.sendWindows included, and the copy would never happen.
+// Runs on every boot; a failure is logged and never blocks startup.
 const ALARM_SEND_WINDOWS_MISSING = Object.freeze({ 'alarm.sendWindows': { $exists: false } });
 
 /**
  * The email hours to store for one raw Setting document (pure): its
- * schedule.sendWindows as the full seven days, or null when it has none
- * stored (nothing to copy).
+ * schedule.sendWindows as the full seven days (with no day on: every day
+ * REMINDER_FALLBACK_HOURS, the hours the worker used), or null when it has
+ * none stored (nothing to copy).
  * @param {object} raw a raw Setting document
  * @returns {object|null}
  */
 function alarmSendWindowsCopy(raw) {
   const stored = raw && raw.schedule ? raw.schedule.sendWindows : undefined;
   if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return null;
-  return Setting.fullSendWindows(stored);
+  const copy = Setting.fullSendWindows(stored);
+  if (Setting.SEND_WINDOW_DAYS.some((day) => copy[day].enabled)) return copy;
+  return Object.fromEntries(Setting.SEND_WINDOW_DAYS.map((day) => [day, { enabled: true, ...REMINDER_FALLBACK_HOURS }]));
 }
 
 /**

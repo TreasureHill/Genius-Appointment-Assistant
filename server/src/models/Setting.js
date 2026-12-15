@@ -223,13 +223,14 @@ const SettingSchema = new mongoose.Schema(
       // shared one). Same shape and defaults as schedule.sendWindows, but its
       // own setting: Genius Appointments never reads it and the appointment
       // send windows never gate these emails. Emails a person or an event
-      // triggers (signing invites, pay links, receipts, welcome packets,
+      // triggers (portal invites, pay links, receipts, welcome packets,
       // admin alerts) are never held. Editable by a monitoring manager
       // (PATCH /api/settings/alarm, which refuses all days off); a stored
       // value with every day off still sends 9:00–18:00 every day
       // (schedule.isWithinReminderHours). Existing installs start from a copy
       // of their appointment send windows (seedBoot.migrateAlarmSendWindows),
-      // the hours these emails had before the modules were split.
+      // the hours these emails had before the modules were split (a week with
+      // every day off is stored as that 09:00–18:00 fallback, every day on).
       sendWindows: sendWindowsDefinition(),
       // Reminder cadence (payment reminder worker).
       failedPaymentReminderDays: { type: [Number], default: [1, 3, 7] },

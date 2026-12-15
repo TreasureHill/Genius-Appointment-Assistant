@@ -1,3 +1,5 @@
+import { SERVER_ERROR_TEXT } from './access.js';
+
 // Session problems seen on any staff API call are reported to the
 // AuthProvider (auth.jsx): a 401 means the session ended (signed out
 // elsewhere, deactivated, password reset, access changed), a 403
@@ -73,10 +75,15 @@ async function request(method, url, body, opts = {}) {
       } catch {}
     }
     reportAuthProblem(url, res.status, data, startedAt);
+    // An unexpected server failure ({ error: 'server_error' }, no message):
+    // err.message is the sentence, so pages that print it never show the
+    // code; err.data.error still says server_error.
+    if (data && data.error === 'server_error' && !data.message) msg = SERVER_ERROR_TEXT;
     const err = new Error(msg);
     err.status = res.status;
     // The full JSON error body, for extras such as a DocuSign consentUrl or
-    // Stripe catalog `problems`; err.message stays the short error code.
+    // Stripe catalog `problems`; err.message stays the short error code
+    // (except for server_error, above).
     err.data = data;
     throw err;
   }

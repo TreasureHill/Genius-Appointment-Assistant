@@ -473,10 +473,11 @@ t('verifyFor checks the moduleâ€™s own provider only and never throws', async ()
   assert.deepStrictEqual(await mailer.verifyFor('nope'), { ok: false, message: 'Unknown email module "nope" (expected appointments or monitoring)', provider: '' });
   restoreMailer();
 });
-group('RESEND_FROM only: config/env.js still stands SMTP_FROM in for a blank RESEND_FROM, and it never counts');
+group('RESEND_FROM only: config/env.js reads RESEND_FROM alone, and SMTP_FROM standing in for it (an env built the old way) never counts');
 const APPT_MAILBOX = 'Mariyam Amir - Treasure Hill <mariyama@treasurehill.test>';
-// The server as booted with SMTP_FROM set and RESEND_FROM blank: env.resend.from
-// is SMTP_FROM, exactly what config/env.js builds from that .env. Returns a
+// SMTP_FROM set, RESEND_FROM blank, and env.resend.from = SMTP_FROM: what
+// config/env.js built from that .env before the modules were split (it now
+// leaves env.resend.from blank: see the fresh-process tests below). Returns a
 // function that puts process.env back.
 function bootWithoutResendFrom({ key = KEY } = {}) {
   const saved = { RESEND_FROM: process.env.RESEND_FROM, SMTP_FROM: process.env.SMTP_FROM };
@@ -562,6 +563,24 @@ t('the real config/env.js in a fresh process: SMTP_FROM set, RESEND_FROM blank â
   }
   const set = run({ RESEND_API_KEY: 're_child_SECRET', RESEND_FROM: 'Apex Surveillance <no-reply@apex.test>' });
   assert.deepStrictEqual([set.monitoring.configured, set.monitoring.from, set.monitoring.fromName], [true, 'Apex Surveillance <no-reply@apex.test>', 'Apex Surveillance']);
+});
+t('config/env.js itself (fresh process) reads RESEND_FROM only: with it blank, env.resend.from stays blank whatever SMTP_FROM holds, so the SMTP_FROM guard in resend.js has nothing to undo', () => {
+  const { execFileSync } = require('child_process');
+  const path = require('path');
+  const script = [
+    `const env = require(${JSON.stringify(path.join(__dirname, '..', '..', 'config', 'env'))});`,
+    'process.stdout.write(JSON.stringify({ from: env.resend.from, configured: env.resend.configured, smtpFrom: env.smtp.from }));',
+  ].join('\n');
+  // vars: a value of undefined removes that variable from the child's environment.
+  const run = (vars) => {
+    const childEnv = { ...process.env, NODE_ENV: 'test', SMTP_HOST: 'smtp.treasurehill.test', SMTP_FROM: APPT_MAILBOX, RESEND_API_KEY: 're_child_SECRET', ...vars };
+    for (const [k, v] of Object.entries(vars)) if (v === undefined) delete childEnv[k];
+    return JSON.parse(execFileSync(process.execPath, ['-e', script], { env: childEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+  };
+  for (const vars of [{ RESEND_FROM: '' }, { RESEND_FROM: undefined }]) {
+    assert.deepStrictEqual(run(vars), { from: '', configured: false, smtpFrom: APPT_MAILBOX }, `RESEND_FROM ${vars.RESEND_FROM === undefined ? 'unset' : 'blank'}`);
+  }
+  assert.deepStrictEqual(run({ RESEND_FROM: 'Apex Surveillance <no-reply@apex.test>' }), { from: 'Apex Surveillance <no-reply@apex.test>', configured: true, smtpFrom: APPT_MAILBOX });
 });
 t('restore env and the mailer seams', () => {
   restore();

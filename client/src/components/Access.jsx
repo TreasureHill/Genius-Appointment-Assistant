@@ -5,6 +5,7 @@ import './access.css';
 
 // Route guards and the friendly pages behind them (design §5 "Guards"):
 //   <RequireAccess module="monitoring" level="manager">…</RequireAccess>
+//   <RequireAccess anyOf={['appointments', 'monitoring']}>…</RequireAccess>
 //   <RequireAccess admin>…</RequireAccess>
 // render the page, or a "No access" page that names the module. The server
 // refuses the same calls with 403; this only keeps people off pages that
@@ -38,9 +39,13 @@ function StateIcon({ name }) {
   );
 }
 
-export function NoAccess({ module, level = 'staff', admin = false }) {
+export function NoAccess({ module: wanted, anyOf, level = 'staff', admin = false }) {
   const { user, homePath, homeLabel, modules } = useAuth();
-  const label = MODULE_LABEL[module] || 'this module';
+  // A page either module opens (anyOf): the module the user has, if any, else
+  // both are named ("Genius Appointments or Alarm Monitoring").
+  const options = Array.isArray(anyOf) && anyOf.length ? anyOf : null;
+  const module = options ? options.find((m) => canAccess(user, m)) || options[0] : wanted;
+  const label = options && !canAccess(user, module) ? options.map((m) => MODULE_LABEL[m] || m).join(' or ') : MODULE_LABEL[module] || 'this module';
   const hasModule = !admin && canAccess(user, module);
   let title;
   let text;
@@ -149,10 +154,10 @@ export function SessionNotice({ compact = false }) {
   );
 }
 
-export function RequireAccess({ module, level = 'staff', admin = false, children }) {
+export function RequireAccess({ module, anyOf, level = 'staff', admin = false, children }) {
   const { can, isAdmin } = useAuth();
-  const ok = admin ? isAdmin : can(module, level);
-  return ok ? children : <NoAccess module={module} level={level} admin={admin} />;
+  const ok = admin ? isAdmin : Array.isArray(anyOf) && anyOf.length ? anyOf.some((m) => can(m, level)) : can(module, level);
+  return ok ? children : <NoAccess module={module} anyOf={anyOf} level={level} admin={admin} />;
 }
 
 // A link into a page the user may not be allowed to open (a lot page from

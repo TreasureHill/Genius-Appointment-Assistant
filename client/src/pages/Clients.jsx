@@ -728,9 +728,9 @@ function ProjectLotLine({ r, lotNumber }) {
       {name}
       {name && lotNumber ? ' · ' : ''}
       {r.lot && r.lot._id ? (
-        <GuardedLink module="appointments" to={`/lots/${r.lot._id}`} onClick={stop}>
+        <Link to={`/lots/${r.lot._id}`} onClick={stop}>
           Lot {r.lot.lotNumber}
-        </GuardedLink>
+        </Link>
       ) : lotNumber ? (
         `Lot ${lotNumber}`
       ) : (

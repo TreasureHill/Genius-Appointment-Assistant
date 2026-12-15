@@ -123,7 +123,7 @@ function ScheduleCard({ schedule, templates, onSaved }) {
       <div className="tz-box">
         <div className="row">
           <div style={{ flex: 2 }}>
-            <label style={{ marginTop: 0 }}>Timezone — send windows and every queued time use this zone</label>
+            <label style={{ marginTop: 0 }}>Timezone — send windows, every queued time and the Alarm Monitoring email hours use this zone</label>
             <input
               list="tz-options"
               value={form.timezone}

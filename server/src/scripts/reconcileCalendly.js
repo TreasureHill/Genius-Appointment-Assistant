@@ -30,6 +30,7 @@ const Lot = require('../models/Lot');
 const Setting = require('../models/Setting');
 const MessageLog = require('../models/MessageLog');
 const CalendlyUnmatch = require('../models/CalendlyUnmatch');
+const { migrateAlarmSendWindows } = require('./seedBoot');
 const { logStatusChange } = require('../services/lotEventLogger');
 const {
   listEvents,
@@ -73,6 +74,13 @@ async function main() {
   }
 
   await connect();
+  // Before the Setting singleton is loaded (and saved at the end): a Mongoose
+  // save stores the schema defaults of every missing path, so on a database
+  // the new server has not booted on yet the Alarm Monitoring email hours
+  // would be stored as the defaults, never as the copy of the appointment
+  // send windows (seedBoot.migrateAlarmSendWindows, the same step index.js
+  // runs first; idempotent). A dry run saves nothing and writes nothing.
+  if (!opts.dryRun) await migrateAlarmSendWindows();
 
   const setting = await Setting.getSingleton();
   const userUri = setting.owner?.calendlyUri || env.calendly.userUri;

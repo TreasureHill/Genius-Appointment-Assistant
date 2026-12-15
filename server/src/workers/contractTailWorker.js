@@ -38,9 +38,12 @@ const mailer = require('../services/mailer');
 // Steps 1 and 3 send Alarm Monitoring email, which goes through Resend only:
 // while Resend is not configured they do not run (summary.emailSkipped =
 // 'resend_not_configured'), so nothing is claimed, counted or logged every
-// 15 minutes, and the first pass after Resend is set up sends everything
-// still pending (inviteContractUsers / sendWelcomePacket do not count a
-// 'resend_not_configured' run as a failed attempt either).
+// 15 minutes. The first pass after Resend is set up sends what the two steps
+// select: every welcome email still pending, and the welcome packets of
+// contracts activated within WELCOME_PACKET_RETRY_WINDOW_MS (7 days; an
+// older contract's held packet is not retried, staff send it with "Send to
+// homeowner" on the contract page). inviteContractUsers / sendWelcomePacket
+// do not count a 'resend_not_configured' run as a failed attempt either.
 //
 // Same worker pattern as docusignPoller: `running` re-entrancy flag, boot run
 // after 45 s, runOnce() returns a summary and logs only when it did work.

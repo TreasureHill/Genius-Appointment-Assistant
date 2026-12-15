@@ -3,7 +3,6 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
 import { useAuth } from '../auth.jsx';
-import { GuardedLink } from '../components/Access.jsx';
 import Tile from '../components/Tile.jsx';
 import MultiSelect from '../components/MultiSelect.jsx';
 import ContractsChart from '../components/contracts/ContractsChart.jsx';
@@ -89,6 +88,9 @@ export default function Contracts() {
   const [rows, setRows] = useState(null);
   const [projects, setProjects] = useState([]);
   const [err, setErr] = useState('');
+  // The table's own load failure, shown above it (the page itself renders
+  // from the summary and settings).
+  const [rowsErr, setRowsErr] = useState('');
   const [msg, setMsg] = useState('');
   const [loadingRows, setLoadingRows] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -167,8 +169,16 @@ export default function Contracts() {
     p.set('limit', String(PAGE_SIZE));
     api
       .get(`/api/contracts?${p.toString()}`)
-      .then((r) => live && setRows(r))
-      .catch((e) => live && setErr(errText(e)))
+      .then((r) => {
+        if (!live) return;
+        setRows(r);
+        setRowsErr('');
+      })
+      .catch((e) => {
+        if (!live) return;
+        setRows(null);
+        setRowsErr(errText(e));
+      })
       .finally(() => live && setLoadingRows(false));
     return () => {
       live = false;
@@ -424,6 +434,11 @@ export default function Contracts() {
         </div>
       </div>
 
+      {rowsErr && (
+        <div className="error" role="alert" style={{ marginBottom: 8 }}>
+          The contract list could not be loaded: {rowsErr}
+        </div>
+      )}
       <div className="card ct-table-wrap" style={{ padding: 0 }}>
         <table className="compact-table">
           <thead>
@@ -463,9 +478,9 @@ export default function Contracts() {
                     {r.project?.name || ''}
                   </div>
                   {r.lot?._id ? (
-                    <GuardedLink module="appointments" to={`/lots/${r.lot._id}`} onClick={(e) => e.stopPropagation()}>
+                    <Link to={`/lots/${r.lot._id}`} onClick={(e) => e.stopPropagation()}>
                       Lot {r.lot.lotNumber}
-                    </GuardedLink>
+                    </Link>
                   ) : (
                     '—'
                   )}

@@ -757,6 +757,36 @@ t('welcomePacketRetryFilter: current, billing live, activated in the last 7 days
   assert.deepStrictEqual(f.$or, [{ [`${D}.welcomePacketClaimedAt`]: null }, { [`${D}.welcomePacketClaimedAt`]: { $lt: new Date('2026-12-14T14:50:00Z') } }]);
   assert.strictEqual(w.WELCOME_PACKET_RETRY_WINDOW_MS, 7 * 24 * 60 * 60 * 1000);
 });
+t('a packet held while Resend was not configured follows the same 7-day window (as documented): activated 6 days ago it is retried, 8 days ago it is left for "Send to homeowner"', () => {
+  const w = require('../../workers/contractTailWorker');
+  const now = new Date('2026-12-14T15:00:00Z');
+  const f = w.welcomePacketRetryFilter(now);
+  // Nothing else in the filter could let an older contract through.
+  assert.deepStrictEqual(Object.keys(f).sort(), ['$or', `${D}.welcomePacketAttempts`, `${D}.welcomePacketSentAt`, 'billing.startedAt', 'isCurrent', 'status'].sort());
+  // Just enough of Mongo's matching for this filter.
+  const get = (doc, p) => p.split('.').reduce((o, k) => (o == null ? undefined : o[k]), doc);
+  const cond = (v, c) => {
+    if (c === null) return v == null;
+    if (c instanceof Date || typeof c !== 'object') return v instanceof Date ? v.getTime() === c.getTime() : v === c;
+    return Object.entries(c).every(([op, arg]) => {
+      if (op === '$in') return arg.includes(v);
+      if (op === '$gte') return v != null && v >= arg;
+      if (op === '$lt') return v != null && v < arg;
+      if (op === '$not') return !cond(v, arg);
+      throw new Error(`unsupported ${op}`);
+    });
+  };
+  const matches = (doc) => Object.entries(f).every(([k, c]) => (k === '$or' ? c.some((alt) => Object.entries(alt).every(([k2, c2]) => cond(get(doc, k2), c2))) : cond(get(doc, k), c)));
+  const held = (daysAgo) => ({
+    isCurrent: true,
+    status: 'active',
+    billing: { startedAt: new Date(now.getTime() - daysAgo * 24 * 60 * 60 * 1000) },
+    alarm: { documents: { welcomePacketSentAt: null, welcomePacketClaimedAt: null, welcomePacketAttempts: 0, welcomePacketLastError: 'resend_not_configured' } },
+  });
+  assert.strictEqual(matches(held(6)), true, 'activated 6 days ago: retried');
+  assert.strictEqual(matches(held(8)), false, 'activated 8 days ago: not retried');
+  assert.strictEqual(matches({ ...held(6), status: 'canceled' }), false);
+});
 
 t('runOnce step 3: resends unsent packets of recently activated contracts, honours the Settings switch, logs one alert when the cap is hit', async () => {
   const w = require('../../workers/contractTailWorker');

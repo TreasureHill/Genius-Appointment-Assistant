@@ -16,7 +16,7 @@ import {
   packageLine,
   usePricingConfig,
 } from './bits.jsx';
-import { EVENT_ACTOR_LABEL, ROLE_LABEL, copyText, errText, fmtDay, fmtDayIn, openAfter, packageOptions, packagesPhrase, plural, pricingFromAlarm, waitText, todayInput } from './fmt.js';
+import { EVENT_ACTOR_LABEL, ROLE_LABEL, copyText, errText, fmtDay, fmtDayIn, openAfter, packageOptions, packagesPhrase, plural, pricingFromAlarm, waitText, toDateInput, todayInput } from './fmt.js';
 import { InstallBadge } from './AlarmAccountCard.jsx';
 import './ct-admin.css';
 import './ct-account.css';
@@ -26,7 +26,7 @@ import './ct-account.css';
 // summary from metrics.contractSummary, with `actions` saying which buttons
 // the server will accept):
 //   not closed → closing date + Mark closed (& prepare agreement)
-//   closed, no contract → Prepare agreement
+//   closed, no contract → Prepare agreement, Change date, Reopen lot
 //   draft → Edit / Preview / Send / Delete
 //   sent → per-signer status, Resend / Refresh / Void (+ Sign now in person)
 //   declined / voided → reason + Prepare a new agreement
@@ -268,6 +268,8 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   const c = contract;
   const closing = lot.closing || {};
   const [closingDate, setClosingDate] = useState(todayInput());
+  // 'YYYY-MM-DD' while the closing date is being changed, else null.
+  const [newDate, setNewDate] = useState(null);
   const [busy, setBusy] = useState('');
   const [msg, setMsg] = useState('');
   const [consentUrl, setConsentUrl] = useState('');
@@ -338,6 +340,11 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
     if (r && prepare) setModal(true);
   }
   const reopen = () => setDialog({ kind: 'reopen' });
+  // A closed lot's closing date (POST /closing with closed: true again).
+  async function changeDate() {
+    const r = await act('date', () => api.post(`/api/lots/${lot._id}/closing`, { closed: true, closingDate: newDate }), 'Closing date changed.');
+    if (r) setNewDate(null);
+  }
 
   // --- envelope ------------------------------------------------------------
   function send() {
@@ -520,14 +527,34 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
         <p className="muted" style={{ fontSize: 13, margin: '6px 0 0' }}>
           No monitoring agreement yet.
         </p>
-        <div className="ct-actions">
-          <button onClick={() => setModal(true)} disabled={!!busy}>
-            Prepare agreement
-          </button>
-          <button className="secondary small" onClick={reopen} disabled={!!busy}>
-            Reopen lot
-          </button>
-        </div>
+        {newDate != null ? (
+          <div className="ct-actions">
+            <div style={{ minWidth: 170 }}>
+              <label htmlFor="ct-closing-date-new">New closing date</label>
+              <input id="ct-closing-date-new" type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)} />
+            </div>
+            <div style={{ alignSelf: 'flex-end', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button className="secondary" onClick={changeDate} disabled={!!busy || !newDate}>
+                {busy === 'date' ? 'Saving…' : 'Save date'}
+              </button>
+              <button className="secondary small" onClick={() => setNewDate(null)} disabled={!!busy}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="ct-actions">
+            <button onClick={() => setModal(true)} disabled={!!busy}>
+              Prepare agreement
+            </button>
+            <button className="secondary small" onClick={() => setNewDate(toDateInput(closing.closingDate) || todayInput())} disabled={!!busy}>
+              Change date
+            </button>
+            <button className="secondary small" onClick={reopen} disabled={!!busy}>
+              Reopen lot
+            </button>
+          </div>
+        )}
       </>
     );
   } else {

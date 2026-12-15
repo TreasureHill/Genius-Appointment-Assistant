@@ -86,6 +86,15 @@ export function homeLabelFor(user) {
 const APPOINTMENT_PATHS = ['/board', '/projects', '/lots', '/templates', '/import', '/queue', '/activity', '/history', '/calendly', '/reports', '/reviews', '/settings'];
 const under = (path, base) => path === base || path.startsWith(`${base}/`);
 
+// The Board and the lot pages: Genius Appointments pages that Alarm
+// Monitoring staff open too. Both modules read lots (the server trims what a
+// monitoring-only reader gets), and the Mark closed control sits in the lot
+// page's Alarm Monitoring card (POST /api/lots/:id/closing is open to
+// monitoring staff). A monitoring-only user sees them read-only.
+export const LOT_PAGE_MODULES = ['appointments', 'monitoring'];
+const LOT_PAGE_PATHS = ['/board', '/lots'];
+export const canOpenLotPages = (user) => LOT_PAGE_MODULES.some((m) => canAccess(user, m));
+
 // The module a page belongs to, for the sidebar: /contracts* is Alarm
 // Monitoring, the appointment pages are Genius Appointments, everything else
 // (/account, /users, unknown paths) belongs to neither.
@@ -97,13 +106,15 @@ export function moduleForPath(pathname) {
 }
 
 // What a page needs (mirrors the route guards in App.jsx); null = any
-// signed-in user. Used to decide where to land after signing in.
+// signed-in user. `anyOf`: staff of any of those modules. Used to decide
+// where to land after signing in.
 export function routeAccess(pathname) {
   const p = String(pathname || '/');
   if (under(p, '/users')) return { admin: true };
   if (p === '/contracts/revenue' || p === '/contracts/settings') return { module: 'monitoring', level: 'manager' };
   if (p === '/settings') return { module: 'appointments', level: 'manager' };
   if (p === '/') return null; // Home redirects by access itself
+  if (LOT_PAGE_PATHS.some((b) => under(p, b))) return { anyOf: LOT_PAGE_MODULES, level: 'staff' };
   const module = moduleForPath(p);
   return module ? { module, level: 'staff' } : null;
 }
@@ -112,6 +123,7 @@ export function canVisit(user, pathname) {
   const need = routeAccess(String(pathname || '/').split(/[?#]/)[0]);
   if (!need) return Boolean(user);
   if (need.admin) return Boolean(user && user.admin);
+  if (need.anyOf) return need.anyOf.some((m) => canAccess(user, m, need.level));
   return canAccess(user, need.module, need.level);
 }
 
@@ -186,6 +198,12 @@ export function usernameProblem(u) {
 
 export const EMAIL_RE = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/;
 
+// An unexpected server failure answers a bare { error: 'server_error' } (the
+// details are in the server log, never in the answer). api.js puts this
+// sentence in err.message for it, so a page that prints err.message never
+// shows the code; authErrorText and fmt.js errText use it too.
+export const SERVER_ERROR_TEXT = 'Something went wrong on the server. Please try again; if it keeps happening, check the server log.';
+
 // A readable sentence for the errors these pages can meet (server code →
 // words). `data.message` from the server wins when it has one.
 const AUTH_ERRORS = {
@@ -201,7 +219,11 @@ const AUTH_ERRORS = {
   too_many_requests: 'Too many attempts. Wait a few minutes and try again.',
 };
 
-export function authErrorText(e, fallback = 'Something went wrong. Try again.') {
+// `pageFallback` is the page's own sentence ("The reports could not be
+// loaded."): shown for answers that carry no sentence of their own, an
+// unexpected server failure included; without one those get a generic text.
+export function authErrorText(e, pageFallback) {
+  const fallback = pageFallback || 'Something went wrong. Try again.';
   if (!e) return fallback;
   const msg = e.data && typeof e.data.message === 'string' && e.data.message.trim();
   if (msg) return msg;
@@ -210,6 +232,7 @@ export function authErrorText(e, fallback = 'Something went wrong. Try again.') 
   // message is only the status text ("Internal Server Error").
   if (Number(e.status) >= 400 && !e.data) return fallback;
   const code = (e.data && e.data.error) || e.message || '';
+  if (code === 'server_error' || code === SERVER_ERROR_TEXT) return pageFallback || SERVER_ERROR_TEXT;
   if (AUTH_ERRORS[code]) return AUTH_ERRORS[code];
   if (e instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(String(code))) return 'The server could not be reached. Check the connection and try again.';
   // A sentence is shown as is; a bare code or HTTP status text is not.

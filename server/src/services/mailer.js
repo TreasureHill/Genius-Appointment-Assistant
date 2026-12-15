@@ -36,8 +36,8 @@ const resendConfig = require('./resend');
 //    in RESEND_FROM → the brand company name. The Genius Appointments sender
 //    name is never used for monitoring email.
 //  - monitoring's address is RESEND_FROM only (resend.senderAddress /
-//    resend.isConfigured): config/env.js's stand-in of SMTP_FROM for a blank
-//    RESEND_FROM is ignored, so with RESEND_FROM unset monitoring is "not
+//    resend.isConfigured; config/env.js no longer fills a blank RESEND_FROM
+//    with SMTP_FROM), so with RESEND_FROM unset monitoring is "not
 //    configured" — it never sends as, checks or shows the appointments
 //    mailbox, whatever SMTP_FROM and RESEND_API_KEY hold.
 //  - health lives on the Setting document: smtpHealth (appointments) and

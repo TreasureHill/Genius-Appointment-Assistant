@@ -178,6 +178,11 @@ function cardExpiryKey({ expMonth, expYear } = {}) {
 // Fallback business hours when no send window is configured at all.
 const FALLBACK_START_HOUR = 9;
 const FALLBACK_END_HOUR = 18;
+// The same hours as one 'HH:MM' window (end exclusive, as in a send window):
+// what scripts/seedBoot stores as the Alarm Monitoring email hours when the
+// appointment send windows it copies have no day on.
+const hm = (hour) => `${String(hour).padStart(2, '0')}:00`;
+const REMINDER_FALLBACK_HOURS = Object.freeze({ start: hm(FALLBACK_START_HOUR), end: hm(FALLBACK_END_HOUR) });
 
 /**
  * May the payment reminder worker email homeowners right now? Inside the
@@ -205,4 +210,5 @@ module.exports = {
   normalizeReminderDays,
   isFailedReminderDue,
   isWithinReminderHours,
+  REMINDER_FALLBACK_HOURS,
 };

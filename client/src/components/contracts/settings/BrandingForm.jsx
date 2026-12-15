@@ -208,7 +208,7 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
             <div className="cts-grid">
               <ColorField id="br-primaryColor" label="Primary colour" value={form.primaryColor} onChange={(v) => setForm((f) => ({ ...f, primaryColor: v }))} help="Rules, bullets, callouts and the email button." />
               <ColorField id="br-darkColor" label="Dark colour" value={form.darkColor} onChange={(v) => setForm((f) => ({ ...f, darkColor: v }))} help="Cover band, headings and the portal bar." />
-              <Field label="Email sender name" htmlFor="br-emailFromName" help="The From name homeowners see on contract emails. Blank = the app-wide sender name in Settings.">
+              <Field label="Email sender name" htmlFor="br-emailFromName" help="The From name homeowners see on Alarm Monitoring emails (sent through Resend). Blank = the name in RESEND_FROM, else the company name.">
                 <input id="br-emailFromName" value={form.emailFromName} onChange={set('emailFromName')} placeholder="Apex Surveillance" />
               </Field>
               <Field label="Portal title" htmlFor="br-portalTitle" help="Heading of the homeowner portal and its login page.">

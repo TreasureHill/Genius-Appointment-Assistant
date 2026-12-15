@@ -24,13 +24,13 @@ For a server already running the alarm monitoring v2 code. After this update eve
    RESEND_FROM="Apex Surveillance <noreply@your-verified-domain>"
    ```
 
-   Until now a missing key sent contract emails through SMTP and a blank `RESEND_FROM` borrowed `SMTP_FROM`. Not any more: while either value is blank no Alarm Monitoring email goes out (welcome emails, welcome packets, receipts and failed-payment emails wait and go out once both are set). Leave the `SMTP_*` lines as they are: Genius Appointments still sends through them.
-5. Restart: `powershell -ExecutionPolicy Bypass -File .\start-server.ps1` in the Administrator PowerShell (add `-ListenHost 127.0.0.1` when Caddy on this machine proxies to `localhost:4000`). If you run the server in a VS Code terminal instead: Ctrl+C there, then `npm start`. (`deploy.ps1`, §3, does steps 2, 3 and 5 in one go.)
-6. `Get-Content .\logs\server.log -Tail 40` (or the VS Code terminal) shows `[migration] users: filled defaults (…)` once: the existing accounts were kept as admins.
+   Until now a missing key sent contract emails through SMTP and a blank `RESEND_FROM` borrowed `SMTP_FROM`. Not any more: while either value is blank no Alarm Monitoring email goes out (welcome emails, welcome packets, receipts and failed-payment emails wait and go out once both are set; welcome packets only for contracts activated in the last 7 days, an older one is sent with *Send to homeowner* on its contract page). Leave the `SMTP_*` lines as they are: Genius Appointments still sends through them.
+5. Restart: `powershell -ExecutionPolicy Bypass -File .\start-server.ps1` in the Administrator PowerShell (add `-ListenHost 127.0.0.1` when Caddy on this machine proxies to `localhost:4000`; once the "Genius server" task from §4 exists, the restart goes through the task and the task's own `-ListenHost` applies). If you run the server in a VS Code terminal instead: Ctrl+C there, then `npm start`. (`deploy.ps1`, §3, does steps 2, 3 and 5 in one go.)
+6. `Get-Content .\logs\server.log -Tail 40` (or the VS Code terminal) shows `[migration] users: filled defaults (…)` once: the existing accounts were kept as admins. Before it, `[migration] alarm email hours: copied from the appointment send windows` (step 10) when send windows had been saved.
 7. Sign in as before, same username and password. Nobody was logged out.
 8. Sidebar footer → **Users** → **New user** for each person: role, access per module (Staff or Manager), *Generate* a temporary password, *Copy* it and hand it over yourself (nothing is emailed). They choose their own password at the first sign-in.
 9. Check both email routes: Alarm Monitoring → Settings → **Email (Resend)** shows the status and your sender; type your own address and click **Test Resend**. Genius Appointments → Settings → **Email (SMTP)** → *Send test email to* your address → **Send test**.
-10. Optional: Alarm Monitoring → Settings → Reminders & emails → **Email hours** (when the scheduled reminder emails may go out). They start as a copy of the Genius Appointments send windows and are independent from then on.
+10. Optional: Alarm Monitoring → Settings → Reminders & emails → **Email hours** (when the scheduled reminder emails may go out). They start as a copy of the Genius Appointments send windows (a week with no day on becomes 09:00–18:00 every day, the hours those emails used then) and are independent from then on.
 
 What each role can do: README → *Users, roles and modules*.
 
@@ -187,6 +187,7 @@ Expect `{"ok":true,...}`, `image/png`, and the Apex brand JSON. In `server.log` 
 - `[templates] seeded 14 document template(s)` — first boot only.
 - `[migration] armed the monitoring account counter at 84500 (next number AK84501)` — first boot only; it stores the account-number counter so the first monitoring account is `AK84501` even before you open Settings (§5.5 to change it).
 - `[migration] users: filled defaults (…)` — first boot after the users and modules update only; the existing accounts are kept as admins.
+- `[migration] alarm email hours: copied from the appointment send windows` — same boot, when send windows had been saved: the Alarm Monitoring email hours start as a copy of them.
 - Nothing like `[env] JWT_SECRET ...` or `refusing to start` in `server.err.log`. If the server did not come up, the reason is in `server.err.log`; fix `.env` and run `start-server.ps1` (below).
 
 Restart after an `.env` change (no pull, no build; ~20 s):
@@ -295,7 +296,7 @@ Get-ScheduledTaskInfo -TaskName "Genius server" | Select-Object LastRunTime, Las
 - "Send pay link" shows staff the password-protected page URL only. "Send & show magic links…" returns the magic links for phone support and records that in the contract history.
 - Panel codes are stored encrypted with `APP_ENCRYPTION_KEY` (the stored code-sheet PDF too). Every reveal, preview or download of a code sheet (staff or homeowner) is recorded in the history. Regenerating the codes withdraws the stored code sheet until a new one is generated.
 - Checkout always charges the price printed on the signed agreement; if you change a package price afterwards, contracts signed earlier keep theirs. If you change the **tax rate**, contracts signed at the old rate cannot start payment until the agreement or the rate is corrected (the contract page says so).
-- Without Resend configured (`RESEND_API_KEY` and `RESEND_FROM`) the pay link and welcome packet are still created; the contract page says the email could not be sent (Resend is not configured) and offers the link to copy. The automatic emails go out once Resend is set (welcome packets for contracts activated in the last 7 days).
+- Without Resend configured (`RESEND_API_KEY` and `RESEND_FROM`) the pay link and welcome packet are still created; the contract page says the email could not be sent (Resend is not configured) and offers the link to copy. The automatic emails go out once Resend is set and the server restarted (welcome packets only for contracts activated in the last 7 days; send an older one with *Send to homeowner* on its contract page).
 
 ## 9. Rollback
 
@@ -485,6 +486,7 @@ Also read the first 40 log lines for these:
 
 - `[migration] armed the monitoring account counter at 84500 (next number AK84501)` — printed once, on the first boot after this upgrade. It stores the account-number counter in the database, so the first monitoring account is `AK84501` even before anyone opens Settings (see step 5.5 to change it). Not printed again on later boots.
 - `[migration] users: filled defaults (…)` — printed once, on the first boot after the users and modules update; the existing accounts are kept as admins.
+- `[migration] alarm email hours: copied from the appointment send windows` — printed once on that same boot when send windows had been saved: the Alarm Monitoring email hours start as a copy of them.
 - `[env] DOCUSIGN_PRIVATE_KEY_PATH could not be read (EACCES|ENOENT) — DocuSign disabled` — the key file is missing or not readable by the user that runs the app; the server still boots, with DocuSign off (Alarm Monitoring → Settings → Integrations → Agreements (DocuSign) says not configured and Grant consent / Test connection stay disabled). Fix the path or the permissions as in step 7.1 and restart.
 ### 9. Rollback
 

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { useAuth } from '../auth.jsx';
 import { GuardedLink } from '../components/Access.jsx';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
@@ -144,8 +143,6 @@ function CancelModal({ contract, busy, onCancel, onClose }) {
 export default function ContractDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
-  // Lot pages belong to Genius Appointments.
-  const canAppointments = useAuth().can('appointments');
   const { timezone: tz } = useTimezone();
   const [d, setD] = useState(null);
   const [loadErr, setLoadErr] = useState('');
@@ -287,7 +284,7 @@ export default function ContractDetail() {
       const r = await act('delete', () => api.del(`/api/contracts/${id}`), null);
       if (r) {
         if (r.restored) navigate(`/contracts/${r.restored}`);
-        else if (lot && canAppointments) navigate(`/lots/${lot._id}`);
+        else if (lot) navigate(`/lots/${lot._id}`);
         else navigate('/contracts');
       }
     } else if (dlg.kind === 'reminder') {
@@ -440,9 +437,7 @@ export default function ContractDetail() {
             {lot ? (
               <>
                 {' · '}
-                <GuardedLink module="appointments" to={`/lots/${lot._id}`}>
-                  Lot {lot.lotNumber}
-                </GuardedLink>
+                <Link to={`/lots/${lot._id}`}>Lot {lot.lotNumber}</Link>
               </>
             ) : p.lotNumber ? (
               ` · Lot ${p.lotNumber}`

@@ -528,6 +528,7 @@ function signingInfo(packages = pricing.getPackages()) {
 // stored hours and the whole week is checked. 24-hour 'HH:MM', 00:00–23:59.
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const dayLabel = (day) => day.charAt(0).toUpperCase() + day.slice(1);
+const timeProblem = (day, field) => ({ field: `sendWindows.${day}.${field}`, message: `${dayLabel(day)} ${field} must be a 24-hour time from 00:00 to 23:59 (HH:MM)` });
 
 /**
  * Clean + validate the email hours of a PATCH /settings/alarm body and merge
@@ -535,9 +536,13 @@ const dayLabel = (day) => day.charAt(0).toUpperCase() + day.slice(1);
  * unknown day → 'sendWindows'; a day that is not an object →
  * 'sendWindows.<day>'; `enabled` not a boolean → 'sendWindows.<day>.enabled';
  * a start / end that is not 'HH:MM' → 'sendWindows.<day>.start' / '.end'.
- * Only a well-formed input is merged and then checked as a week: an enabled
- * day whose start is not before its end → 'sendWindows.<day>.end' ('End must
- * be after start'), and no day enabled → 'sendWindows'.
+ * Only a well-formed input is merged and then checked as a week, sent and
+ * stored days alike: an enabled day whose start / end is not 'HH:MM' (stored
+ * before this check, e.g. a blank time copied from the appointment send
+ * windows) → 'sendWindows.<day>.start' / '.end' with the same message as a
+ * time sent; an enabled day whose start is not before its end →
+ * 'sendWindows.<day>.end' ('End must be after start'); no day enabled →
+ * 'sendWindows'.
  * @param {*} input body.sendWindows
  * @param {*} stored the stored alarm.sendWindows (missing days / fields = the defaults)
  * @returns {{ value: object|null, problems: Array<{field: string, message: string}> }}
@@ -568,20 +573,24 @@ function sendWindowsInput(input, stored) {
     for (const field of ['start', 'end']) {
       if (w[field] === undefined) continue;
       if (typeof w[field] !== 'string' || !HHMM_RE.test(w[field])) {
-        problems.push({ field: `sendWindows.${day}.${field}`, message: `${dayLabel(day)} ${field} must be a 24-hour time from 00:00 to 23:59 (HH:MM)` });
+        problems.push(timeProblem(day, field));
       } else {
         merged[day][field] = w[field];
       }
     }
   }
   if (problems.length) return { value: null, problems };
-  // The week as it would be stored. A time stored before this check existed
-  // that does not parse is left as it is (the worker treats it as open).
+  // The week as it would be stored. An enabled day needs two valid times,
+  // whether they were sent or stored: the worker would treat an enabled day
+  // whose time does not parse as open all day (sendWindow.isWithinSendWindow).
+  // A day that stays off may keep any times; they are checked when it is
+  // switched on.
   for (const day of Setting.SEND_WINDOW_DAYS) {
-    const { enabled, start, end } = merged[day];
-    const from = parseHM(start);
-    const to = parseHM(end);
-    if (enabled && from != null && to != null && from >= to) problems.push({ field: `sendWindows.${day}.end`, message: 'End must be after start' });
+    const w = merged[day]; // fullSendWindows: start / end are strings
+    if (!w.enabled) continue;
+    const bad = ['start', 'end'].filter((field) => !HHMM_RE.test(w[field]));
+    for (const field of bad) problems.push(timeProblem(day, field));
+    if (!bad.length && parseHM(w.start) >= parseHM(w.end)) problems.push({ field: `sendWindows.${day}.end`, message: 'End must be after start' });
   }
   if (!Setting.SEND_WINDOW_DAYS.some((day) => merged[day].enabled)) {
     problems.push({ field: 'sendWindows', message: 'Turn on at least one day for Alarm Monitoring emails' });

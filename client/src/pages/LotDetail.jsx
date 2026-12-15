@@ -292,11 +292,83 @@ function CallWithAria({ lot, ariaCfg, calling, callMsg, onCall, tz }) {
   );
 }
 
+// The lot for an Alarm Monitoring user without Genius Appointments: what the
+// server shares with them (number, address, model, buyers, appointment status
+// and start), read-only. Lot details, buyers and appointments are edited in
+// Genius Appointments; closing is the Alarm Monitoring card above.
+function LotSummaryCard({ lot, tz }) {
+  const buyers = (lot.buyers || []).filter((b) => b && (b.name || b.email || b.phone));
+  const label = (text) => (
+    <div className="muted" style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 0.4 }}>
+      {text}
+    </div>
+  );
+  const start = lot.calendlyEvent && lot.calendlyEvent.startTime;
+  return (
+    <div className="card">
+      <h2 style={{ marginTop: 0, marginBottom: 2 }}>Lot details</h2>
+      <div className="muted" style={{ fontSize: 13 }}>
+        Read-only here: the lot, its buyers and appointments are managed in Genius Appointments.
+      </div>
+      <div className="cal-grid">
+        <div>
+          {label('Lot #')}
+          <div>{lot.lotNumber}</div>
+        </div>
+        <div>
+          {label('Address')}
+          <div>{lot.address || <span className="muted">—</span>}</div>
+        </div>
+        <div>
+          {label('Model')}
+          <div>{lot.model || <span className="muted">—</span>}</div>
+        </div>
+        <div>
+          {label('Appointment')}
+          <div>
+            <StatusBadge status={lot.status} />
+            {start ? <span style={{ marginLeft: 6 }}>{fmtDateTime(start, tz)}</span> : null}
+          </div>
+        </div>
+      </div>
+      <h3 style={{ margin: '16px 0 4px' }}>Buyers</h3>
+      {buyers.length === 0 ? (
+        <div className="muted">No buyers on this lot.</div>
+      ) : (
+        <div className="cal-grid" style={{ marginTop: 4 }}>
+          {buyers.map((b, i) => (
+            <div key={`${b.role}-${i}`} style={{ overflowWrap: 'anywhere' }}>
+              {label(ROLES.find((r) => r.key === b.role)?.label || b.role || 'Buyer')}
+              <div>
+                <strong>{b.name || <span className="muted">(no name)</span>}</strong>
+                {b.optedOut && (
+                  <span className="badge opted_out" style={{ marginLeft: 6 }}>
+                    opted out
+                  </span>
+                )}
+              </div>
+              {b.email && <div className="muted" style={{ fontSize: 12 }}>{b.email}</div>}
+              {b.phone && <div className="muted" style={{ fontSize: 12 }}>{b.phone}</div>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function LotDetail() {
   const { id } = useParams();
+  const { can } = useAuth();
   // The alarm monitoring card and contract milestones need Alarm Monitoring
   // access (the server leaves the contract out without it, too).
-  const monitoring = useAuth().can('monitoring');
+  const monitoring = can('monitoring');
+  // Everything else on the page (the lot form, calls, messages, the queue) is
+  // Genius Appointments. An Alarm Monitoring user without it opens the lot to
+  // mark it closed: the server sends them only the shared fields, no queued
+  // sends and no appointment history, and refuses every other write, so they
+  // get a read-only summary and the Alarm Monitoring card.
+  const canWork = can('appointments');
   const [data, setData] = useState(null);
   const [templates, setTemplates] = useState([]);
   const [cfg, setCfg] = useState(null);
@@ -313,10 +385,11 @@ export default function LotDetail() {
   const tz = cfg?.schedule?.timezone || ctxTz;
 
   async function load() {
-    const [d, t] = await Promise.all([api.get(`/api/lots/${id}`), api.get('/api/templates')]);
-    const buyers = ROLES.map(({ key }) => d.lot.buyers.find((b) => b.role === key) || emptyBuyer(key));
+    // Templates are a Genius Appointments list (403 without it).
+    const [d, t] = await Promise.all([api.get(`/api/lots/${id}`), canWork ? api.get('/api/templates') : []]);
+    const buyers = ROLES.map(({ key }) => (d.lot.buyers || []).find((b) => b.role === key) || emptyBuyer(key));
     setData({ ...d, lot: { ...d.lot, buyers } });
-    setTemplates(t);
+    setTemplates(Array.isArray(t) ? t : []);
   }
 
   // The monitoring card's refresh (and its 10 s polling while an envelope is
@@ -568,7 +641,12 @@ export default function LotDetail() {
     <div>
       <div className="page-head">
         <div>
-          {lot.project?._id ? (
+          {!canWork ? (
+            // Project pages are Genius Appointments; the Board opens for both.
+            <Link to={lot.project?._id ? `/board?project=${lot.project._id}` : '/board'} className="muted" style={{ fontSize: 13 }}>
+              ← {lot.project?.name ? `${lot.project.name} on the Board` : 'Board'}
+            </Link>
+          ) : lot.project?._id ? (
             <Link to={`/projects/${lot.project._id}`} className="muted" style={{ fontSize: 13 }}>
               ← {lot.project.name}
             </Link>
@@ -596,7 +674,7 @@ export default function LotDetail() {
         </div>
       </div>
 
-      {(lot.bounceCount || 0) > 0 && (
+      {canWork && (lot.bounceCount || 0) > 0 && (
         <div className="card alert alert-err">
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
             <div style={{ fontSize: 20 }}>⚠️</div>
@@ -618,7 +696,7 @@ export default function LotDetail() {
         </div>
       )}
 
-      {hasCalEvent && (
+      {canWork && hasCalEvent && (
         <div className="card alert alert-ok">
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
             <div style={{ fontSize: 20 }}>📅</div>
@@ -697,136 +775,144 @@ export default function LotDetail() {
 
       {monitoring && <LotContractCard lot={lot} contract={data.contract || null} alarm={cfg?.alarm} tz={tz} onChanged={reloadContract} />}
 
-      <CallWithAria
-        lot={lot}
-        ariaCfg={cfg?.aria || null}
-        calling={calling}
-        callMsg={callMsg}
-        onCall={callWithAria}
-        tz={tz}
-      />
+      {!canWork && <LotSummaryCard lot={lot} tz={tz} />}
 
-      <div className="card">
-        <div className="row">
-          <div>
-            <label>Lot #</label>
-            <input value={lot.lotNumber} onChange={(e) => setLot({ lotNumber: e.target.value })} />
+      {canWork && (
+        <CallWithAria
+          lot={lot}
+          ariaCfg={cfg?.aria || null}
+          calling={calling}
+          callMsg={callMsg}
+          onCall={callWithAria}
+          tz={tz}
+        />
+      )}
+
+      {canWork && (
+        <div className="card">
+          <div className="row">
+            <div>
+              <label>Lot #</label>
+              <input value={lot.lotNumber} onChange={(e) => setLot({ lotNumber: e.target.value })} />
+            </div>
+            <div style={{ flex: 2 }}>
+              <label>Address</label>
+              <input value={lot.address || ''} onChange={(e) => setLot({ address: e.target.value })} />
+            </div>
+            <div>
+              <label>Model</label>
+              <input value={lot.model || ''} placeholder="e.g. A3END A" onChange={(e) => setLot({ model: e.target.value })} />
+            </div>
+            <div>
+              <label>Status</label>
+              <select value={lot.status} onChange={(e) => setLot({ status: e.target.value })}>
+                {STATUSES.map((s) => (
+                  <option key={s} value={s}>
+                    {s.replace('_', ' ')}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
-          <div style={{ flex: 2 }}>
-            <label>Address</label>
-            <input value={lot.address || ''} onChange={(e) => setLot({ address: e.target.value })} />
+
+          <h2>Buyers</h2>
+          <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+            Calendly is matched against every buyer email below — buyer, co-buyer, and third buyer.
           </div>
-          <div>
-            <label>Model</label>
-            <input value={lot.model || ''} placeholder="e.g. A3END A" onChange={(e) => setLot({ model: e.target.value })} />
+          {lot.buyers.map((b, i) => (
+            <div key={i} className="row" style={{ marginBottom: 8 }}>
+              <div style={{ minWidth: 110 }}>
+                <label>Role</label>
+                <div style={{ padding: '8px 10px' }}>{ROLES[i]?.label || b.role}</div>
+              </div>
+              <div>
+                <label>Name</label>
+                <input value={b.name} onChange={(e) => setBuyer(i, { name: e.target.value })} />
+              </div>
+              <div>
+                <label>Email</label>
+                <input value={b.email} onChange={(e) => setBuyer(i, { email: e.target.value })} />
+              </div>
+              <div>
+                <label>Phone</label>
+                <input value={b.phone} onChange={(e) => setBuyer(i, { phone: e.target.value })} />
+              </div>
+              <div style={{ alignSelf: 'end' }}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={!!b.optedOut}
+                    onChange={(e) => setBuyer(i, { optedOut: e.target.checked })}
+                  />{' '}
+                  Opted out
+                </label>
+              </div>
+            </div>
+          ))}
+
+          <label>Notes</label>
+          <textarea value={lot.notes || ''} onChange={(e) => setLot({ notes: e.target.value })} />
+
+          <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button onClick={save} disabled={saving}>
+              {saving ? 'Saving…' : 'Save changes'}
+            </button>
+            <button className="secondary" onClick={() => quickStatus('scheduled')}>
+              Mark scheduled (stops reminders)
+            </button>
+            <button className="secondary" onClick={() => quickStatus('opted_out')}>
+              Mark opted out
+            </button>
+            <button className="secondary" onClick={() => quickStatus('pending')}>
+              Reset to pending
+            </button>
+            <div style={{ flex: 1 }} />
+            <button className="danger" onClick={remove}>
+              Delete lot
+            </button>
           </div>
-          <div>
-            <label>Status</label>
-            <select value={lot.status} onChange={(e) => setLot({ status: e.target.value })}>
-              {STATUSES.map((s) => (
-                <option key={s} value={s}>
-                  {s.replace('_', ' ')}
+          {msg && <div className={msg.startsWith('Error') ? 'error' : 'success'}>{msg}</div>}
+          {lot.calendlyWarning && (
+            <div className="error" style={{ marginTop: 8 }}>
+              Calendly: {lot.calendlyWarning}
+            </div>
+          )}
+        </div>
+      )}
+
+      {canWork && (
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>Send a message</h2>
+          <div className="muted" style={{ marginBottom: 6 }}>
+            Queue a one-off email or text to this lot's buyers using any template. Reminders sent so far:{' '}
+            {lot.reminderCount}
+            {cfg?.schedule?.maxReminders != null ? ` of ${cfg.schedule.maxReminders}` : ''}.{' '}
+            {windowNote}
+          </div>
+          <div className="row">
+            <select value={sendTpl} onChange={(e) => setSendTpl(e.target.value)}>
+              <option value="">Pick a template…</option>
+              {templates.map((t) => (
+                <option key={t._id} value={t._id}>
+                  [{t.type === 'sms' ? 'text' : 'email'}] {t.name}
                 </option>
               ))}
             </select>
-          </div>
-        </div>
-
-        <h2>Buyers</h2>
-        <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
-          Calendly is matched against every buyer email below — buyer, co-buyer, and third buyer.
-        </div>
-        {lot.buyers.map((b, i) => (
-          <div key={i} className="row" style={{ marginBottom: 8 }}>
-            <div style={{ minWidth: 110 }}>
-              <label>Role</label>
-              <div style={{ padding: '8px 10px' }}>{ROLES[i]?.label || b.role}</div>
-            </div>
-            <div>
-              <label>Name</label>
-              <input value={b.name} onChange={(e) => setBuyer(i, { name: e.target.value })} />
-            </div>
-            <div>
-              <label>Email</label>
-              <input value={b.email} onChange={(e) => setBuyer(i, { email: e.target.value })} />
-            </div>
-            <div>
-              <label>Phone</label>
-              <input value={b.phone} onChange={(e) => setBuyer(i, { phone: e.target.value })} />
-            </div>
             <div style={{ alignSelf: 'end' }}>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={!!b.optedOut}
-                  onChange={(e) => setBuyer(i, { optedOut: e.target.checked })}
-                />{' '}
-                Opted out
-              </label>
+              <button onClick={queueSend} disabled={sendBusy || !sendTpl}>
+                {sendBusy ? 'Queueing…' : 'Queue send'}
+              </button>
             </div>
           </div>
-        ))}
-
-        <label>Notes</label>
-        <textarea value={lot.notes || ''} onChange={(e) => setLot({ notes: e.target.value })} />
-
-        <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button onClick={save} disabled={saving}>
-            {saving ? 'Saving…' : 'Save changes'}
-          </button>
-          <button className="secondary" onClick={() => quickStatus('scheduled')}>
-            Mark scheduled (stops reminders)
-          </button>
-          <button className="secondary" onClick={() => quickStatus('opted_out')}>
-            Mark opted out
-          </button>
-          <button className="secondary" onClick={() => quickStatus('pending')}>
-            Reset to pending
-          </button>
-          <div style={{ flex: 1 }} />
-          <button className="danger" onClick={remove}>
-            Delete lot
-          </button>
+          {sendMsg && (
+            <div className={sendMsg.startsWith('Error') || sendMsg.startsWith('Warning') ? 'error' : 'success'}>
+              {sendMsg}
+            </div>
+          )}
         </div>
-        {msg && <div className={msg.startsWith('Error') ? 'error' : 'success'}>{msg}</div>}
-        {lot.calendlyWarning && (
-          <div className="error" style={{ marginTop: 8 }}>
-            Calendly: {lot.calendlyWarning}
-          </div>
-        )}
-      </div>
+      )}
 
-      <div className="card">
-        <h2 style={{ marginTop: 0 }}>Send a message</h2>
-        <div className="muted" style={{ marginBottom: 6 }}>
-          Queue a one-off email or text to this lot's buyers using any template. Reminders sent so far:{' '}
-          {lot.reminderCount}
-          {cfg?.schedule?.maxReminders != null ? ` of ${cfg.schedule.maxReminders}` : ''}.{' '}
-          {windowNote}
-        </div>
-        <div className="row">
-          <select value={sendTpl} onChange={(e) => setSendTpl(e.target.value)}>
-            <option value="">Pick a template…</option>
-            {templates.map((t) => (
-              <option key={t._id} value={t._id}>
-                [{t.type === 'sms' ? 'text' : 'email'}] {t.name}
-              </option>
-            ))}
-          </select>
-          <div style={{ alignSelf: 'end' }}>
-            <button onClick={queueSend} disabled={sendBusy || !sendTpl}>
-              {sendBusy ? 'Queueing…' : 'Queue send'}
-            </button>
-          </div>
-        </div>
-        {sendMsg && (
-          <div className={sendMsg.startsWith('Error') || sendMsg.startsWith('Warning') ? 'error' : 'success'}>
-            {sendMsg}
-          </div>
-        )}
-      </div>
-
-      {queuedSends.length > 0 && (
+      {canWork && queuedSends.length > 0 && (
         <div className="card">
           <h2 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 10 }}>
             Waiting to go out ({queuedSends.length})

@@ -3,6 +3,7 @@ import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from './auth.jsx';
 import Layout from './components/Layout.jsx';
 import { NoModules, RequireAccess } from './components/Access.jsx';
+import { LOT_PAGE_MODULES } from './access.js';
 import Login from './pages/Login.jsx';
 import SetPassword from './pages/SetPassword.jsx';
 import Dashboard from './pages/Dashboard.jsx';
@@ -68,6 +69,10 @@ const monitoring = (page, level = 'staff') => (
     {page}
   </RequireAccess>
 );
+// The Board and the lot page: Genius Appointments pages that Alarm Monitoring
+// staff open too, read-only but for Mark closed in the lot's Alarm Monitoring
+// card (access.js LOT_PAGE_MODULES).
+const lotPages = (page) => <RequireAccess anyOf={LOT_PAGE_MODULES}>{page}</RequireAccess>;
 
 export default function App() {
   return (
@@ -96,10 +101,10 @@ export default function App() {
       >
         <Route path="/" element={<Home />} />
         {/* Genius Appointments */}
-        <Route path="/board" element={appointments(<ProjectBoard />)} />
+        <Route path="/board" element={lotPages(<ProjectBoard />)} />
         <Route path="/projects" element={appointments(<Projects />)} />
         <Route path="/projects/:id" element={appointments(<ProjectDetail />)} />
-        <Route path="/lots/:id" element={appointments(<LotDetail />)} />
+        <Route path="/lots/:id" element={lotPages(<LotDetail />)} />
         <Route path="/templates" element={appointments(<Templates />)} />
         <Route path="/templates/new" element={appointments(<TemplateEditor />)} />
         <Route path="/templates/:id" element={appointments(<TemplateEditor />)} />

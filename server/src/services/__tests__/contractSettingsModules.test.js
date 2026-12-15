@@ -273,7 +273,7 @@ t('no secret from .env is ever echoed, whoever asks', async () => {
     noProviders();
   }
 });
-t('RESEND_FROM blank with SMTP_FROM set (config/env.js stands it in): no monitoring user sees the appointments mailbox or name; Test Resend is 503', async () => {
+t('RESEND_FROM blank with SMTP_FROM set (env.resend.from built the old way, SMTP_FROM standing in): no monitoring user sees the appointments mailbox or name; Test Resend is 503', async () => {
   const mailbox = 'Mariyam Amir - Treasure Hill <mariyama@treasurehill.test>';
   const savedProcessEnv = { RESEND_FROM: process.env.RESEND_FROM, SMTP_FROM: process.env.SMTP_FROM };
   const rec = fakeProviders();
@@ -281,7 +281,8 @@ t('RESEND_FROM blank with SMTP_FROM set (config/env.js stands it in): no monitor
     delete process.env.RESEND_FROM;
     process.env.SMTP_FROM = mailbox;
     Object.assign(env.smtp, { host: 'smtp.treasurehill.test', from: mailbox, configured: true });
-    // What config/env.js builds from that .env with a RESEND_API_KEY.
+    // What config/env.js built from that .env with a RESEND_API_KEY before the
+    // modules were split (it now reads RESEND_FROM only; see contractResend).
     Object.assign(env.resend, { apiKey: 're_test_key', from: mailbox, configured: true });
     for (const as of ['monStaff', 'monManager']) {
       const r = await request('GET', '', { as });
@@ -669,6 +670,60 @@ t('the week is checked as it would be stored: an enabled day stored with its end
     },
     { alarm: week({ monday: { start: '21:00', end: '07:00' } }) }
   ));
+// [what, body.sendWindows, expected problems as [field, message]] against stored hours
+// whose times do not parse (blank, as the upgrade copies a cleared appointment time).
+async function expectRefused(cases, { saves }) {
+  const before = storedHours();
+  for (const [what, sendWindows, expected] of cases) {
+    const r = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { requireClosedLot: true, sendWindows } }));
+    assert.strictEqual(r.status, 400, `${what}: ${JSON.stringify(r.body)}`);
+    const problems = expected.map(([field, message]) => ({ field, message }));
+    assert.deepStrictEqual(r.body, { error: 'validation_failed', field: problems[0].field, message: problems[0].message, problems }, what);
+    assert.deepStrictEqual(storedHours(), before, `${what}: nothing stored`);
+  }
+  assert.strictEqual(saves.count, 0);
+}
+t('an enabled day needs two valid times after the merge too: switching on a day whose stored times do not parse is refused (it would be open all day), with the same field and message as such a time sent; a day that stays off keeps them', () =>
+  withHours(
+    async ({ saves }) => {
+      await expectRefused(
+        [
+          ['switching on a day with blank stored times', { sunday: { enabled: true } }, [['sendWindows.sunday.start', HOURS_MSG.time('Sunday', 'start')], ['sendWindows.sunday.end', HOURS_MSG.time('Sunday', 'end')]]],
+          ['switching it on with a start only', { sunday: { enabled: true, start: '11:00' } }, [['sendWindows.sunday.end', HOURS_MSG.time('Sunday', 'end')]]],
+        ],
+        { saves }
+      );
+      // Sunday stays off: its blank times are not checked, other days change.
+      const other = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { sendWindows: { monday: { end: '18:00' } } } }));
+      assert.strictEqual(other.status, 200, JSON.stringify(other.body));
+      const on = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { sendWindows: { sunday: { enabled: true, start: '11:00', end: '15:00' } } } }));
+      assert.strictEqual(on.status, 200, JSON.stringify(on.body));
+      assert.deepStrictEqual(storedHours(), week({ monday: { end: '18:00' }, sunday: { enabled: true, start: '11:00', end: '15:00' } }));
+      assert.strictEqual(saves.count, 2);
+    },
+    { alarm: week({ sunday: { enabled: false, start: '', end: '' } }) }
+  ));
+t('an enabled day stored with a time that does not parse blocks any change of the hours until it is fixed or switched off, never a PATCH without hours', () =>
+  withHours(
+    async ({ saves }) => {
+      await expectRefused(
+        [
+          ['another field of that day', { saturday: { start: '11:00' } }, [['sendWindows.saturday.end', HOURS_MSG.time('Saturday', 'end')]]],
+          ['another day', { monday: { end: '18:00' } }, [['sendWindows.saturday.end', HOURS_MSG.time('Saturday', 'end')]]],
+        ],
+        { saves }
+      );
+      assert.strictEqual((await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { requireClosedLot: true } }))).status, 200, 'other alarm settings still save');
+      const off = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { sendWindows: { saturday: { enabled: false } } } }));
+      assert.strictEqual(off.status, 200, JSON.stringify(off.body));
+      assert.deepStrictEqual(storedHours(), week({ saturday: { enabled: false, start: '10:00', end: '' } }));
+      const fixed = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { sendWindows: { saturday: { enabled: true, end: '17:00' } } } }));
+      assert.strictEqual(fixed.status, 200, JSON.stringify(fixed.body));
+      assert.deepStrictEqual(storedHours(), week({ saturday: { enabled: true, start: '10:00', end: '17:00' } }));
+      assert.strictEqual(saves.count, 3);
+    },
+    { alarm: week({ saturday: { enabled: true, start: '10:00', end: '' } }) }
+  ));
 t('only an Alarm Monitoring manager (or an admin) changes the hours: 403 for its staff, the other module’s manager and staff, both-modules staff and no access; 401 without a session; nothing stored', () =>
   withHours(async ({ saves }) => {
     const json = { sendWindows: { monday: { start: '06:00' } } };
@@ -915,6 +970,52 @@ t('index.js runs it right after connecting, before anything can save the Setting
   assert.deepStrictEqual(awaited.slice(0, 2), ['connectDb', 'migrateAlarmSendWindows'], awaited.join(', '));
   for (const later of ['migrateUsers', 'seedAdmin', 'migrateScheduleTimezone', 'migrateAlarmDefaults']) assert.ok(awaited.indexOf(later) > 1, `${later} runs after it`);
   assert.ok(/migrateAlarmSendWindows[\s\S]*require\('\.\/scripts\/seedBoot'\)/.test(src.slice(0, start)), 'imported from scripts/seedBoot');
+});
+t('appointment windows with every day off: stored as the hours the worker really used (its 09:00–18:00 fallback, every day on), so the page shows what is sent and the week passes the PATCH rules', async () => {
+  const schedule = require('../contracts/schedule');
+  const allOff = Object.fromEntries(WEEK.map((day) => [day, { enabled: false, start: '08:00', end: '20:00' }]));
+  const doc = { _id: 'settings-off', key: 'singleton', schedule: { timezone: 'America/Toronto', sendWindows: clone(allOff) }, alarm: { contractSeq: 2 } };
+  const { result, writes, logs } = await runHoursMigration([doc]);
+  assert.deepStrictEqual(result, { copied: 1, failed: 0 });
+  const FALLBACK_WEEK = Object.fromEntries(WEEK.map((day) => [day, { enabled: true, start: '09:00', end: '18:00' }]));
+  assert.deepStrictEqual(schedule.REMINDER_FALLBACK_HOURS, { start: '09:00', end: '18:00' }, 'the worker’s own fallback hours');
+  assert.deepStrictEqual(doc.alarm.sendWindows, FALLBACK_WEEK);
+  assert.deepStrictEqual(writes.map((w) => w.filter), [{ _id: 'settings-off', 'alarm.sendWindows': { $exists: false } }], 'the same guarded write');
+  assert.deepStrictEqual(doc.schedule.sendWindows, allOff, 'the appointment windows are untouched');
+  assert.strictEqual(doc.alarm.contractSeq, 2);
+  assert.deepStrictEqual(logs, [HOURS_COPIED_LOG]);
+  // Every 5 minutes of a week in the shared timezone: the same answer as the
+  // worker gave on the appointment windows before the upgrade.
+  const from = Date.parse('2026-12-14T05:00:00Z'); // Monday 00:00 in Toronto
+  for (let m = 0; m < 7 * 24 * 60; m += 5) {
+    const now = new Date(from + m * 60000);
+    const before = schedule.isWithinReminderHours({ sendWindows: allOff, now, tz: 'America/Toronto' });
+    assert.strictEqual(schedule.isWithinReminderHours({ sendWindows: doc.alarm.sendWindows, now, tz: 'America/Toronto' }), before, now.toISOString());
+  }
+  assert.deepStrictEqual(settingsRouter.alarmView({ alarm: { sendWindows: doc.alarm.sendWindows } }).sendWindows, FALLBACK_WEEK, 'the page shows every day on');
+  const edit = settingsRouter.validateAlarmInput({ sendWindows: { sunday: { enabled: false } } }, { sendWindows: doc.alarm.sendWindows });
+  assert.deepStrictEqual(edit.problems, [], 'a later edit is accepted');
+  // One day on is a real week: copied as it is.
+  const oneDay = { _id: 'settings-one', key: 'singleton', schedule: { sendWindows: { ...clone(allOff), sunday: { enabled: true, start: '12:00', end: '16:00' } } } };
+  await runHoursMigration([oneDay]);
+  assert.deepStrictEqual(oneDay.alarm.sendWindows, { ...allOff, sunday: { enabled: true, start: '12:00', end: '16:00' } });
+});
+t('scripts/reconcileCalendly.js, which saves the Setting singleton, runs the copy right after connecting too (before it loads the singleton); a dry run writes nothing', () => {
+  const scripts = path.join(__dirname, '..', '..', 'scripts');
+  const src = fs.readFileSync(path.join(scripts, 'reconcileCalendly.js'), 'utf8');
+  const start = src.indexOf('async function main()');
+  assert.ok(start > 0, 'reconcileCalendly.js has main()');
+  const body = src.slice(start, src.indexOf('\n}\n', start));
+  const at = (needle) => body.indexOf(needle);
+  const order = ['await connect();', 'if (!opts.dryRun) await migrateAlarmSendWindows();', 'await Setting.getSingleton()', 'await setting.save()'].map(at);
+  assert.ok(order.every((i, n) => i > 0 && (n === 0 || i > order[n - 1])), `connect → copy (not on a dry run) → load → save: ${order.join(', ')}`);
+  assert.ok(!/\bawait\b/.test(body.slice(order[0] + 'await connect();'.length, order[1])), 'nothing runs between connecting and the copy');
+  assert.ok(/const \{ migrateAlarmSendWindows \} = require\('\.\/seedBoot'\);/.test(src.slice(0, start)), 'imported from scripts/seedBoot');
+  // Any other script that loads and saves the singleton needs the same step.
+  for (const file of fs.readdirSync(scripts).filter((f) => f.endsWith('.js') && f !== 'seedBoot.js')) {
+    const s = fs.readFileSync(path.join(scripts, file), 'utf8');
+    if (/Setting\.getSingleton\(\)/.test(s) && /\.save\(\)/.test(s)) assert.ok(/await migrateAlarmSendWindows\(\)/.test(s), `${file} saves the Setting singleton: run seedBoot.migrateAlarmSendWindows() first`);
+  }
 });
 
 group('access fallbacks (track A modules missing)');

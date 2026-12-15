@@ -256,6 +256,21 @@ export default function Dashboard() {
         ))}
       </div>
 
+      {monitoring && d.alarm === null && (
+        // The server could not work the numbers out (its alarm block failed);
+        // the rest of the dashboard is fine.
+        <>
+          <h2 style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            Alarm Monitoring
+            <Link to="/contracts" style={{ fontSize: 13, fontWeight: 400 }}>
+              contracts →
+            </Link>
+          </h2>
+          <div className="muted" role="status" style={{ fontSize: 13, marginBottom: 12 }}>
+            Alarm Monitoring numbers are unavailable right now. Reload the page in a moment; the Contracts page has the details.
+          </div>
+        </>
+      )}
       {monitoring && d.alarm && (
         <>
           <h2 style={{ display: 'flex', alignItems: 'center', gap: 10 }}>

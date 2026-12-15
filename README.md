@@ -23,8 +23,9 @@ npm run dev                 # server :4000 + Vite dev server :5173 (proxies /api
 Open http://localhost:5173 and log in with `admin / changeme` (values from
 `.env`). That first account is an admin; create everyone else on the Users
 page ([Users, roles and modules](#users-roles-and-modules)). The app boots
-even when SMTP / Twilio / Calendly are blank — those features fail loudly in
-Settings → Health, everything else works.
+even when SMTP / Twilio / Calendly are blank — their cards in Genius
+Appointments settings say *not configured* and show the last check,
+everything else works.
 
 ### Production
 ```bash
@@ -77,18 +78,22 @@ menus only follow it.
 | Who | Can |
 | --- | --- |
 | Admin | Everything below, plus Users and the Danger zone |
-| Genius Appointments staff | Every Genius Appointments page; change projects and lots (import, send, edit, Mark closed / reopen); play call recordings |
+| Genius Appointments staff | Every Genius Appointments page except Settings; change projects and lots (import, send, edit); play call recordings |
 | Genius Appointments manager | Also Genius Appointments settings and their tests, Pause sending (Queue), Sync now (Calendly events) |
-| Alarm Monitoring staff | Contracts, Clients, contract documents, codes (each reveal is audited), pay links; read projects and lots to start contracts |
+| Alarm Monitoring staff | Contracts, Clients, contract documents, codes (each reveal is audited), pay links; read projects and lots to start contracts (the Board and lot pages, read-only); mark a lot closed, change its closing date or reopen it (lot page → Alarm monitoring card) |
 | Alarm Monitoring manager | Also Revenue, the payments CSV, the webhook log, editing contract templates, Alarm Monitoring settings and their tests (Resend, Stripe, DocuSign), the Reminders / Auto invoices switches on the Contracts page |
 
 - Projects and lots are read by either module and changed only with
-  Genius Appointments access. Marking a lot closed (or reopening it) is a
-  lot change too: on the lot page's Alarm monitoring card, so in the app it
-  needs both modules.
+  Genius Appointments access, with one exception: the closing (mark closed,
+  change the closing date, reopen; `POST /api/lots/:id/closing`), which
+  Alarm Monitoring staff may change too. In the app those controls are on
+  the lot page's Alarm monitoring card, which shows only with Alarm
+  Monitoring access.
 - Alarm Monitoring-only users see a trimmed lot (number, address, model,
   buyers, status, closing, project, appointment start time) and its
-  contract; `/` opens Contracts for them.
+  contract; `/` opens Contracts for them. They open the Board and lot pages
+  read-only (from Contracts, Clients, a contract page or *New contract*),
+  apart from the Alarm monitoring card.
 - Without Alarm Monitoring access nothing about contracts shows: no alarm
   card or contract badges, no contract emails in lot history, Activity,
   Queue or Dashboard counts, no alarm tiles; a refusal caused by a contract
@@ -114,8 +119,9 @@ Admins only (sidebar footer → Users).
   deactivated or demoted.
 - Passwords: 10–200 characters, not one character repeated, not the
   username; a new password must differ from the current one.
-- Sign in with the username or the email. Login and change-password allow
-  20 attempts per 15 minutes per IP.
+- Sign in with the username or the email. Sign-in allows 20 failed
+  attempts per 15 minutes per IP (successful sign-ins do not count);
+  change-password allows 20 requests per 15 minutes per IP.
 - Every access change reaches open sessions within 30 seconds.
 - **Account** (everyone): your profile and access, and *Change password*
   (other devices are signed out). Name, email and access are changed by an
@@ -147,11 +153,14 @@ open Users and create everyone else's account. Windows steps:
 - While Resend is not configured, no Alarm Monitoring email is sent. Staff
   actions say "Resend is not configured" (a pay link is still created and
   can be copied from the contract page). Welcome emails, welcome packets
-  (contracts activated in the last 7 days), receipts and failed-payment
-  emails are held and go out on the first worker run after both values are
-  set (restart after editing `.env`); scheduled reminders go out when next
-  due. Held emails never use up retry attempts. Cancellations, internal
-  alerts and password resets are not held.
+  (contracts activated in the last 7 days; for an older one use *Send to
+  homeowner* on its contract page), receipts and failed-payment emails are
+  held and go out on the first worker run after both values are set
+  (restart after editing `.env`; the workers' first run is about 45 seconds
+  after the start); scheduled reminders go out when next due, inside the
+  [email hours](#alarm-monitoring-email-hours). Held emails never use up
+  retry attempts. Cancellations, internal alerts and password resets are not
+  held.
 - *Email (Resend)* shows the status, the sender and the last check;
   *Test Resend* checks the key and the sending domain and, with an address
   filled in, sends a test email.
@@ -167,18 +176,25 @@ Alarm Monitoring → Settings → Reminders & emails → *Email hours*: a window
 per weekday (same shape as the Genius Appointments send windows), in the
 shared timezone (Genius Appointments settings → Sending schedule). They only
 hold the scheduled reminder emails: upcoming payment, card expiring,
-payment-setup nudges and failed-payment reminders. Emails triggered by an
-action or event go out immediately. On upgrade the hours are copied once
-from the current Genius Appointments send windows; after that the two are
-independent. At least one day must stay on (`Setting.alarm.sendWindows`,
-`PATCH /api/settings/alarm { sendWindows }`).
+payment-setup nudges and failed-payment reminders. Their worker runs hourly
+at :23, so a reminder that falls due outside the hours waits for the first
+run inside them; an upcoming-payment reminder whose charge happens before
+then is skipped. Emails triggered by an action or event go out immediately.
+On upgrade the hours are copied once from the current Genius Appointments
+send windows (boot log: `[migration] alarm email hours: copied from the
+appointment send windows`); a week with no day on is copied as 09:00–18:00
+every day, the hours those reminders fell back to. After that the two are
+independent. Alarm Monitoring managers edit them: each day that is on needs
+a start before its end (stored as 24-hour `HH:MM`), and at least one day must stay on
+(`Setting.alarm.sendWindows`, `PATCH /api/settings/alarm { sendWindows }`).
 
 ### Other server changes in this release
 - Unexpected server errors answer `{ "error": "server_error" }`; the details
   are in the server log as `[api error]` lines (`logs\server.err.log`).
 - `X-Forwarded-For` is trusted only from loopback and private-network
-  proxies: keep Caddy proxying to `localhost:4000` on the same machine
-  (`HOST=127.0.0.1` recommended).
+  proxies: keep Caddy proxying to `localhost:4000` on the same machine.
+  Listening on 127.0.0.1 only is recommended (`-ListenHost 127.0.0.1` with
+  `deploy.ps1` / `start-server.ps1`, `HOST=127.0.0.1` elsewhere).
 - Repeated slashes in a request path are collapsed (`//api//lots` is
   `/api/lots`), so they cannot slip past a guard.
 
@@ -217,7 +233,7 @@ uses one reminder. The Aria call-time outreach follows the same rule.
 ## How emails look in the inbox
 - **Sender name.** Genius Appointments settings → Email (SMTP) → *Sender
   name* is the name shown next to the `SMTP_FROM` address (default **Mariyam
-  Amir - Treasure Hill**, so inboxes no longer show the bare "mariyama").
+  Amir - Treasure Hill**, so inboxes no longer show the bare mailbox name).
   Blank uses the name in `SMTP_FROM`, if it has one. Alarm Monitoring email
   has its own sender (see
   [Email: which module sends through what](#email-which-module-sends-through-what)).
@@ -487,10 +503,13 @@ closing to the monthly payments.
 ### How it works
 1. **Close the lot.** On the lot page, *Alarm monitoring → Mark closed*
    records `Lot.closing` (a flag and date, deliberately **not** a lot status,
-   so the appointment workers and outbox are unaffected). It is a lot change,
-   so it needs Genius Appointments access, and the card shows only with Alarm
-   Monitoring access: in practice someone with both modules marks lots
-   closed. A lot with a live contract can't be reopened or deleted.
+   so the appointment workers and outbox are unaffected). The card shows
+   with Alarm Monitoring access, and Alarm Monitoring staff can mark a lot
+   closed, change its closing date or reopen it without Genius Appointments
+   access (the one lot change they may make). A lot can't be reopened once
+   its current contract is past draft (unless it was declined or voided), and
+   a lot with any contract can't be deleted (a draft can be deleted first;
+   every other contract is kept as a record).
 2. **Prepare and send the agreement.** *Prepare agreement* prefills the
    purchasers from the lot's buyers. The app generates the agreement PDF
    itself (pdfkit, `services/contracts/agreementPdf.js`; the terms text comes

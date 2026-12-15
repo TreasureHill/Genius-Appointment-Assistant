@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../api';
-import { useAuth } from '../../auth.jsx';
 import { fmtDateTime } from '../../time';
 import { ContractStatusBadge } from './bits.jsx';
 import ContractSendModal from './ContractSendModal.jsx';
@@ -48,11 +47,9 @@ function fromLegacyLot(l) {
 }
 
 export default function NewContractModal({ onClose, onCreated }) {
-  // Lots are marked closed with Mark closed in the Alarm monitoring card of
-  // their lot page. The lot page is a Genius Appointments page and the card
-  // needs Alarm Monitoring, so closing a lot takes both modules (or admin);
-  // everyone here already has Alarm Monitoring.
-  const canBoard = useAuth().can('appointments');
+  // Lots are marked closed with Mark closed in the Alarm Monitoring card of
+  // their lot page, which Alarm Monitoring staff open too (everyone here has
+  // Alarm Monitoring): a lot that still has to close links to its lot page.
   const [q, setQ] = useState('');
   // null = not chosen yet: 'all' until the server says closed lots are required.
   const [filter, setFilter] = useState(null);
@@ -162,17 +159,9 @@ export default function NewContractModal({ onClose, onCreated }) {
         <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
           {closedOnly ? (
             <>
-              Choose a closed lot{legacy ? '' : ' (Alarm Monitoring settings require the home to have closed; lots that have not closed are listed but cannot be picked)'}.{' '}
-              {canBoard ? (
-                <>
-                  To close a lot, open it from the <Link to="/board">Board</Link> and use <em>Mark closed</em> in its Alarm monitoring card.
-                </>
-              ) : (
-                <>
-                  Marking a lot closed (<em>Mark closed</em> on its lot page) needs both Genius Appointments and Alarm Monitoring access, so ask an
-                  admin or a colleague who has both.
-                </>
-              )}
+              Choose a closed lot{legacy ? '' : ' (Alarm Monitoring settings require the home to have closed; a lot that has not closed links to its lot page instead)'}.{' '}
+              To close a lot, open its lot page (from the list below or the <Link to="/board">Board</Link>) and use <em>Mark closed</em> in its
+              Alarm Monitoring card.
             </>
           ) : (
             <>
@@ -231,6 +220,28 @@ export default function NewContractModal({ onClose, onCreated }) {
                   ? `appointment ${fmtDateTime(l.calendlyEvent.startTime)}`
                   : LOT_STATUS_LABEL[l.status] || '';
               const projectName = (l.project && (l.project.marketingName || l.project.name)) || '';
+              const summary = (
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <strong>Lot {l.lotNumber}</strong>
+                  {projectName ? <span className="muted"> · {projectName}</span> : null}
+                  {l.address ? <span className="muted"> · {l.address}</span> : null}
+                  <div className="muted" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {buyers || 'no buyers'}
+                    {when ? ` · ${when}` : ''}
+                  </div>
+                </div>
+              );
+              // Not closed yet (and closed lots are required): its lot page,
+              // where Mark closed is, instead of a row that cannot be picked.
+              if (needsClosing && !has) {
+                return (
+                  <Link key={l._id} to={`/lots/${l._id}`} className="ct-lot-pick-close" title="Open the lot page to mark it closed">
+                    {summary}
+                    <span className="badge pending">not closed</span>
+                    <span className="ct-lot-pick-go">Open lot to close it →</span>
+                  </Link>
+                );
+              }
               return (
                 <button
                   key={l._id}
@@ -239,15 +250,7 @@ export default function NewContractModal({ onClose, onCreated }) {
                   onClick={() => pick(l)}
                   title={has ? 'This lot already has a contract' : needsClosing ? 'Mark the lot closed first (Alarm Monitoring settings require it)' : 'Prepare its agreement'}
                 >
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <strong>Lot {l.lotNumber}</strong>
-                    {projectName ? <span className="muted"> · {projectName}</span> : null}
-                    {l.address ? <span className="muted"> · {l.address}</span> : null}
-                    <div className="muted" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {buyers || 'no buyers'}
-                      {when ? ` · ${when}` : ''}
-                    </div>
-                  </div>
+                  {summary}
                   {l.closing && l.closing.closed ? <span className="badge closed">Closed</span> : needsClosing ? <span className="badge pending">not closed</span> : null}
                   {has ? (
                     <>
