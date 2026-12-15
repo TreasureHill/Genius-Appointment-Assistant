@@ -74,6 +74,20 @@ const monitoring = (page, level = 'staff') => (
 // card (access.js LOT_PAGE_MODULES).
 const lotPages = (page) => <RequireAccess anyOf={LOT_PAGE_MODULES}>{page}</RequireAccess>;
 
+// /settings is also DocuSign's consent redirect (DOCUSIGN_REDIRECT_URI
+// defaults to APP_URL/settings, the address registered in DocuSign): after
+// "Grant consent" DocuSign sends the browser back with ?code=… (or ?error=…
+// when refused). The DocuSign card is in Alarm Monitoring settings, so that
+// return goes there instead of Genius Appointments settings.
+function SettingsRoute() {
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  if (params.has('code') || params.has('error')) {
+    return <Navigate to="/contracts/settings?tab=integrations" replace />;
+  }
+  return appointments(<Settings />, 'manager');
+}
+
 export default function App() {
   return (
     <Routes>
@@ -116,7 +130,7 @@ export default function App() {
         <Route path="/calendly" element={appointments(<CalendlyEvents />)} />
         <Route path="/reports" element={appointments(<Reports />)} />
         <Route path="/reviews" element={appointments(<Reviews />)} />
-        <Route path="/settings" element={appointments(<Settings />, 'manager')} />
+        <Route path="/settings" element={<SettingsRoute />} />
         {/* Alarm Monitoring. Sub-pages are static segments, declared before
             the dynamic contract page so the intent is explicit. */}
         <Route path="/contracts" element={monitoring(<Contracts />)} />

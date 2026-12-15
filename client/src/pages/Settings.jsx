@@ -1130,7 +1130,7 @@ export default function Settings() {
         </p>
         <div className="muted" style={{ marginBottom: 8 }}>
           Host: {smtp.host || '—'} · From: {smtp.from || '—'} ·{' '}
-          {smtp.configured ? 'configured in .env' : 'not configured: set SMTP_HOST, SMTP_USER and SMTP_FROM in .env'}
+          {smtp.configured ? 'configured in .env' : 'not configured: set SMTP_HOST and SMTP_FROM in .env (plus SMTP_USER and SMTP_PASS if the mailbox needs a login)'}
         </div>
         <div>
           Last check: <Health h={smtp.health} />

@@ -315,6 +315,16 @@ As built:
   appointment email); `/contracts/settings` becomes "Alarm Monitoring settings",
   its Email tab shows the Resend status, sender and a test, with no provider
   choice. MonitoringNav hides Revenue and Settings for monitoring staff.
+  Unsaved changes in an Alarm Monitoring settings tab ask before a tab
+  switch and before leaving the page inside the app (links, menu, module
+  switcher, Back/Forward: `main.jsx` uses a data router so the page can call
+  `useBlocker`); the browser still warns on reload or close. The Reminders &
+  emails save sends only what changed: fields that differ from the loaded
+  settings, and the email hours by day (a changed day whole, plus every
+  day's on/off when one changed). If the server refuses hours this screen
+  found valid, the page reads the settings again and shows the saved hours.
+  DocuSign's consent return (`/settings?code=…`, the default redirect URI)
+  is forwarded to the Integrations tab of Alarm Monitoring settings.
 - Dashboard hides alarm tiles without monitoring access; Lot detail hides the
   alarm card; Board hides contract badges.
 - Board and lot pages (`/board`, `/lots/:id`, as built): open with either
@@ -324,7 +334,12 @@ As built:
   says so; the lot page shows a read-only *Lot details* card instead of the
   appointment cards), apart from the Alarm monitoring card (Mark closed,
   Change date, Reopen lot, the contract). Monitoring-only users reach them
-  from Contracts, Clients, a contract page or the New contract dialog.
+  from Contracts, Clients, a contract page or the New contract dialog. The
+  contract card has a "Lot closing" section in every contract state: Mark
+  closed while the lot is open (also under a draft prepared before closing),
+  Change date once it is closed, and Reopen lot where the server allows it
+  (no contract, a draft, or a declined or voided envelope). The read-only
+  Board shows the buyers in one column.
 - Staff-visible differences (as built): Genius Appointments staff get no
   Settings item, no Pause sending on the Queue and no Sync now on Calendly
   events; Alarm Monitoring staff get no Revenue or Settings (menu and

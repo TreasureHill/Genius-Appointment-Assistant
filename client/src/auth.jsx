@@ -27,6 +27,9 @@ const CHECK_EVERY_MS = 5000;
 
 const SIGNED_OUT = 'You were signed out because your session ended or your access changed. Sign in again to continue.';
 const SIGNED_OUT_ELSEWHERE = 'This browser was signed out in another tab or window. Sign in again to continue.';
+// /me failed with a server error (or no answer) while nobody is signed in
+// here: the sign-in page says so instead of showing a bare form.
+const SERVER_DOWN = 'The server could not be reached to check your sign-in. Try again in a moment.';
 
 // Tell the other tabs what changed: only the kind and a time, nothing about
 // the person.
@@ -105,6 +108,8 @@ export function AuthProvider({ children }) {
   // GET /api/auth/me and take the answer. 401 / 403: nobody is signed in, so
   // back to the sign-in page, with a notice when someone was signed in here.
   // A network blip while signed in keeps the user; the next call will tell.
+  // Without a user (first load), a server error or no answer leaves the
+  // sign-in page with SERVER_DOWN.
   const refresh = useCallback(
     async ({ reason = '' } = {}) => {
       readSeq.current += 1;
@@ -129,8 +134,12 @@ export function AuthProvider({ children }) {
           if (userRef.current) {
             confirmedAt.current = Date.now();
             setNotice(reason === 'logout' ? SIGNED_OUT_ELSEWHERE : SIGNED_OUT);
+          } else {
+            setNotice((n) => (n === SERVER_DOWN ? '' : n));
           }
           setUser(null);
+        } else if (!userRef.current && (status === 0 || status >= 500)) {
+          setNotice(SERVER_DOWN);
         }
         return null;
       } finally {

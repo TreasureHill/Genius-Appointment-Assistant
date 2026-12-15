@@ -16,7 +16,7 @@ import { Dot, HealthLine, Help, Msg } from './shared.jsx';
 // address, sends a short test email.
 
 const WHAT_GOES = [
-  'Contract emails: signing requests, reminders and confirmations',
+  'Contract emails: signed-agreement confirmations and cancellation notices',
   'Homeowner portal invites and password resets',
   'Pay links, welcome packets and receipts',
   'Payment reminders and failed-payment notices',

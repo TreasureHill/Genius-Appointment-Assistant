@@ -307,6 +307,30 @@ function AddLotModal({ projects, defaultProjectId, onClose, onCreated }) {
   );
 }
 
+// Every buyer in one cell: the read-only board (Alarm Monitoring without
+// Genius Appointments), where three buyer columns would push the status,
+// the contract badge and Open past the right edge of a laptop screen.
+function BuyersCell({ buyers }) {
+  const list = Object.keys(ROLE_LABELS)
+    .map((role) => (buyers || []).find((b) => b && b.role === role))
+    .filter((b) => b && (b.name || b.email || b.phone));
+  if (!list.length) return <span className="muted">—</span>;
+  return (
+    <div style={{ display: 'grid', gap: 6 }}>
+      {list.map((b) => (
+        <div key={b.role}>
+          {list.length > 1 && (
+            <div className="muted" style={{ fontSize: 10.5, textTransform: 'uppercase', letterSpacing: 0.3 }}>
+              {ROLE_LABELS[b.role]}
+            </div>
+          )}
+          <BuyerCell buyer={b} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function ProjectBoard() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { can } = useAuth();
@@ -346,7 +370,13 @@ export default function ProjectBoard() {
   const [busyLotId, setBusyLotId] = useState(null);
   const [sendMsg, setSendMsg] = useState('');
   const [sending, setSending] = useState(false);
-  const [loadError, setLoadError] = useState('');
+  // The two loads report separately, so a failure is never hidden by the
+  // other one answering after it (or shown as an empty project).
+  const [projectsError, setProjectsError] = useState('');
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [lotsError, setLotsError] = useState('');
+  // The selection the lots on screen were loaded for (null before any answer).
+  const [lotsKey, setLotsKey] = useState(null);
   const [showAdd, setShowAdd] = useState(false);
   const [queue, setQueue] = useState(null);
   const [page, setPage] = useState(1);
@@ -361,7 +391,7 @@ export default function ProjectBoard() {
         // throw and blank the page.
         const arr = Array.isArray(list) ? list : [];
         setProjects(arr);
-        setLoadError('');
+        setProjectsError('');
         // Reconcile any saved selection (URL / localStorage) against the projects
         // that actually exist. Without this, a deleted or stale project id leaves
         // the board querying a phantom project — empty table, nothing highlighted,
@@ -374,7 +404,8 @@ export default function ProjectBoard() {
           return arr.length ? new Set([arr[0]._id]) : new Set();
         });
       })
-      .catch((e) => setLoadError('Could not load projects: ' + authErrorText(e)));
+      .catch((e) => setProjectsError('Could not load projects: ' + authErrorText(e)))
+      .finally(() => setProjectsLoaded(true));
     if (canWork) {
       api
         .get('/api/settings')
@@ -389,24 +420,36 @@ export default function ProjectBoard() {
     if (!selectedIdsKey) {
       setLots([]);
       setSelected(new Set());
+      setLotsError('');
+      setLotsKey('');
       localStorage.setItem('board:project', '');
       setSearchParams({}, { replace: true });
-      return;
+      return undefined;
     }
     localStorage.setItem('board:project', selectedIdsKey);
     setSearchParams({ project: selectedIdsKey }, { replace: true });
+    // An answer for a selection that has changed since is dropped.
+    let stale = false;
     api
       .get(`/api/lots?projects=${selectedIdsKey}&limit=1000`)
       .then((l) => {
+        if (stale) return;
         setLots(Array.isArray(l) ? l : []);
         setSelected(new Set());
-        setLoadError('');
+        setLotsError('');
+        setLotsKey(selectedIdsKey);
       })
       .catch((e) => {
+        if (stale) return;
         setLots([]);
-        setLoadError('Could not load lots: ' + authErrorText(e));
+        setLotsError('Could not load lots: ' + authErrorText(e));
+        setLotsKey(selectedIdsKey);
       });
+    return () => {
+      stale = true;
+    };
   }, [selectedIdsKey]);
+  const lotsLoading = Boolean(selectedIdsKey) && lotsKey !== selectedIdsKey;
 
   function toggleProjectId(id) {
     setSelectedProjectIds((prev) => {
@@ -769,8 +812,10 @@ export default function ProjectBoard() {
     return (
       <div>
         <h1>Board</h1>
-        {loadError ? (
-          <div className="card alert alert-err">{loadError}</div>
+        {projectsError ? (
+          <div className="card alert alert-err">{projectsError}</div>
+        ) : !projectsLoaded ? (
+          <div className="muted">Loading projects…</div>
         ) : canWork ? (
           <div className="muted">
             No projects yet. <Link to="/import">Import a sheet</Link> to create lots under a project.
@@ -782,9 +827,10 @@ export default function ProjectBoard() {
     );
   }
 
-  // Columns: select, project (several projects), lot, address, three buyers,
-  // status, then reminders / comms / last contact (Genius Appointments), actions.
-  const colCount = (canWork ? 1 : 0) + (showProjectCol ? 1 : 0) + 6 + (canWork ? 3 : 0) + 1;
+  // Columns: select, project (several projects), lot, address, the three
+  // buyers (one Buyers column on the read-only board), status, then
+  // reminders / comms / last contact (Genius Appointments), actions.
+  const colCount = (canWork ? 1 : 0) + (showProjectCol ? 1 : 0) + 3 + (canWork ? 3 : 1) + (canWork ? 3 : 0) + 1;
 
   return (
     <div>
@@ -849,11 +895,11 @@ export default function ProjectBoard() {
         </div>
       </div>
 
-      {loadError && (
-        <div className="card alert alert-err" style={{ marginTop: 12 }}>
-          {loadError}
+      {[projectsError, lotsError].filter(Boolean).map((text) => (
+        <div key={text} className="card alert alert-err" style={{ marginTop: 12 }}>
+          {text}
         </div>
-      )}
+      ))}
 
       <div className="tiles" style={{ marginTop: 16 }}>
         <Tile
@@ -990,9 +1036,15 @@ export default function ProjectBoard() {
               {showProjectCol && <th style={{ minWidth: 140 }}>Project</th>}
               <th style={{ minWidth: 70 }}>Lot #</th>
               <th style={{ minWidth: 140 }}>Address</th>
-              <th style={{ minWidth: 200 }}>{ROLE_LABELS.buyer}</th>
-              <th style={{ minWidth: 200 }}>{ROLE_LABELS.coBuyer}</th>
-              <th style={{ minWidth: 200 }}>{ROLE_LABELS.thirdBuyer}</th>
+              {canWork ? (
+                <>
+                  <th style={{ minWidth: 200 }}>{ROLE_LABELS.buyer}</th>
+                  <th style={{ minWidth: 200 }}>{ROLE_LABELS.coBuyer}</th>
+                  <th style={{ minWidth: 200 }}>{ROLE_LABELS.thirdBuyer}</th>
+                </>
+              ) : (
+                <th style={{ minWidth: 180 }}>Buyers</th>
+              )}
               <th style={{ minWidth: 140 }}>Status</th>
               {canWork && (
                 <>
@@ -1041,15 +1093,23 @@ export default function ProjectBoard() {
                     )}
                   </td>
                   <td>{lot.address || <span className="muted">—</span>}</td>
-                  <td>
-                    <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'buyer')} />
-                  </td>
-                  <td>
-                    <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'coBuyer')} />
-                  </td>
-                  <td>
-                    <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'thirdBuyer')} />
-                  </td>
+                  {canWork ? (
+                    <>
+                      <td>
+                        <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'buyer')} />
+                      </td>
+                      <td>
+                        <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'coBuyer')} />
+                      </td>
+                      <td>
+                        <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'thirdBuyer')} />
+                      </td>
+                    </>
+                  ) : (
+                    <td>
+                      <BuyersCell buyers={lot.buyers} />
+                    </td>
+                  )}
                   <td>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1147,11 +1207,15 @@ export default function ProjectBoard() {
                 <td colSpan={colCount} className="muted" style={{ textAlign: 'center', padding: 24 }}>
                   {selectedProjectIds.size === 0
                     ? 'Select a project above to see its lots.'
-                    : lots.length === 0
-                      ? canWork
-                        ? 'This project has no lots yet. Import a sheet to add some.'
-                        : 'This project has no lots yet.'
-                      : 'No lots match your filters.'}
+                    : lotsError
+                      ? 'The lots could not be loaded.'
+                      : lotsLoading
+                        ? 'Loading lots…'
+                        : lots.length === 0
+                          ? canWork
+                            ? 'This project has no lots yet. Import a sheet to add some.'
+                            : 'This project has no lots yet.'
+                          : 'No lots match your filters.'}
                 </td>
               </tr>
             )}

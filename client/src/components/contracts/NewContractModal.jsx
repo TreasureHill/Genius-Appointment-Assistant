@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../api';
 import { fmtDateTime } from '../../time';
 import { ContractStatusBadge } from './bits.jsx';
 import ContractSendModal from './ContractSendModal.jsx';
+import { useDialogFocus } from './dialog.jsx';
 import { errText, fmtDay } from './fmt.js';
 import './ct-admin.css';
 
@@ -29,6 +30,25 @@ const FILTERS = [
   { value: 'appointment', label: 'Appointment booked' },
 ];
 const LOT_STATUS_LABEL = { scheduled: 'appointment booked', completed: 'appointment done', contacted: 'contacted', pending: 'pending' };
+
+// The picker's dialog card (dialog.jsx useDialogFocus): Tab and Shift+Tab
+// stay inside it, Escape closes it (not while a lot is opening), and the
+// focus goes back to the button that opened it. The search box starts with
+// the focus. Once a lot is picked the send dialog replaces it with its own.
+function PickerDialog({ onClose, busy, initialFocus, children }) {
+  const cardRef = useRef(null);
+  useDialogFocus(cardRef, onClose, { closeDisabled: busy });
+  useEffect(() => {
+    if (initialFocus && initialFocus.current) initialFocus.current.focus({ preventScroll: true });
+  }, [initialFocus]);
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div ref={cardRef} tabIndex={-1} className="card" role="dialog" aria-modal="true" aria-labelledby="ct-newc-title" onClick={(e) => e.stopPropagation()}>
+        {children}
+      </div>
+    </div>
+  );
+}
 
 // The old /api/lots rows → the candidate-lots row shape.
 function fromLegacyLot(l) {
@@ -60,6 +80,7 @@ export default function NewContractModal({ onClose, onCreated }) {
   const [err, setErr] = useState('');
   const [lot, setLot] = useState(null);
   const [opening, setOpening] = useState('');
+  const searchRef = useRef(null);
 
   const effectiveFilter = filter || (requireClosedLot ? 'closed' : 'all');
 
@@ -105,14 +126,6 @@ export default function NewContractModal({ onClose, onCreated }) {
     };
   }, [q, effectiveFilter, legacy]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
-    function onKey(e) {
-      if (e.key === 'Escape' && !opening) onClose();
-    }
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [opening, onClose]);
-
   async function pick(l) {
     setOpening(l._id);
     setErr('');
@@ -147,127 +160,125 @@ export default function NewContractModal({ onClose, onCreated }) {
   })();
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="card" role="dialog" aria-modal="true" aria-labelledby="ct-newc-title" onClick={(e) => e.stopPropagation()}>
-        <div className="ct-head">
-          <h2 id="ct-newc-title">New monitoring contract</h2>
-          <div style={{ flex: 1 }} />
-          <button type="button" className="secondary small" onClick={onClose}>
-            Close
-          </button>
-        </div>
-        <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
-          {closedOnly ? (
-            <>
-              Choose a closed lot{legacy ? '' : ' (Alarm Monitoring settings require the home to have closed; a lot that has not closed links to its lot page instead)'}.{' '}
-              To close a lot, open its lot page (from the list below or the <Link to="/board">Board</Link>) and use <em>Mark closed</em> in its
-              Alarm Monitoring card.
-            </>
-          ) : (
-            <>
-              Choose any lot with buyers: a closed home, a booked appointment, or any lot at all. The buyers, address, project and model prefill
-              the agreement. Lots that already have a contract are listed but cannot be picked.
-            </>
-          )}
-        </p>
-        <input autoFocus placeholder="Search lot #, address, buyer, email or phone…" value={q} onChange={(e) => setQ(e.target.value)} style={{ marginBottom: 8 }} aria-label="Search lots" />
-        {!legacy && (
-          <div className="toolbar" style={{ marginBottom: 8, padding: '8px 10px' }}>
-            <div className="chip-group" role="group" aria-label="Which lots">
-              {FILTERS.map((f) => (
-                <button key={f.value} type="button" className={`chip${effectiveFilter === f.value ? ' active' : ''}`} onClick={() => setFilter(f.value)} aria-pressed={effectiveFilter === f.value}>
-                  {f.label}
-                </button>
-              ))}
-            </div>
-            <div style={{ flex: 1 }} />
-            <span className="muted" style={{ fontSize: 12 }}>
-              {loading ? 'Loading…' : lots ? `${lots.length} ${lots.length === 1 ? 'lot' : 'lots'}` : ''}
-            </span>
-          </div>
-        )}
-        {legacy && (
-          <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
-            This server does not have the lot picker filters yet (closed lots only). Deploy the monitoring v2 server build to start agreements from
-            appointment-booked lots too.
-          </div>
-        )}
-        {err && (
-          <div className="error" role="alert">
-            {err}
-          </div>
-        )}
-        {lots == null ? (
-          <div className="muted" style={{ padding: 12 }}>
-            Loading…
-          </div>
-        ) : lots.length === 0 ? (
-          <div className="muted" style={{ padding: 12 }}>
-            {emptyText}
-          </div>
-        ) : (
-          <div className="ct-lot-pick" style={loading ? { opacity: 0.6 } : undefined}>
-            {lots.map((l) => {
-              const has = Boolean(l.contract);
-              const needsClosing = requireClosedLot === true && !(l.closing && l.closing.closed);
-              const buyers = (l.buyers || [])
-                .map((b) => b.name)
-                .filter(Boolean)
-                .join(', ');
-              const when = l.closing && l.closing.closed
-                ? `closed ${fmtDay(l.closing.closingDate) || ''}`.trim()
-                : l.calendlyEvent && l.calendlyEvent.startTime
-                  ? `appointment ${fmtDateTime(l.calendlyEvent.startTime)}`
-                  : LOT_STATUS_LABEL[l.status] || '';
-              const projectName = (l.project && (l.project.marketingName || l.project.name)) || '';
-              const summary = (
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <strong>Lot {l.lotNumber}</strong>
-                  {projectName ? <span className="muted"> · {projectName}</span> : null}
-                  {l.address ? <span className="muted"> · {l.address}</span> : null}
-                  <div className="muted" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {buyers || 'no buyers'}
-                    {when ? ` · ${when}` : ''}
-                  </div>
-                </div>
-              );
-              // Not closed yet (and closed lots are required): its lot page,
-              // where Mark closed is, instead of a row that cannot be picked.
-              if (needsClosing && !has) {
-                return (
-                  <Link key={l._id} to={`/lots/${l._id}`} className="ct-lot-pick-close" title="Open the lot page to mark it closed">
-                    {summary}
-                    <span className="badge pending">not closed</span>
-                    <span className="ct-lot-pick-go">Open lot to close it →</span>
-                  </Link>
-                );
-              }
-              return (
-                <button
-                  key={l._id}
-                  type="button"
-                  disabled={has || needsClosing || !!opening}
-                  onClick={() => pick(l)}
-                  title={has ? 'This lot already has a contract' : needsClosing ? 'Mark the lot closed first (Alarm Monitoring settings require it)' : 'Prepare its agreement'}
-                >
-                  {summary}
-                  {l.closing && l.closing.closed ? <span className="badge closed">Closed</span> : needsClosing ? <span className="badge pending">not closed</span> : null}
-                  {has ? (
-                    <>
-                      <span className="muted" style={{ fontSize: 12 }}>
-                        {l.contract.number}
-                      </span>
-                      <ContractStatusBadge status={l.contract.status} />
-                    </>
-                  ) : opening === l._id ? (
-                    <span className="muted">Opening…</span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-        )}
+    <PickerDialog onClose={onClose} busy={Boolean(opening)} initialFocus={searchRef}>
+      <div className="ct-head">
+        <h2 id="ct-newc-title">New monitoring contract</h2>
+        <div style={{ flex: 1 }} />
+        <button type="button" className="secondary small" onClick={onClose}>
+          Close
+        </button>
       </div>
-    </div>
+      <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
+        {closedOnly ? (
+          <>
+            Choose a closed lot{legacy ? '' : ' (Alarm Monitoring settings require the home to have closed; a lot that has not closed links to its lot page instead)'}.{' '}
+            To close a lot, open its lot page (from the list below or the <Link to="/board">Board</Link>) and use <em>Mark closed</em> in its
+            Alarm Monitoring card.
+          </>
+        ) : (
+          <>
+            Choose any lot with buyers: a closed home, a booked appointment, or any lot at all. The buyers, address, project and model prefill
+            the agreement. Lots that already have a contract are listed but cannot be picked.
+          </>
+        )}
+      </p>
+      <input ref={searchRef} placeholder="Search lot #, address, buyer, email or phone…" value={q} onChange={(e) => setQ(e.target.value)} style={{ marginBottom: 8 }} aria-label="Search lots" />
+      {!legacy && (
+        <div className="toolbar" style={{ marginBottom: 8, padding: '8px 10px' }}>
+          <div className="chip-group" role="group" aria-label="Which lots">
+            {FILTERS.map((f) => (
+              <button key={f.value} type="button" className={`chip${effectiveFilter === f.value ? ' active' : ''}`} onClick={() => setFilter(f.value)} aria-pressed={effectiveFilter === f.value}>
+                {f.label}
+              </button>
+            ))}
+          </div>
+          <div style={{ flex: 1 }} />
+          <span className="muted" style={{ fontSize: 12 }}>
+            {loading ? 'Loading…' : lots ? `${lots.length} ${lots.length === 1 ? 'lot' : 'lots'}` : ''}
+          </span>
+        </div>
+      )}
+      {legacy && (
+        <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+          This server does not have the lot picker filters yet (closed lots only). Deploy the monitoring v2 server build to start agreements from
+          appointment-booked lots too.
+        </div>
+      )}
+      {err && (
+        <div className="error" role="alert">
+          {err}
+        </div>
+      )}
+      {lots == null ? (
+        <div className="muted" style={{ padding: 12 }}>
+          Loading…
+        </div>
+      ) : lots.length === 0 ? (
+        <div className="muted" style={{ padding: 12 }}>
+          {emptyText}
+        </div>
+      ) : (
+        <div className="ct-lot-pick" style={loading ? { opacity: 0.6 } : undefined}>
+          {lots.map((l) => {
+            const has = Boolean(l.contract);
+            const needsClosing = requireClosedLot === true && !(l.closing && l.closing.closed);
+            const buyers = (l.buyers || [])
+              .map((b) => b.name)
+              .filter(Boolean)
+              .join(', ');
+            const when = l.closing && l.closing.closed
+              ? `closed ${fmtDay(l.closing.closingDate) || ''}`.trim()
+              : l.calendlyEvent && l.calendlyEvent.startTime
+                ? `appointment ${fmtDateTime(l.calendlyEvent.startTime)}`
+                : LOT_STATUS_LABEL[l.status] || '';
+            const projectName = (l.project && (l.project.marketingName || l.project.name)) || '';
+            const summary = (
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <strong>Lot {l.lotNumber}</strong>
+                {projectName ? <span className="muted"> · {projectName}</span> : null}
+                {l.address ? <span className="muted"> · {l.address}</span> : null}
+                <div className="muted" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {buyers || 'no buyers'}
+                  {when ? ` · ${when}` : ''}
+                </div>
+              </div>
+            );
+            // Not closed yet (and closed lots are required): its lot page,
+            // where Mark closed is, instead of a row that cannot be picked.
+            if (needsClosing && !has) {
+              return (
+                <Link key={l._id} to={`/lots/${l._id}`} className="ct-lot-pick-close" title="Open the lot page to mark it closed">
+                  {summary}
+                  <span className="badge pending">not closed</span>
+                  <span className="ct-lot-pick-go">Open lot to close it →</span>
+                </Link>
+              );
+            }
+            return (
+              <button
+                key={l._id}
+                type="button"
+                disabled={has || needsClosing || !!opening}
+                onClick={() => pick(l)}
+                title={has ? 'This lot already has a contract' : needsClosing ? 'Mark the lot closed first (Alarm Monitoring settings require it)' : 'Prepare its agreement'}
+              >
+                {summary}
+                {l.closing && l.closing.closed ? <span className="badge closed">Closed</span> : needsClosing ? <span className="badge pending">not closed</span> : null}
+                {has ? (
+                  <>
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      {l.contract.number}
+                    </span>
+                    <ContractStatusBadge status={l.contract.status} />
+                  </>
+                ) : opening === l._id ? (
+                  <span className="muted">Opening…</span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </PickerDialog>
   );
 }

@@ -34,6 +34,10 @@ import './ct-account.css';
 //   awaiting payment → documents, invite status, Resend invite, payment link
 //   active / past due / unpaid → numbers, reminder + invoice toggles
 //   cancelled → documents + Prepare a new agreement (restart / new owner)
+//   with a contract → "Lot closing": Mark closed (an agreement prepared
+//     before closing) or Change date, and Reopen lot while the agreement is
+//     a draft or its envelope was declined / voided (the server refuses it
+//     once one is out for signing or signed)
 //   always → last 5 events and a link to the full contract
 //
 // After an envelope action the card re-reads the lot every 10 s for 3 min
@@ -47,6 +51,9 @@ import './ct-account.css';
 // are ActionDialog instances, not window.confirm / prompt.
 const POLL_MS = 10_000;
 const POLL_FOR_MS = 180_000;
+// Contract states in which the server lets a lot be reopened
+// (services/contracts/status.js canReopenLot; with no contract it always can).
+const REOPENABLE = ['draft', 'declined', 'voided'];
 
 export function ShieldIcon({ size = 18 }) {
   return (
@@ -270,6 +277,9 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   const [closingDate, setClosingDate] = useState(todayInput());
   // 'YYYY-MM-DD' while the closing date is being changed, else null.
   const [newDate, setNewDate] = useState(null);
+  // Change date gets the focus back when its editor closes.
+  const changeBtnRef = useRef(null);
+  const focusChange = useRef(false);
   const [busy, setBusy] = useState('');
   const [msg, setMsg] = useState('');
   const [consentUrl, setConsentUrl] = useState('');
@@ -288,6 +298,12 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
 
   // Stop polling on unmount, and as soon as the envelope leaves "sent".
   useEffect(() => () => clearTimeout(pollRef.current.timer), []);
+  useEffect(() => {
+    if (newDate == null && focusChange.current) {
+      focusChange.current = false;
+      if (changeBtnRef.current) changeBtnRef.current.focus();
+    }
+  }, [newDate]);
   useEffect(() => {
     if (polling && c && c.status !== 'sent') stopPolling();
   }, [c && c.status]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -341,9 +357,16 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   }
   const reopen = () => setDialog({ kind: 'reopen' });
   // A closed lot's closing date (POST /closing with closed: true again).
+  const savedDate = toDateInput(closing.closingDate);
+  const startChangeDate = () => setNewDate(savedDate || todayInput());
+  function closeDateEditor() {
+    focusChange.current = true;
+    setNewDate(null);
+  }
   async function changeDate() {
+    if (!newDate || newDate === savedDate) return;
     const r = await act('date', () => api.post(`/api/lots/${lot._id}/closing`, { closed: true, closingDate: newDate }), 'Closing date changed.');
-    if (r) setNewDate(null);
+    if (r) closeDateEditor();
   }
 
   // --- envelope ------------------------------------------------------------
@@ -489,6 +512,80 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   // Monitoring $32.99 a month + HST"; blank until Settings has answered.
   const pricesPhrase = packagesPhrase(pricing);
 
+  // A closed lot's new closing date. Escape cancels; the focus goes to the
+  // date when it opens and back to Change date when it closes.
+  const dateEditor = newDate != null && (
+    <div
+      className="ct-actions"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !busy) {
+          e.stopPropagation();
+          closeDateEditor();
+        }
+      }}
+    >
+      <div style={{ minWidth: 170 }}>
+        <label htmlFor="ct-closing-date-new">New closing date</label>
+        <input id="ct-closing-date-new" type="date" value={newDate} autoFocus onChange={(e) => setNewDate(e.target.value)} />
+      </div>
+      <div style={{ alignSelf: 'flex-end', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button className="secondary" onClick={changeDate} disabled={!!busy || !newDate || newDate === savedDate} title={newDate === savedDate ? 'Pick a different date to save' : undefined}>
+          {busy === 'date' ? 'Saving…' : 'Save date'}
+        </button>
+        <button className="secondary small" onClick={closeDateEditor} disabled={!!busy}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+  const changeDateButton = (
+    <button ref={changeBtnRef} className="secondary small" onClick={startChangeDate} disabled={!!busy}>
+      Change date
+    </button>
+  );
+
+  // With a contract: the lot's closing under it (the server takes Mark
+  // closed and a new date whatever the contract). Reopen only where the
+  // server allows it (REOPENABLE), so a lot marked closed under a draft can
+  // be reopened without deleting the draft.
+  const closingSection = c && (
+    <div className="ct-section">
+      <div className="ct-label">Lot closing</div>
+      {closing.closed ? (
+        newDate != null ? (
+          dateEditor
+        ) : (
+          <div className="ct-actions" style={{ marginTop: 4 }}>
+            {closedLine}
+            {changeDateButton}
+            {REOPENABLE.includes(c.status) && (
+              <button className="secondary small" onClick={reopen} disabled={!!busy}>
+                Reopen lot
+              </button>
+            )}
+          </div>
+        )
+      ) : (
+        <>
+          <div className="muted" style={{ fontSize: 13 }}>
+            Not closed yet. Mark the lot closed when the home closes.
+          </div>
+          <div className="ct-actions">
+            <div style={{ minWidth: 170 }}>
+              <label htmlFor="ct-closing-date">Closing date</label>
+              <input id="ct-closing-date" type="date" value={closingDate} onChange={(e) => setClosingDate(e.target.value)} />
+            </div>
+            <div style={{ alignSelf: 'flex-end' }}>
+              <button className="secondary" onClick={() => markClosed(false)} disabled={!!busy || !closingDate}>
+                {busy === 'close' ? 'Saving…' : 'Mark closed'}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+
   let body;
   if (!c) {
     body = !closing.closed ? (
@@ -528,28 +625,13 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
           No monitoring agreement yet.
         </p>
         {newDate != null ? (
-          <div className="ct-actions">
-            <div style={{ minWidth: 170 }}>
-              <label htmlFor="ct-closing-date-new">New closing date</label>
-              <input id="ct-closing-date-new" type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)} />
-            </div>
-            <div style={{ alignSelf: 'flex-end', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button className="secondary" onClick={changeDate} disabled={!!busy || !newDate}>
-                {busy === 'date' ? 'Saving…' : 'Save date'}
-              </button>
-              <button className="secondary small" onClick={() => setNewDate(null)} disabled={!!busy}>
-                Cancel
-              </button>
-            </div>
-          </div>
+          dateEditor
         ) : (
           <div className="ct-actions">
             <button onClick={() => setModal(true)} disabled={!!busy}>
               Prepare agreement
             </button>
-            <button className="secondary small" onClick={() => setNewDate(toDateInput(closing.closingDate) || todayInput())} disabled={!!busy}>
-              Change date
-            </button>
+            {changeDateButton}
             <button className="secondary small" onClick={reopen} disabled={!!busy}>
               Reopen lot
             </button>
@@ -679,16 +761,13 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
             {reason ? ` Reason: ${reason}` : ''}
           </div>
           {signerList}
-          <div className="ct-actions">
-            {a.regenerate && (
+          {a.regenerate && (
+            <div className="ct-actions">
               <button onClick={regenerate} disabled={!!busy}>
                 {busy === 'regenerate' ? 'Preparing…' : 'Prepare a new agreement'}
               </button>
-            )}
-            <button className="secondary small" onClick={reopen} disabled={!!busy}>
-              Reopen lot
-            </button>
-          </div>
+            </div>
+          )}
         </>
       );
     } else {
@@ -855,6 +934,12 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
         </>
       );
     }
+    body = (
+      <>
+        {body}
+        {closingSection}
+      </>
+    );
   }
 
   return (

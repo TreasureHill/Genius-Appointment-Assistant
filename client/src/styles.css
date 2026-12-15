@@ -1302,7 +1302,7 @@ tbody tr:last-child td {
   width: auto;
 }
 .schedule-row input[type="time"] {
-  width: 110px;
+  width: 132px;
 }
 .schedule-summary {
   margin-left: auto;
