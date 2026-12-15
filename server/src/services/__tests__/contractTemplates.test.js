@@ -832,7 +832,7 @@ t('router mounts without a database; list / placeholders / unknown key / empty P
   const ph = await call('GET', '/placeholders');
   assert.strictEqual(ph.status, 200);
   assert.ok(ph.json.groups.some((g) => g.key === 'codes'));
-  assert.ok(!/Hockey|Bottoni/.test(JSON.stringify(ph.json)));
+  assert.ok(JSON.stringify(ph.json).includes(templates.sampleCodes().passcode));
   for (const bad of ['nope', '__proto__', 'constructor']) {
     const r = await call('GET', `/${bad}`);
     assert.strictEqual(r.status, 404, bad);
