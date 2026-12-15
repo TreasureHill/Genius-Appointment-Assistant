@@ -270,6 +270,64 @@ async function migrateAlarmDefaults() {
   return result;
 }
 
+// Alarm Monitoring email hours (Setting.alarm.sendWindows) became their own
+// setting when the modules were split. Before, the payment reminder worker
+// sent its scheduled emails inside the Genius Appointments send windows
+// (schedule.sendWindows), so every stored Setting document whose RAW data has
+// no alarm.sendWindows gets a copy of its own stored schedule.sendWindows
+// (all seven days; a missing day or field takes the default) and keeps
+// exactly the hours it has today. A document with no send windows stored is
+// left alone: the schema defaults, the same as the appointment defaults it
+// was using, apply. Raw collection only; the write re-checks that nothing is
+// stored (a stored alarm.sendWindows is never overwritten), so a re-run
+// writes nothing. index.js runs this before anything can save the singleton:
+// any Mongoose save of it stores the schema defaults of every missing path,
+// alarm.sendWindows included, and the copy would never happen. Runs on every
+// boot; a failure is logged and never blocks startup.
+const ALARM_SEND_WINDOWS_MISSING = Object.freeze({ 'alarm.sendWindows': { $exists: false } });
+
+/**
+ * The email hours to store for one raw Setting document (pure): its
+ * schedule.sendWindows as the full seven days, or null when it has none
+ * stored (nothing to copy).
+ * @param {object} raw a raw Setting document
+ * @returns {object|null}
+ */
+function alarmSendWindowsCopy(raw) {
+  const stored = raw && raw.schedule ? raw.schedule.sendWindows : undefined;
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return null;
+  return Setting.fullSendWindows(stored);
+}
+
+/**
+ * @returns {Promise<{copied: number, failed: number}>} documents written and
+ *   failures (a failed read counts as one)
+ */
+async function migrateAlarmSendWindows() {
+  const result = { copied: 0, failed: 0 };
+  let docs;
+  try {
+    docs = await Setting.collection.find({ ...ALARM_SEND_WINDOWS_MISSING }, { projection: { 'schedule.sendWindows': 1 } }).toArray();
+  } catch (err) {
+    result.failed += 1;
+    console.error('[migration] alarm email hours: could not read the settings:', err.message);
+    return result;
+  }
+  for (const raw of docs) {
+    const copy = alarmSendWindowsCopy(raw);
+    if (!copy) continue;
+    try {
+      const r = await Setting.collection.updateOne({ _id: raw._id, ...ALARM_SEND_WINDOWS_MISSING }, { $set: { 'alarm.sendWindows': copy } });
+      if (r && r.modifiedCount) result.copied += 1;
+    } catch (err) {
+      result.failed += 1;
+      console.error(`[migration] alarm email hours: could not copy the appointment send windows (settings ${raw._id}):`, err.message);
+    }
+  }
+  if (result.copied) console.log('[migration] alarm email hours: copied from the appointment send windows');
+  return result;
+}
+
 // Monitoring v2: the editable document / email templates. Inserts only the
 // keys that are missing, so an admin's edits are never overwritten; without a
 // DB connection it logs and returns { inserted: 0, skipped: true }.
@@ -287,6 +345,10 @@ async function seedDocumentTemplates() {
 module.exports = {
   seedDocumentTemplates,
   migrateAlarmDefaults,
+  migrateAlarmSendWindows,
+  // exported for the tests (contractSettingsModules.test.js)
+  alarmSendWindowsCopy,
+  ALARM_SEND_WINDOWS_MISSING,
   // exported for the tests (contractAnalytics.test.js)
   ACCOUNT_COUNTER_DEFAULTS,
   ACCOUNT_COUNTER_FILTER,

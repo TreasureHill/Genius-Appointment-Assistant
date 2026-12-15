@@ -2,6 +2,64 @@ const mongoose = require('mongoose');
 const env = require('../config/env');
 const { DEFAULT_FROM_NAME } = require('../services/emailFormat');
 
+// Per-day-of-week sending hours, one shape for two settings: the Genius
+// Appointments send windows (schedule.sendWindows) and the Alarm Monitoring
+// email hours (alarm.sendWindows). Monday..sunday, each { enabled, start, end }
+// with start / end as 24-hour 'HH:MM' wall-clock times in the schedule
+// timezone. Defaults: Mon–Fri 09:00–21:00, Sat 10:00–18:00, Sun off.
+const SEND_WINDOW_DAYS = Object.freeze(['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']);
+const weekday = Object.freeze({ enabled: true, start: '09:00', end: '21:00' });
+const SEND_WINDOW_DEFAULTS = Object.freeze({
+  monday: weekday,
+  tuesday: weekday,
+  wednesday: weekday,
+  thursday: weekday,
+  friday: weekday,
+  saturday: Object.freeze({ enabled: true, start: '10:00', end: '18:00' }),
+  sunday: Object.freeze({ enabled: false, start: '10:00', end: '18:00' }),
+});
+
+// The schema for one sendWindows group (a fresh object per use).
+function sendWindowsDefinition() {
+  return Object.fromEntries(
+    SEND_WINDOW_DAYS.map((day) => {
+      const d = SEND_WINDOW_DEFAULTS[day];
+      return [
+        day,
+        {
+          enabled: { type: Boolean, default: d.enabled },
+          start: { type: String, default: d.start },
+          end: { type: String, default: d.end },
+        },
+      ];
+    })
+  );
+}
+
+/**
+ * A stored sendWindows value as the full plain shape (pure): all seven days,
+ * each { enabled, start, end }; a missing day or field (or one of the wrong
+ * type) takes its default. Accepts a Mongoose nested value, a plain object or
+ * nothing (= the defaults).
+ * @returns {Object<string, {enabled: boolean, start: string, end: string}>}
+ */
+function fullSendWindows(stored) {
+  const sw = stored && typeof stored.toObject === 'function' ? stored.toObject() : stored;
+  const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const src = isObject(sw) ? sw : {};
+  const out = {};
+  for (const day of SEND_WINDOW_DAYS) {
+    const d = isObject(src[day]) ? src[day] : {};
+    const def = SEND_WINDOW_DEFAULTS[day];
+    out[day] = {
+      enabled: typeof d.enabled === 'boolean' ? d.enabled : def.enabled,
+      start: typeof d.start === 'string' ? d.start : def.start,
+      end: typeof d.end === 'string' ? d.end : def.end,
+    };
+  }
+  return out;
+}
+
 // One configurable monitoring package (Setting.alarm.packages). Prices are
 // snapshotted onto each contract when its package is chosen, so editing
 // these never changes what an existing homeowner pays.
@@ -59,43 +117,7 @@ const SettingSchema = new mongoose.Schema(
       // Per-day-of-week send windows. Reminders + queued sends only fire when
       // the current weekday's window is enabled and the time falls inside it.
       // Outside the window, sends defer to the next open window.
-      sendWindows: {
-        monday: {
-          enabled: { type: Boolean, default: true },
-          start: { type: String, default: '09:00' },
-          end: { type: String, default: '21:00' },
-        },
-        tuesday: {
-          enabled: { type: Boolean, default: true },
-          start: { type: String, default: '09:00' },
-          end: { type: String, default: '21:00' },
-        },
-        wednesday: {
-          enabled: { type: Boolean, default: true },
-          start: { type: String, default: '09:00' },
-          end: { type: String, default: '21:00' },
-        },
-        thursday: {
-          enabled: { type: Boolean, default: true },
-          start: { type: String, default: '09:00' },
-          end: { type: String, default: '21:00' },
-        },
-        friday: {
-          enabled: { type: Boolean, default: true },
-          start: { type: String, default: '09:00' },
-          end: { type: String, default: '21:00' },
-        },
-        saturday: {
-          enabled: { type: Boolean, default: true },
-          start: { type: String, default: '10:00' },
-          end: { type: String, default: '18:00' },
-        },
-        sunday: {
-          enabled: { type: Boolean, default: false },
-          start: { type: String, default: '10:00' },
-          end: { type: String, default: '18:00' },
-        },
-      },
+      sendWindows: sendWindowsDefinition(),
       defaultEmailTemplate: { type: mongoose.Schema.Types.ObjectId, ref: 'Template', default: null },
       defaultSmsTemplate: { type: mongoose.Schema.Types.ObjectId, ref: 'Template', default: null },
     },
@@ -195,6 +217,20 @@ const SettingSchema = new mongoose.Schema(
       pricingUpdatedAt: { type: Date, default: null },
       pricingUpdatedBy: { type: String, default: '' },
       lastStripeCatalogSyncAt: { type: Date, default: null },
+      // Alarm Monitoring email hours: when the payment reminder worker may send
+      // its scheduled emails (upcoming payment, card expiring, payment-setup
+      // nudges, failed-payment reminders), in the schedule timezone (the
+      // shared one). Same shape and defaults as schedule.sendWindows, but its
+      // own setting: Genius Appointments never reads it and the appointment
+      // send windows never gate these emails. Emails a person or an event
+      // triggers (signing invites, pay links, receipts, welcome packets,
+      // admin alerts) are never held. Editable by a monitoring manager
+      // (PATCH /api/settings/alarm, which refuses all days off); a stored
+      // value with every day off still sends 9:00–18:00 every day
+      // (schedule.isWithinReminderHours). Existing installs start from a copy
+      // of their appointment send windows (seedBoot.migrateAlarmSendWindows),
+      // the hours these emails had before the modules were split.
+      sendWindows: sendWindowsDefinition(),
       // Reminder cadence (payment reminder worker).
       failedPaymentReminderDays: { type: [Number], default: [1, 3, 7] },
       maxFailedPaymentReminders: { type: Number, default: 3, min: 0, max: 20 },
@@ -348,4 +384,10 @@ SettingSchema.statics.getSingleton = async function () {
   return doc;
 };
 
-module.exports = mongoose.model('Setting', SettingSchema);
+const Setting = mongoose.model('Setting', SettingSchema);
+// The send-window shape for the boot migration, routes/settings.js and tests.
+Setting.SEND_WINDOW_DAYS = SEND_WINDOW_DAYS;
+Setting.SEND_WINDOW_DEFAULTS = SEND_WINDOW_DEFAULTS;
+Setting.fullSendWindows = fullSendWindows;
+
+module.exports = Setting;

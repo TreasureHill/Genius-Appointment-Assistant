@@ -4,12 +4,19 @@ const { resolveScheduleTimezone } = require('../services/sendWindow');
 const schedule = require('../services/contracts/schedule');
 
 // Monitoring payment emails on a schedule (hourly at minute 23), only inside
-// Alarm Monitoring's sending hours: 9:00–18:00 every day in the business
-// timezone (withinMonitoringHours). The Genius Appointments send windows
+// the Alarm Monitoring email hours: Setting.alarm.sendWindows, a monitoring
+// manager's setting (Monitoring → Settings), per day of the week in the
+// shared schedule timezone (Setting.schedule.timezone, shown to every user);
+// see withinMonitoringHours. The Genius Appointments send windows
 // (Setting.schedule.sendWindows, an appointments manager's setting) never
 // gate these emails: the two modules' settings are separate
-// (docs/users-modules-design.md §1). The timezone is the shared one
-// (Setting.schedule.timezone, shown to every user).
+// (docs/users-modules-design.md §1); existing installs started from a copy of
+// them (seedBoot.migrateAlarmSendWindows). With every day off (only a copied
+// value can be: PATCH /api/settings/alarm refuses it) the hours fall back to
+// 9:00–18:00 every day (schedule.isWithinReminderHours) rather than holding
+// these emails for good. Only the scheduled emails below wait for the hours;
+// emails a person or an event triggers (signing invites, pay links, receipts,
+// welcome packets, admin alerts) are sent at once by their own code.
 // Every knob lives in Setting.alarm (Monitoring → Settings → Reminders):
 //  - "upcoming payment" reminder reminderDaysBefore days before
 //    billing.currentPeriodEnd for ACTIVE contracts (schedule.isReminderDue),
@@ -109,15 +116,18 @@ function failureAnchor(c, openPayment) {
 }
 
 /**
- * Is it Alarm Monitoring's sending time? (pure) 9:00–18:00 every day in the
- * business timezone: schedule.isWithinReminderHours with no send windows. The
- * Genius Appointments send windows are deliberately not passed (see the header).
- * @param {object} setting Setting doc / lean (only its timezone is read)
+ * Is it inside the Alarm Monitoring email hours? (pure) alarm.sendWindows in
+ * the schedule timezone, through schedule.isWithinReminderHours: every day
+ * off, or no hours at all (a plain object without them), means 9:00–18:00
+ * every day. Never reads the Genius Appointments send windows
+ * (schedule.sendWindows), whatever they say (see the header).
+ * @param {object} setting Setting doc / lean (alarm.sendWindows and the timezone are read)
  * @param {Date} [now]
  * @returns {boolean}
  */
 function withinMonitoringHours(setting, now = new Date()) {
-  return schedule.isWithinReminderHours({ sendWindows: null, now, tz: resolveScheduleTimezone(setting) });
+  const sendWindows = setting && setting.alarm ? setting.alarm.sendWindows : undefined;
+  return schedule.isWithinReminderHours({ sendWindows, now, tz: resolveScheduleTimezone(setting) });
 }
 
 // Effective nudge count: a pre-cadence contract nudged once has count 0.
@@ -489,7 +499,7 @@ function start() {
   cron.schedule('23 * * * *', () => {
     runOnce().catch((e) => console.error('[payment-reminders]', e.message));
   });
-  console.log('[payment-reminders] worker started (hourly at :23, 9:00–18:00 in the business timezone)');
+  console.log('[payment-reminders] worker started (hourly at :23, inside the Alarm Monitoring email hours)');
 }
 
 module.exports = { start, runOnce, dueActions, reminderConfig, failureAnchor, sendNudge, tokenSafeKind, futureDate, withinMonitoringHours };

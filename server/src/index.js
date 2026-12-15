@@ -8,6 +8,7 @@ const cors = require('cors');
 const env = require('./config/env');
 const { connect: connectDb } = require('./config/db');
 const { requireAuth, requireAdmin, requireModule, requireAnyModule, readsOrModule } = require('./middleware/auth');
+const access = require('./services/access');
 const {
   migrateUsers,
   seedAdmin,
@@ -18,6 +19,7 @@ const {
   migrateGeniusEmailTemplate,
   seedReviewReps,
   migrateAlarmDefaults,
+  migrateAlarmSendWindows,
   seedDocumentTemplates,
 } = require('./scripts/seedBoot');
 const pricing = require('./services/contracts/pricing');
@@ -134,11 +136,27 @@ const monitoringStaff = requireModule('monitoring');
 // Both modules read projects and lots (monitoring starts contracts from them
 // and filters by project); only Genius Appointments changes them.
 const appointmentsData = readsOrModule(['appointments', 'monitoring'], 'appointments');
+// One lot write is Alarm Monitoring staff work too: POST /api/lots/:id/closing
+// (mark closed, change the closing date, reopen). With alarm.requireClosedLot
+// on a contract needs a closed lot, and "Mark closed" sits on the lot page's
+// Alarm Monitoring card. Decided at the /api/lots mount, on the req.path the
+// lots router matches (below the mount, slashes already collapsed; its
+// routes ignore case and take one trailing slash), so the exception covers
+// exactly what reaches POST /:id/closing and everything else meets
+// appointmentsData. Never an exact-path app route (see /api/contracts below).
+const LOT_CLOSING_PATH = /^\/[^/]+\/closing\/?$/;
+const isLotClosing = (req) => req.method === 'POST' && LOT_CLOSING_PATH.test(String(req.path).toLowerCase());
+function lotClosingStaff(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'unauthenticated' });
+  if (access.can(req.user, 'appointments') || access.can(req.user, 'monitoring')) return next();
+  return res.status(403).json({ error: 'forbidden', message: `This needs ${access.MODULE_LABEL.appointments} or ${access.MODULE_LABEL.monitoring} access` });
+}
+const lotsAccess = (req, res, next) => (isLotClosing(req) ? lotClosingStaff : appointmentsData)(req, res, next);
 
 app.use('/api/users', requireAdmin, usersRoutes);
 app.use('/api/admin', requireAdmin, adminRoutes);
 app.use('/api/projects', appointmentsData, projectsRoutes);
-app.use('/api/lots', appointmentsData, lotsRoutes);
+app.use('/api/lots', lotsAccess, lotsRoutes);
 app.use('/api/templates', appointmentsStaff, templatesRoutes);
 app.use('/api/sheets', appointmentsStaff, sheetsRoutes);
 app.use('/api/messages', appointmentsStaff, messagesRoutes);
@@ -203,6 +221,11 @@ module.exports = app;
 
 async function main() {
   await connectDb();
+  // First, before anything can save the Setting singleton: a Mongoose save
+  // stores the schema defaults of every missing path, and the Alarm
+  // Monitoring email hours must start from a copy of the appointment send
+  // windows instead (seedBoot.migrateAlarmSendWindows).
+  await migrateAlarmSendWindows();
   await migrateUsers();
   await seedAdmin();
   await seedStarterTemplates();

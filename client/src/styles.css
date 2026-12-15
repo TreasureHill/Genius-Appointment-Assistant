@@ -391,6 +391,11 @@ a:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Full module names; the short ones ("Appointments", "Monitoring") only on
+   phones, where the two sit side by side (see the max-width: 440px block). */
+.module-label-short {
+  display: none;
+}
 .module-caption,
 .nav-empty {
   color: #7d8ba3;
@@ -1197,7 +1202,10 @@ tbody tr:last-child td {
 
 @media (max-width: 900px) {
   .app {
-    grid-template-columns: 1fr;
+    /* minmax(0, …): the column is the screen's width, never the menu's
+       (the module switcher's two labels side by side would widen a plain
+       1fr column past a 320–375px phone and scroll the page sideways). */
+    grid-template-columns: minmax(0, 1fr);
     /* Sidebar on top at its own height; the page takes the rest (otherwise
        min-height: 100vh is shared out and a short page stretches the menu). */
     grid-template-rows: auto 1fr;
@@ -1216,6 +1224,11 @@ tbody tr:last-child td {
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
+  }
+  /* The collapsed rail keeps its vertical list at the top (a wrapping row
+     would stretch each icon link to the rail's full height). */
+  .sidebar.collapsed > nav {
+    display: block;
   }
   .module-switch {
     flex-direction: row;
@@ -1238,6 +1251,17 @@ tbody tr:last-child td {
   }
   .main {
     padding: 18px 16px 40px;
+  }
+}
+
+/* Phones: each half of the module switcher is too narrow for the full names
+   ("Genius Appointme…"), so it shows the short ones. */
+@media (max-width: 440px) {
+  .module-label-full {
+    display: none;
+  }
+  .module-label-short {
+    display: inline;
   }
 }
 

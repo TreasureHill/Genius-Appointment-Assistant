@@ -853,6 +853,18 @@ t('index.js loads with stub routers and a database that never connects', () => {
   stubs.set(path.join(SRC, 'routes', 'contractsExtra.js'), extra);
   stubs.set(path.join(SRC, 'routes', 'contractTemplates.js'), templates);
   stubs.set(path.join(SRC, 'routes', 'contracts.js'), mirrorRouter('contracts', require('../../routes/contracts')));
+  // The lots router keeps its real route table too, answering with the route
+  // it matched: POST /:id/closing is the one lot write Alarm Monitoring staff
+  // may make, and index.js decides it at the mount on the path this router
+  // matches.
+  const lots = express.Router();
+  for (const layer of require('../../routes/lots').stack) {
+    if (!layer.route) continue;
+    for (const method of Object.keys(layer.route.methods)) {
+      lots[method === '_all' ? 'all' : method](layer.route.path, (req, res) => res.json({ router: 'lots', route: req.route.path, method: req.method, path: req.path }));
+    }
+  }
+  stubs.set(path.join(SRC, 'routes', 'lots.js'), lots);
   // The reports stand-in also fails on purpose, for the error handler.
   const reports = express.Router();
   reports.get('/throw', () => {
@@ -1008,6 +1020,97 @@ t('every area answers exactly the users design §2 allows, in every spelling (40
         if (method !== 'HEAD') assert.strictEqual(r.json.error, 'forbidden', `${as} ${method} ${p}`);
       }
     }
+  }
+});
+// POST /api/lots/:id/closing (mark closed, change the closing date, reopen)
+// is the one lot write Alarm Monitoring staff may make; every other lot write
+// stays Genius Appointments only (design §2).
+const LOT_PATH = '/api/lots/64d000000000000000000001';
+const jsonBody = (body) => ({ headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const CHANGING_LOTS = { error: 'forbidden', message: 'Changing this needs Genius Appointments access' };
+t('POST /api/lots/:id/closing: Genius Appointments or Alarm Monitoring staff (managers and admins too) reach the closing route — mark closed, change the date, reopen; no module 403', async () => {
+  for (const body of [{ closed: true }, { closed: true, closingDate: '2026-12-01' }, { closed: false }]) {
+    for (const as of SIGNED_IN) {
+      const r = await callIndex(as, 'POST', `${LOT_PATH}/closing`, jsonBody(body));
+      if (as === 'none') {
+        assert.deepStrictEqual([r.status, r.json], [403, { error: 'forbidden', message: 'This needs Genius Appointments or Alarm Monitoring access' }], JSON.stringify(body));
+      } else {
+        assert.strictEqual(r.status, 200, `${as} ${JSON.stringify(body)}: ${r.text}`);
+        assert.deepStrictEqual([r.json.router, r.json.route, r.json.method], ['lots', '/:id/closing', 'POST'], as);
+      }
+    }
+  }
+  assert.strictEqual((await callIndex(null, 'POST', `${LOT_PATH}/closing`, jsonBody({ closed: true }))).status, 401, 'no session');
+});
+t('every other lot write stays Genius Appointments only: 403 for Alarm Monitoring staff and managers; appointments staff and admins as before', async () => {
+  const writes = [
+    ['PATCH', LOT_PATH, '/:id'],
+    ['POST', `${LOT_PATH}/status`, '/:id/status'],
+    ['DELETE', LOT_PATH, '/:id'],
+    ['POST', '/api/lots/bulk-delete', '/bulk-delete'],
+    ['POST', `${LOT_PATH}/call`, '/:id/call'],
+    ['POST', `${LOT_PATH}/clear-bounce`, '/:id/clear-bounce'],
+    ['POST', `${LOT_PATH}/send`, '/:id/send'],
+    ['POST', '/api/lots', '/'],
+  ];
+  for (const [method, p, route] of writes) {
+    for (const as of SIGNED_IN) {
+      const r = await callIndex(as, method, p, jsonBody({ closed: true }));
+      if (MAY.appointments.includes(as)) {
+        assert.strictEqual(r.status, 200, `${as} ${method} ${p}: ${r.text}`);
+        assert.deepStrictEqual([r.json.router, r.json.route], ['lots', route], `${as} ${method} ${p}`);
+      } else {
+        assert.deepStrictEqual([r.status, r.json], [403, CHANGING_LOTS], `${as} ${method} ${p}`);
+      }
+    }
+  }
+  // Only POST is the exception: other methods on the closing path meet the
+  // usual guard (a write needs Genius Appointments, a read either module).
+  for (const method of ['PUT', 'PATCH', 'DELETE']) {
+    for (const as of ['mon', 'mgr']) assert.deepStrictEqual((await callIndex(as, method, `${LOT_PATH}/closing`, jsonBody({ closed: true }))).json, CHANGING_LOTS, `${as} ${method}`);
+  }
+  for (const as of ['mon', 'mgr', 'admin']) assert.strictEqual((await callIndex(as, 'GET', `${LOT_PATH}/closing`)).status, 404, `${as}: a read, past the guard, and no such route`);
+  // Reading lots is unchanged for both modules.
+  for (const as of ['mon', 'mgr', 'appt']) assert.deepStrictEqual((await callIndex(as, 'GET', LOT_PATH)).json.route, '/:id', as);
+});
+// Spellings near POST /:id/closing. [path as sent, does the lots router run the closing route]
+const CLOSING_LOOKALIKES = [
+  [`${LOT_PATH}/closing`, true],
+  [`${LOT_PATH}/closing/`, true],
+  [`${LOT_PATH}/CLOSING`, true],
+  ['/api/LOTS/64d000000000000000000001/Closing', true],
+  ['/api/lots//64d000000000000000000001//closing/', true],
+  ['//api//lots//x//closing//', true],
+  ['/api/lots/x%2Fy/closing', true],
+  ['/api/lots/x/closing?closed=1', true],
+  [`${LOT_PATH}/closing/extra`, false],
+  ['/api/lots/closing', false],
+  ['/api/lots//closing', false],
+  ['/api/lots/x/y/closing', false],
+  [`${LOT_PATH}/closingx`, false],
+  [`${LOT_PATH}/closing.json`, false],
+  [`${LOT_PATH}/x/closing`, false],
+];
+t('look-alike paths: Alarm Monitoring staff reach the closing route exactly when the real lots router would run it (an admin’s answer says which); 403 otherwise', async () => {
+  for (const [p, closing] of CLOSING_LOOKALIKES) {
+    const admin = await callIndex('admin', 'POST', p, jsonBody({ closed: true }));
+    const routed = admin.status === 200 && Boolean(admin.json) && admin.json.route === '/:id/closing';
+    assert.strictEqual(routed, closing, `the lots router ${closing ? 'runs' : 'does not run'} POST /:id/closing for ${p} (${admin.status} ${admin.text.slice(0, 80)})`);
+    for (const as of ['mon', 'mgr']) {
+      const r = await callIndex(as, 'POST', p, jsonBody({ closed: true }));
+      if (closing) assert.deepStrictEqual([r.status, r.json.route], [200, '/:id/closing'], `${as} ${p}`);
+      else assert.deepStrictEqual([r.status, r.json], [403, CHANGING_LOTS], `${as} ${p}`);
+    }
+    // Appointments staff are unaffected: the router's own answer, as for an admin.
+    const appt = await callIndex('appt', 'POST', p, jsonBody({ closed: true }));
+    assert.deepStrictEqual([appt.status, appt.json], [admin.status, admin.json], `appt ${p}`);
+  }
+});
+t('the closing exception is decided on the /api/lots mount, not by an exact-path app route', () => {
+  const lotPaths = [`${LOT_PATH}/closing`, LOT_PATH, '/api/lots/bulk-delete'];
+  for (const layer of indexApp._router.stack) {
+    const sees = lotPaths.map((p) => layer.regexp.test(p));
+    assert.ok(sees.every(Boolean) || !sees.some(Boolean), `the app layer ${layer.name} (${layer.regexp}) sees only some lot paths: ${sees}`);
   }
 });
 t('no guard narrower than its router: every app layer that sees a manager path also sees the rest of /api/contracts', () => {
@@ -1504,6 +1607,70 @@ t('a refusal caused by a contract names it only for readers with monitoring acce
   } finally {
     fx.contract = null;
     fx.lot.closing = closedLot;
+  }
+});
+t('POST /api/lots/:id/closing by Alarm Monitoring staff: mark closed, change the date, reopen — each answer the lot cut down; a contract in progress blocks the reopen and is named', async () => {
+  const saved = { findById: Lot.findById, findByIdAndUpdate: Lot.findByIdAndUpdate, create: LotEvent.create, ownCreate: Object.prototype.hasOwnProperty.call(LotEvent, 'create') };
+  const logged = [];
+  // The stored lot follows the updates, as Mongo would.
+  let stored = clone(fx.lot);
+  Lot.findById = () => chain(clone(stored));
+  Lot.findByIdAndUpdate = (id, update) => {
+    for (const [k, v] of Object.entries(update.$set)) stored.closing[k.replace(/^closing\./, '')] = v;
+    stored = clone(stored);
+    return chain(clone(stored));
+  };
+  LotEvent.create = async (doc) => {
+    logged.push(doc);
+    return doc;
+  };
+  const closing = (as, body) => send(as, 'POST', `/api/lots/${LOT_ID}/closing`, body);
+  try {
+    for (const as of ['mon', 'mgr']) {
+      stored = clone(fx.lot); // open
+      logged.length = 0;
+      const closed = await closing(as, { closed: true, closingDate: '2026-12-01' });
+      assert.strictEqual(closed.status, 200, JSON.stringify(closed.json));
+      assert.deepStrictEqual(Object.keys(closed.json).sort(), MONITORING_ONLY_LOT_KEYS, as);
+      assert.deepStrictEqual([closed.json.closing.closed, closed.json.closing.closingDate, closed.json.closing.closedBy], [true, '2026-12-01T12:00:00.000Z', as]);
+      assert.ok(!JSON.stringify(closed.json).includes('APPT-'), JSON.stringify(closed.json));
+      const moved = await closing(as, { closed: true, closingDate: '2026-12-05' });
+      assert.strictEqual(moved.status, 200);
+      assert.deepStrictEqual(Object.keys(moved.json).sort(), MONITORING_ONLY_LOT_KEYS);
+      assert.strictEqual(moved.json.closing.closingDate, '2026-12-05T12:00:00.000Z');
+      const reopened = await closing(as, { closed: false });
+      assert.strictEqual(reopened.status, 200);
+      assert.deepStrictEqual(Object.keys(reopened.json).sort(), MONITORING_ONLY_LOT_KEYS);
+      assert.deepStrictEqual([reopened.json.closing.closed, reopened.json.closing.closingDate], [false, null]);
+      assert.deepStrictEqual(
+        logged.map((e) => [e.type, e.message]),
+        [
+          ['closing', 'Lot marked closed (closing Dec 1, 2026)'],
+          ['closing', 'Closing date changed to Dec 5, 2026'],
+          ['closing', 'Lot reopened (closing cleared)'],
+        ],
+        as
+      );
+    }
+    // A contract in progress blocks the reopen; a monitoring reader is told which.
+    stored = clone({ ...fx.lot, closing: { closed: true, closingDate: '2026-12-01T12:00:00.000Z', closedAt: null, closedBy: 'boss' } });
+    fx.contract = { _id: CONTRACT_ID, number: 'GA-2026-0001', status: 'active' };
+    for (const as of ['mon', 'mgr']) {
+      const blocked = await closing(as, { closed: false });
+      assert.deepStrictEqual([blocked.status, blocked.json], [409, { error: 'contract_in_progress', message: 'Contract GA-2026-0001 is active; void or cancel it before reopening the lot.' }], as);
+    }
+    assert.strictEqual(stored.closing.closed, true, 'still closed');
+    fx.contract = { _id: CONTRACT_ID, number: 'GA-2026-0001', status: 'voided' };
+    const reopened = await closing('mon', { closed: false });
+    assert.deepStrictEqual([reopened.status, reopened.json.closing.closed], [200, false], 'a voided contract no longer blocks');
+    // The body is checked as before.
+    assert.strictEqual((await closing('mon', { closed: 'yes' })).status, 400);
+  } finally {
+    fx.contract = null;
+    Lot.findById = saved.findById;
+    Lot.findByIdAndUpdate = saved.findByIdAndUpdate;
+    if (saved.ownCreate) LotEvent.create = saved.create;
+    else delete LotEvent.create;
   }
 });
 t('GET /api/activity: without monitoring no contract milestones or contract emails, and the total counts what is shown', async () => {

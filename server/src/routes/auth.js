@@ -41,9 +41,13 @@ const deps = {
 // such user, so a miss costs the same time as a wrong password.
 const DUMMY_HASH = '$2a$10$E2FPRvQCqf8F.tPeR33Hlu7z7eW.35SOciRXiBNMuWqa8CLpeABYS';
 
+// Failed sign-ins only: a shared office IP with many staff signing in at the
+// start of the day must not lock everyone out; guessing still stops after 20
+// wrong passwords per 15 minutes per IP.
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 20,
+  skipSuccessfulRequests: true,
   standardHeaders: true,
   legacyHeaders: false,
 });

@@ -20,9 +20,10 @@ const { can } = require('../services/access');
 const { requireModule } = require('../middleware/auth');
 
 // Lots (docs/users-modules-design.md §2): both modules read them, only Genius
-// Appointments changes them (index.js mounts readsOrModule in front, so a
-// reader has at least one module and a writer has appointments). Every answer
-// carries only what the reader's modules cover:
+// Appointments changes them, except POST /:id/closing, which Alarm Monitoring
+// staff may call too (index.js decides at the mount: a reader has at least one
+// module, every other writer has appointments). Every answer carries only what
+// the reader's modules cover:
 //
 //   - Shared: the lot itself (SHARED_LOT_FIELDS: number, address, model,
 //     buyers, appointment status, closing, project, timestamps) and when its
@@ -317,7 +318,9 @@ router.post('/:id/status', async (req, res) => {
 // Lot model). Closing is a single reversible flag; it never creates a
 // contract by itself. Reopening is refused while the lot's current
 // monitoring contract is past draft (and not declined / voided), so a signed
-// or billing contract can't be orphaned on an "open" lot.
+// or billing contract can't be orphaned on an "open" lot. Genius
+// Appointments or Alarm Monitoring staff (index.js): a monitoring-only caller
+// gets the lot cut down like every answer here (lotView).
 router.post('/:id/closing', async (req, res) => {
   const scope = scopeOf(req);
   const { closed, closingDate } = req.body || {};

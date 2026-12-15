@@ -169,6 +169,9 @@ const MODULE_HINT = {
   appointments: 'Projects, lots, outreach and scheduling',
   monitoring: 'Contracts, clients and billing',
 };
+// On a phone the two full names do not fit side by side in the switcher; it
+// shows these instead (styles.css). The link's name stays the full one.
+const MODULE_SHORT = { appointments: 'Appointments', monitoring: 'Monitoring' };
 const LAST_MODULE_KEY = 'nav:module';
 
 function readLastModule() {
@@ -247,12 +250,18 @@ export default function Layout() {
                 to={MODULE_HOME[m]}
                 className={`module-switch-item${m === active ? ' active' : ''}`}
                 aria-current={m === active ? 'true' : undefined}
+                aria-label={MODULE_LABEL[m]}
                 title={collapsed ? `${MODULE_LABEL[m]}: ${MODULE_HINT[m]}` : MODULE_HINT[m]}
               >
                 <span className="module-mark">
                   <Icon name={m} />
                 </span>
-                {!collapsed && <span className="module-switch-label">{MODULE_LABEL[m]}</span>}
+                {!collapsed && (
+                  <span className="module-switch-label">
+                    <span className="module-label-full">{MODULE_LABEL[m]}</span>
+                    <span className="module-label-short">{MODULE_SHORT[m]}</span>
+                  </span>
+                )}
               </Link>
             ))}
           </div>

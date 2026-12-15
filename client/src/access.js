@@ -206,6 +206,9 @@ export function authErrorText(e, fallback = 'Something went wrong. Try again.') 
   const msg = e.data && typeof e.data.message === 'string' && e.data.message.trim();
   if (msg) return msg;
   if (Number(e.status) === 429) return AUTH_ERRORS.too_many_requests;
+  // An HTTP error without a JSON body (a proxy's 502 page, a crash): the
+  // message is only the status text ("Internal Server Error").
+  if (Number(e.status) >= 400 && !e.data) return fallback;
   const code = (e.data && e.data.error) || e.message || '';
   if (AUTH_ERRORS[code]) return AUTH_ERRORS[code];
   if (e instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(String(code))) return 'The server could not be reached. Check the connection and try again.';

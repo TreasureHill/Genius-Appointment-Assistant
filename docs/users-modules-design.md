@@ -12,11 +12,32 @@ with two modules and separate email routing. Every track builds against this fil
   - Alarm Monitoring email (every contract email, homeowner portal invites and
     password resets, pay links, welcome packets, receipts, reminders, failed
     payment notices, contract admin alerts, template test sends, Resend test) is
-    sent **only through Resend** (`RESEND_API_KEY`, `RESEND_FROM`). No fallback
-    to SMTP: when Resend is not configured the email is skipped with
+    sent **only through Resend** (`RESEND_API_KEY` and `RESEND_FROM`, both
+    required). No fallback to SMTP, and `RESEND_FROM` never falls back to
+    `SMTP_FROM`: when Resend is not configured the email is skipped with
     `resend_not_configured` and the UI says so.
+  - Held, not lost (as built): while Resend is not configured, receipts and
+    failed-payment emails (the `ContractPayment` claims), welcome emails
+    (portal invites) and welcome packets (contracts activated within the last
+    7 days) are not counted as attempts and go out on the first reconciler /
+    tail-worker run after Resend is set; scheduled reminders go out when next
+    due. Cancellation emails, admin alerts and homeowner password resets are
+    not held. Staff actions answer 503 `not_configured` (Send pay link still
+    creates the links and says they were not emailed).
   - `Setting.email.provider` (auto/smtp/resend) is deprecated and ignored;
     `PATCH /api/settings/email-provider` is removed (404).
+  - Contract admin alerts go to `alarm.contractsCcEmail` (the *Internal copy*
+    address), else the Genius Appointments `owner.email`; the Alarm Monitoring
+    settings view reports which (`alarm.alertEmail`, the owner address masked).
+  - **Alarm Monitoring email hours**: the scheduled reminder emails (upcoming
+    payment, card expiring, payment-setup nudges, failed-payment reminders)
+    wait for `Setting.alarm.sendWindows` (per-day windows, same shape as
+    `Setting.schedule.sendWindows`, in the shared timezone), edited in Alarm
+    Monitoring → Settings → Reminders & emails → Email hours. Emails triggered
+    by an action or event go out immediately. On upgrade the windows are
+    copied once from the Genius Appointments send windows; after that the two
+    are independent and the Genius Appointments windows never gate Alarm
+    Monitoring email.
 - **Two modules**: `appointments` (Genius Appointments) and `monitoring`
   (Alarm Monitoring). Navigation, pages, API guards and settings are split by
   module.
@@ -26,28 +47,45 @@ with two modules and separate email routing. Every track builds against this fil
   change that module's settings (and, in Alarm Monitoring, see Revenue).
 - **No staff emails.** Admins create users with a temporary password and the
   user must change it at first login. Admins reset passwords the same way. This
-  keeps staff-account email out of both mail routes.
+  keeps staff-account email out of both mail routes. Admins also edit names,
+  emails, roles and access; a user changes only their own password (Account).
 - Nobody is logged out by the deploy: existing users are admins and existing
   tokens (no `tv` claim) stay valid.
 
-## 2. Permission matrix
+## 2. Permission matrix (as built)
 
 | Area | Endpoint(s) | Needs |
 |---|---|---|
 | Users | `/api/users/*` | admin |
 | System | `/api/admin/*` (wipe) | admin |
 | Appointments pages | `/api/templates`, `/api/sheets`, `/api/messages`, `/api/calls`, `/api/queue`, `/api/activity`, `/api/calendly`, `/api/reports`, `/api/reviews` | appointments ≥ staff |
-| Projects, lots (read) | `GET /api/projects*`, `GET /api/lots*` | appointments ≥ staff **or** monitoring ≥ staff (monitoring reads them to start contracts and to filter by project) |
-| Projects, lots (write) | non-GET `/api/projects*`, `/api/lots*` | appointments ≥ staff |
-| Dashboard | `GET /api/dashboard` | any module; response filtered (no `alarm` block without monitoring; no appointment numbers without appointments) |
+| Projects, lots (read) | `GET /api/projects*`, `GET /api/lots*` | appointments ≥ staff **or** monitoring ≥ staff (monitoring reads them to start contracts and to filter by project); answers trimmed per module (below) |
+| Projects, lots (write) | non-GET `/api/projects*`, `/api/lots*` | appointments ≥ staff, except `POST /api/lots/:id/closing` (mark closed, change the closing date, reopen): appointments ≥ staff **or** monitoring ≥ staff, since the Mark closed control sits in the lot page's Alarm monitoring card (a monitoring-only caller gets the trimmed lot back; the reopen rule and its per-module 409 message are unchanged). Decided on the `/api/lots` mount (`index.js`, `lotsAccess`) on the path the lots router sees: POST and `/<one segment>/closing`, any case, one optional trailing slash; every other lot write stays appointments only |
+| Call recording | `GET /api/lots/:id/recording` | appointments ≥ staff |
+| Dashboard | `GET /api/dashboard` | any module; response filtered (no `alarm` block or Stripe / DocuSign health without monitoring; no appointment numbers without appointments) |
 | Settings (read) | `GET /api/settings` | any authenticated user; response filtered by module (see §4.4) |
-| Appointments settings (write/test) | `/api/settings/email-importance`, `/email-from`, `/owner`, `/schedule`, `/pause`, `/reminders/pause`, `/test/smtp`, `/test/twilio`, `/test/calendly`, `/calendly/sync`, `/aria*` | appointments manager |
+| Appointments settings (write/test) | `/api/settings/email-importance`, `/email-from`, `/owner`, `/schedule`, `/pause`, `/reminders/pause`, `/test/smtp`, `/test/twilio`, `/test/calendly`, `/calendly/sync`, `/aria*` (reads included) | appointments manager |
 | Monitoring settings (write/test) | `/api/settings/alarm*`, `/test/resend`, `/test/stripe`, `/test/docusign` | monitoring manager |
-| Monitoring daily work | `/api/contracts/*` (contracts, clients, clients.csv, documents, codes, pay links…) | monitoring ≥ staff |
-| Monitoring manager | `GET /api/contracts/analytics`, `GET /api/contracts/payments.csv`, `/api/contracts/webhooks*`, non-GET `/api/contracts/templates*` except `POST /:key/preview` | monitoring manager |
+| Monitoring daily work | `/api/contracts/*` (contracts, clients, clients.csv, documents, codes reveal (audited), pay links…) | monitoring ≥ staff |
+| Monitoring manager | `/api/contracts/analytics`, `/api/contracts/payments.csv`, `/api/contracts/webhooks*` | monitoring manager, gated on the `/api/contracts` layer: `contractsExtra.requireManagerPaths` is mounted together with the monitoring staff guard in front of every contracts router and checks the first path segment, percent-decoded and lowercased |
+| Template editing | non-GET `/api/contracts/templates*` except `POST /:key/preview` | monitoring manager (`contractTemplates.requireTemplateEditor`) |
 | Template reads | `GET /api/contracts/templates*`, `POST /api/contracts/templates/:key/preview` | monitoring ≥ staff |
-| Lot detail alarm card | `GET /api/lots/:id` → `contract` | included only with monitoring ≥ staff |
-| Activity feed | `GET /api/activity` | appointments ≥ staff; monitoring-related lot events are omitted without monitoring access |
+
+Response filtering (as built; `routes/lots.js`, `dashboard.js`, `activity.js`, `messages.js`, `queue.js`):
+
+- Without monitoring access: lots carry no `alarmContract` / `contract`; lot
+  comms and history, `GET /api/messages/history`, the Queue's sent counts, the
+  Dashboard's counts and lists and the Activity feed leave out contract emails
+  (MessageLog `sendGroup` `contract:<id>:<kind>`) and contract milestones; a
+  409 caused by a contract (delete, reopen) only says the lot has one.
+- Without appointments access (monitoring-only): lots are cut to
+  `SHARED_LOT_FIELDS` (`_id`, `project`, `lotNumber`, `address`, `model`,
+  `buyers`, `status`, `closing`, `createdAt`, `updatedAt`) plus
+  `calendlyEvent.startTime` and `alarmContract`; `queued` is absent and the
+  lot lists only contract emails, contract milestones and closings.
+- Paths: repeated slashes in the path (not the query string) are collapsed
+  before routing (`collapseSlashes`, `index.js`), so every spelling of a path
+  meets the same guards.
 
 Unchanged and outside the wall: `/api/auth/*`, `/api/aria/*` (tool secret), `/api/portal/*`, `/api/brand/*`, `/api/webhooks/*`, `/api/health`.
 
@@ -89,7 +127,8 @@ can(user, module, level = 'staff') → bool
 canAny(user) → bool                                     // admin or any module ≥ staff
 profileFor(user) → { id, username, name, email, role, admin, modules, mustChangePassword, active, lastLoginAt }
 validateUserInput(body, { creating }) → { value, problems: [{ field, message }] }
-validatePassword(pw) → string|null                      // ≥ 10 chars, not all one character, not equal to username
+                                                        // username: USERNAME_RE /^[a-z0-9][a-z0-9._-]{1,39}$/ after trim + lowercase, never changed by an update
+validatePassword(pw, username) → string|null            // PASSWORD_MIN 10 to PASSWORD_MAX 200 characters (code points), not one character repeated, not the username (case-insensitive)
 MODULE_LABEL = { appointments: 'Genius Appointments', monitoring: 'Alarm Monitoring' }
 ```
 
@@ -109,6 +148,13 @@ MODULE_LABEL = { appointments: 'Genius Appointments', monitoring: 'Alarm Monitor
   pass with any listed module ≥ staff; other methods need `writeModule` ≥ staff).
   All answer 403 `{ error: 'forbidden', message }`.
 - `invalidateUser(id)` clears the cache entry (users route and change-password call it).
+- As built, also: a token with `aud` (a portal token) or an unknown role
+  answers 403 `forbidden` ("This is not a staff session"); a database failure
+  while loading the user answers 503 `auth_unavailable`; no token is 401
+  `unauthenticated`. `userCacheMark()` is a cache epoch taken before login /
+  change-password read the user (`signToken(user, { since })`), so a user
+  invalidated meanwhile is not seeded back into the cache. Also exported:
+  `USER_CACHE_TTL_MS`, `PASSWORD_CHANGE_REQUIRED`.
 
 ### 4.3 Routes
 
@@ -120,6 +166,12 @@ POST /logout          → { ok: true }
 GET  /me              (authenticate) → profile
 POST /change-password (authenticate) { currentPassword, newPassword } → profile; 400 weak_password / invalid_credentials; bumps tokenVersion, clears mustChangePassword, re-issues the cookie
 ```
+
+As built: login tries the username first, then the email when the input
+contains `@`. `/login` and `/change-password` each allow 20 requests per 15
+minutes per IP (`express-rate-limit`; the IP is the client's because only
+loopback / private proxies are trusted for `X-Forwarded-For`). The new
+password must also differ from the current one (400 `weak_password`).
 
 `/api/users` (requireAdmin):
 
@@ -133,6 +185,14 @@ POST   /:id/reset-password   { password } → profile (mustChangePassword: true,
 Rules: 409 `invalid_state` when the change would leave no active admin, when an
 admin deactivates or demotes themself, or on a duplicate username/email.
 Every change bumps `tokenVersion` when role, modules or active change, and calls `invalidateUser`.
+
+As built: `POST /` answers 201; create / update validation failures are 400
+`validation_failed { field, message, problems }`, a weak reset password 400
+`weak_password`; an email may not equal another account's username either
+(login tries usernames first); the last-admin rule is checked before the
+write and again after it, rolling the loser back when two admins demote each
+other at once; `GET /` items also carry `createdBy` and `updatedAt`; an update
+body may not carry a password (use reset-password).
 
 `index.js` mounts the guards (see §2); `/api/users` is new.
 
@@ -151,8 +211,23 @@ Every change bumps `tokenVersion` when role, modules or active change, and calls
       monitoring:   { provider: 'resend', configured, from, fromName, health },   // with monitoring access
     }
     ```
-- Write/test endpoints guarded per §2 with `requireModule` from `middleware/auth.js`.
+- Write/test endpoints guarded per §2 with `requireModule` from `middleware/auth.js`
+  (`MANAGER_PATHS`, mounted before the routes so an unauthorised logo upload
+  is refused before it is read).
 - `PATCH /email-provider` removed.
+- As built, the monitoring sections are `resend { configured, from, fromName,
+  fromDisplay, health }`, `stripe`, `docusign` and `alarm`. The `alarm` view
+  gains:
+  - `alertEmail: { source: 'contracts_inbox' | 'owner' | 'none', address }`:
+    where contract admin alerts go; the address is masked when it is the
+    Genius Appointments owner email.
+  - `sendWindows`: the Alarm Monitoring email hours (§1), same shape as
+    `schedule.sendWindows`; written with `PATCH /api/settings/alarm
+    { sendWindows }` (monitoring manager), refused unless at least one day
+    stays on.
+- `/test/resend { to? }` checks the key and the domain (503 `not_configured`,
+  400 `provider_check_failed`) and, with `to`, sends a test through Resend;
+  `/test/smtp` goes through `verifyFor('appointments')` only.
 
 ### 4.5 Mail (`services/mailer.js`)
 
@@ -175,6 +250,26 @@ Appointment call sites (`workers/senderWorker.js`, `routes/templates.js`,
 `ariaCall`'s gate becomes `isConfiguredFor('appointments')`;
 `paymentReminderWorker`'s gate becomes `isConfiguredFor('monitoring')`.
 
+As built:
+
+- `isConfiguredFor('monitoring')` is true only with `RESEND_API_KEY` and
+  `RESEND_FROM` both set (`config/env.js` no longer fills a blank
+  `RESEND_FROM` with `SMTP_FROM`); `isConfiguredFor('appointments')` needs
+  `SMTP_HOST` and `SMTP_FROM`.
+- `services/resend.js` exports `senderAddress()` (RESEND_FROM, never
+  SMTP_FROM) and `isConfigured()`, used by the mailer and the settings view.
+- Sender name: monitoring = explicit `fromName` → Branding *Email sender
+  name* → the name in `RESEND_FROM` → the brand company name; appointments =
+  explicit `fromName` → `Setting.emailFromName` → the name in `SMTP_FROM`.
+- `paymentReminderWorker` (hourly at :23) sends only inside
+  `Setting.alarm.sendWindows` in the shared timezone, never
+  `Setting.schedule.sendWindows`.
+- `resend_not_configured` never burns a retry budget: the `ContractPayment`
+  email claims release without counting the attempt (attempts stay ≥ 1 so
+  `billing.retryPendingEmails` picks them up), the welcome-packet attempt is
+  given back, invite failures are not counted, and `retryPendingEmails` and
+  the tail worker's email steps do not run until Resend is configured.
+
 ## 5. Client contracts
 
 - `GET /api/auth/me` profile drives everything: `auth.jsx` exposes `user`,
@@ -193,7 +288,8 @@ Appointment call sites (`workers/senderWorker.js`, `routes/templates.js`,
   page; `/` sends monitoring-only users to `/contracts`; users with no module
   see "Your account has no access yet; ask an admin".
 - **Pages**: `/users` (admin: list, create with temporary password generator,
-  edit role/modules/active, reset password), `/account` (name, change password).
+  edit role/modules/active, reset password), `/account` (as built: profile and
+  access, change password; name, email and access are changed by an admin).
 - **Settings split**: `/settings` becomes "Genius Appointments settings" (no
   Stripe, DocuSign or monitoring cards; the SMTP card says it sends every
   appointment email); `/contracts/settings` becomes "Alarm Monitoring settings",
@@ -201,6 +297,13 @@ Appointment call sites (`workers/senderWorker.js`, `routes/templates.js`,
   choice. MonitoringNav hides Revenue and Settings for monitoring staff.
 - Dashboard hides alarm tiles without monitoring access; Lot detail hides the
   alarm card; Board hides contract badges.
+- Staff-visible differences (as built): Genius Appointments staff get no
+  Settings item, no Pause sending on the Queue and no Sync now on Calendly
+  events; Alarm Monitoring staff get no Revenue or Settings (menu and
+  MonitoringNav), no Reminders / Auto invoices switches on the Contracts page,
+  and the "Setup needed" box says a manager can finish the set-up. All tabs
+  of a browser share one sign-in: when another tab signs in as someone else,
+  or the user's access changes, the open tab says so (`SessionNotice`).
 
 ## 6. Tracks
 
@@ -219,3 +322,34 @@ Appointment call sites (`workers/senderWorker.js`, `routes/templates.js`,
 4. Deactivating a user or changing their modules takes effect within 30 seconds; a password reset logs them out everywhere.
 5. Existing admin sessions keep working after the deploy; the last active admin cannot be removed or demoted.
 6. `npm test` and `npm run build` pass; the end-to-end smoke covers both email routes and three roles.
+
+## 8. Changes after review
+
+Recorded as built; the sections above carry the details.
+
+- The Resend sender never falls back to `SMTP_FROM`; Alarm Monitoring email
+  needs `RESEND_API_KEY` and `RESEND_FROM` (§1, §4.5).
+- `resend_not_configured` never burns a retry budget; automatic emails are
+  held and go out once Resend is set (§1, §4.5).
+- Alarm Monitoring reminder emails no longer follow the Genius Appointments
+  send windows: they have their own email hours, `Setting.alarm.sendWindows`
+  (§1, §4.4, §4.5).
+- Contract admin alerts: `contractsCcEmail`, else the owner email, reported
+  (masked) as `alarm.alertEmail` in the settings view (§1, §4.4).
+- The contracts manager paths are gated on the `/api/contracts` layer
+  (`contractsExtra.requireManagerPaths`), and repeated slashes are collapsed
+  before routing; the real `index.js` mount table is tested (§2).
+- Lots: no contract traces without monitoring access (`alarmContract`,
+  comms, 409 messages), trimmed answers without appointments access, and the
+  call recording needs appointments access (§2).
+- Message history, Queue sent counts, Dashboard counts and lists, and
+  Activity hide contract emails without monitoring access (§2).
+- Lot closing stays a Genius Appointments write (no monitoring exception);
+  in the app it takes both modules (§2).
+- Unexpected errors answer `{ error: 'server_error' }` (details in the
+  `[api error]` log lines); `X-Forwarded-For` is trusted only from loopback
+  and private-network proxies (`trust proxy 'loopback, linklocal,
+  uniquelocal'`).
+- Login and change-password are rate-limited (20 per 15 minutes per IP);
+  passwords are 10–200 characters (§4.1, §4.3).
+- The Account page does not edit the name; admins do (§5).

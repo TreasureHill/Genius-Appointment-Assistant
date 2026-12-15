@@ -2,9 +2,10 @@
 // (docs/users-modules-design.md §2, §4.4):
 //   Genius Appointments  owner, sending schedule + controls, email importance
 //                        and sender name, SMTP / Twilio / Calendly tests, Aria
-//   Alarm Monitoring     the alarm group — reminders, branding (+ logo
-//                        upload), configurable packages / tax (+ Stripe sync) —
-//                        and the Resend / Stripe / DocuSign tests
+//   Alarm Monitoring     the alarm group — reminders and their email hours,
+//                        branding (+ logo upload), configurable packages / tax
+//                        (+ Stripe sync) — and the Resend / Stripe / DocuSign
+//                        tests
 // Every validation failure answers { error, message, field?, problems? } with
 // a 4xx; service errors go through sendError (services/contracts/errors).
 // Secrets from .env are reported as booleans only, never echoed. Pure
@@ -48,7 +49,7 @@ const ariaCall = require('../services/ariaCall');
 const elevenlabs = require('../services/elevenlabs');
 const Lot = require('../models/Lot');
 const env = require('../config/env');
-const { isValidTimezone, resolveScheduleTimezone } = require('../services/sendWindow');
+const { isValidTimezone, resolveScheduleTimezone, parseHM } = require('../services/sendWindow');
 const { replanPendingOutbox, scheduleStatus } = require('../services/outboxPlanner');
 const { buildFrom, formatFrom } = require('../services/emailFormat');
 const stripeClient = require('../services/contracts/stripeClient');
@@ -522,12 +523,83 @@ function signingInfo(packages = pricing.getPackages()) {
   return { customPackages: keys == null, signableKeys: keys || [], problems: pricing.packageSigningProblems(packages, keys) };
 }
 
+// Alarm Monitoring email hours (alarm.sendWindows, see models/Setting.js): a
+// PATCH may send any days and any of their fields; they are merged over the
+// stored hours and the whole week is checked. 24-hour 'HH:MM', 00:00–23:59.
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const dayLabel = (day) => day.charAt(0).toUpperCase() + day.slice(1);
+
+/**
+ * Clean + validate the email hours of a PATCH /settings/alarm body and merge
+ * them over `stored` (pure). Problems in the validateAlarmInput format: an
+ * unknown day → 'sendWindows'; a day that is not an object →
+ * 'sendWindows.<day>'; `enabled` not a boolean → 'sendWindows.<day>.enabled';
+ * a start / end that is not 'HH:MM' → 'sendWindows.<day>.start' / '.end'.
+ * Only a well-formed input is merged and then checked as a week: an enabled
+ * day whose start is not before its end → 'sendWindows.<day>.end' ('End must
+ * be after start'), and no day enabled → 'sendWindows'.
+ * @param {*} input body.sendWindows
+ * @param {*} stored the stored alarm.sendWindows (missing days / fields = the defaults)
+ * @returns {{ value: object|null, problems: Array<{field: string, message: string}> }}
+ *   value = all seven days after the merge, null when there are problems
+ */
+function sendWindowsInput(input, stored) {
+  const problems = [];
+  const sw = plain(input);
+  if (!sw || typeof sw !== 'object' || Array.isArray(sw)) {
+    return { value: null, problems: [{ field: 'sendWindows', message: 'Send the email hours as an object of days (monday to sunday)' }] };
+  }
+  const merged = Setting.fullSendWindows(stored);
+  for (const [day, raw] of Object.entries(sw)) {
+    if (!Setting.SEND_WINDOW_DAYS.includes(day)) {
+      problems.push({ field: 'sendWindows', message: `"${day}" is not a day of the week (monday to sunday)` });
+      continue;
+    }
+    if (raw === undefined) continue;
+    const w = plain(raw);
+    if (!w || typeof w !== 'object' || Array.isArray(w)) {
+      problems.push({ field: `sendWindows.${day}`, message: `${dayLabel(day)} must be an object with enabled, start and end` });
+      continue;
+    }
+    if (w.enabled !== undefined) {
+      if (typeof w.enabled !== 'boolean') problems.push({ field: `sendWindows.${day}.enabled`, message: `${dayLabel(day)} on / off must be true or false` });
+      else merged[day].enabled = w.enabled;
+    }
+    for (const field of ['start', 'end']) {
+      if (w[field] === undefined) continue;
+      if (typeof w[field] !== 'string' || !HHMM_RE.test(w[field])) {
+        problems.push({ field: `sendWindows.${day}.${field}`, message: `${dayLabel(day)} ${field} must be a 24-hour time from 00:00 to 23:59 (HH:MM)` });
+      } else {
+        merged[day][field] = w[field];
+      }
+    }
+  }
+  if (problems.length) return { value: null, problems };
+  // The week as it would be stored. A time stored before this check existed
+  // that does not parse is left as it is (the worker treats it as open).
+  for (const day of Setting.SEND_WINDOW_DAYS) {
+    const { enabled, start, end } = merged[day];
+    const from = parseHM(start);
+    const to = parseHM(end);
+    if (enabled && from != null && to != null && from >= to) problems.push({ field: `sendWindows.${day}.end`, message: 'End must be after start' });
+  }
+  if (!Setting.SEND_WINDOW_DAYS.some((day) => merged[day].enabled)) {
+    problems.push({ field: 'sendWindows', message: 'Turn on at least one day for Alarm Monitoring emails' });
+  }
+  return problems.length ? { value: null, problems } : { value: merged, problems };
+}
+
 /**
  * Clean + validate a PATCH /settings/alarm body (pure). Unknown fields are
- * ignored; `patch` holds only the fields present and valid.
+ * ignored; `patch` holds only the fields present and valid. The email hours
+ * (`sendWindows`, sendWindowsInput) are merged over `opts.sendWindows`, the
+ * stored hours (the defaults when absent): `patch.sendWindows` is the whole
+ * week to store.
+ * @param {object} body
+ * @param {{sendWindows?: object}} [opts]
  * @returns {{ patch: object, problems: Array<{field: string, message: string}> }}
  */
-function validateAlarmInput(body) {
+function validateAlarmInput(body, { sendWindows: storedSendWindows } = {}) {
   const problems = [];
   const patch = {};
   const b = plain(body);
@@ -610,6 +682,11 @@ function validateAlarmInput(body) {
       if (Object.keys(out).length) patch.install = out;
     }
   }
+  if (b.sendWindows != null) {
+    const hours = sendWindowsInput(b.sendWindows, storedSendWindows);
+    if (hours.problems.length) problems.push(...hours.problems);
+    else patch.sendWindows = hours.value;
+  }
   if (patch.accountSeq != null && patch.accountDigits != null && !fitsDigits(patch.accountSeq, patch.accountDigits)) {
     problems.push({ field: 'accountDigits', message: `The next account number (${patch.accountSeq + 1}) does not fit in ${patch.accountDigits} digits.` });
     delete patch.accountDigits;
@@ -689,6 +766,9 @@ function alarmView(s, { logoVersion = '' } = {}) {
     paymentSetupNudgeDays: a.paymentSetupNudgeDays ?? 3,
     paymentSetupNudgeRepeatDays: a.paymentSetupNudgeRepeatDays ?? 4,
     maxPaymentSetupNudges: a.maxPaymentSetupNudges ?? 3,
+    // The email hours of the scheduled payment emails (payment reminder
+    // worker): seven days, a missing day or field shown with its default.
+    sendWindows: Setting.fullSendWindows(a.sendWindows),
     payLinkOnSign: a.payLinkOnSign !== false,
     payLinkTtlDays: a.payLinkTtlDays ?? 14,
     sendWelcomePacketOnActivation: a.sendWelcomePacketOnActivation !== false,
@@ -759,9 +839,10 @@ async function accountNumbersAssigned() {
 }
 
 router.patch('/alarm', handle(async (req, res) => {
-  const { patch, problems } = validateAlarmInput(req.body || {});
-  if (problems.length) return validationResponse(res, problems);
   const s = await Setting.getSingleton();
+  // Email hours sent for some days / fields are merged over the stored ones.
+  const { patch, problems } = validateAlarmInput(req.body || {}, { sendWindows: s.alarm && s.alarm.sendWindows });
+  if (problems.length) return validationResponse(res, problems);
   s.alarm = s.alarm || {};
   // Prefix, digits and counter are frozen once the first number exists:
   // AK84501 followed by AP0084502 would break the sequence the monitoring
@@ -1185,6 +1266,7 @@ router.post('/aria/availability-preview', async (req, res) => {
 module.exports = router;
 // Pure helpers for tests (contractBranding.test.js), like routes/contracts.js.
 module.exports.validateAlarmInput = validateAlarmInput;
+module.exports.sendWindowsInput = sendWindowsInput;
 module.exports.alarmView = alarmView;
 module.exports.emailView = emailView;
 module.exports.settingsView = settingsView;

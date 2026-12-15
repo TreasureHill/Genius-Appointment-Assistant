@@ -127,7 +127,7 @@ export default function Reports() {
             Calendly appointments, and upcoming vs past bookings on dedicated sheets.
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flex: 'none', flexWrap: 'wrap', maxWidth: '100%' }}>
           <select value={project} onChange={(e) => setProject(e.target.value)} style={{ minWidth: 220 }}>
             <option value="">All projects</option>
             {projects.map((p) => (
@@ -136,7 +136,7 @@ export default function Reports() {
               </option>
             ))}
           </select>
-          <button onClick={exportXlsx} disabled={busy}>
+          <button onClick={exportXlsx} disabled={busy} style={{ whiteSpace: 'nowrap' }}>
             {busy ? 'Exporting…' : 'Export Excel report'}
           </button>
         </div>

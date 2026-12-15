@@ -9,6 +9,8 @@
  * middleware/auth.requireModule). No network: fake SMTP / Resend transports.
  */
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const http = require('http');
 const express = require('express');
 const { t, group, done } = require('./contractHarness')(__filename);
@@ -469,6 +471,450 @@ t('POST /test/smtp with both configured: verified and sent through SMTP as befor
     Object.assign(mailer._deps, savedMailerDeps);
     resend._deps.request = savedResendRequest;
   }
+});
+
+group('Alarm Monitoring email hours (alarm.sendWindows): read by monitoring users, changed by its manager');
+
+// The contract restated: the shape and defaults of schedule.sendWindows.
+const WEEK = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+const DEFAULT_HOURS = {
+  monday: { enabled: true, start: '09:00', end: '21:00' },
+  tuesday: { enabled: true, start: '09:00', end: '21:00' },
+  wednesday: { enabled: true, start: '09:00', end: '21:00' },
+  thursday: { enabled: true, start: '09:00', end: '21:00' },
+  friday: { enabled: true, start: '09:00', end: '21:00' },
+  saturday: { enabled: true, start: '10:00', end: '18:00' },
+  sunday: { enabled: false, start: '10:00', end: '18:00' },
+};
+// Stored by a monitoring manager earlier: unlike the defaults and unlike the
+// appointment send windows (07:15 / 16:45 appear nowhere else in the answer).
+const MON_HOURS = {
+  monday: { enabled: true, start: '07:15', end: '16:45' },
+  tuesday: { enabled: true, start: '07:15', end: '16:45' },
+  wednesday: { enabled: true, start: '07:15', end: '16:45' },
+  thursday: { enabled: true, start: '07:15', end: '16:45' },
+  friday: { enabled: true, start: '07:15', end: '15:30' },
+  saturday: { enabled: false, start: '10:00', end: '14:00' },
+  sunday: { enabled: false, start: '10:00', end: '18:00' },
+};
+const APPT_HOURS = { ...DEFAULT_HOURS, monday: { enabled: true, start: '11:00', end: '13:00' }, sunday: { enabled: true, start: '12:00', end: '20:00' } };
+const clone = (v) => JSON.parse(JSON.stringify(v));
+// `base` with some days / fields changed.
+function week(changes = {}, base = MON_HOURS) {
+  const out = clone(base);
+  for (const [day, fields] of Object.entries(changes)) out[day] = { ...out[day], ...fields };
+  return out;
+}
+const storedHours = () => clone(state.doc.toObject().alarm.sendWindows);
+const storedAppointmentHours = () => clone(state.doc.toObject().schedule.sendWindows);
+const HOURS_MSG = {
+  shape: 'Send the email hours as an object of days (monday to sunday)',
+  order: 'End must be after start',
+  allOff: 'Turn on at least one day for Alarm Monitoring emails',
+  day: (key) => `"${key}" is not a day of the week (monday to sunday)`,
+  dayShape: (Day) => `${Day} must be an object with enabled, start and end`,
+  enabled: (Day) => `${Day} on / off must be true or false`,
+  time: (Day, field) => `${Day} ${field} must be a 24-hour time from 00:00 to 23:59 (HH:MM)`,
+};
+
+// Runs fn against a singleton holding `alarm` / `schedule` hours whose saves
+// are counted; the shared doc is put back afterwards.
+async function withHours(fn, { alarm = MON_HOURS, schedule = APPT_HOURS } = {}) {
+  const shared = state.doc;
+  const doc = freshDoc();
+  doc.alarm.sendWindows = clone(alarm);
+  doc.schedule.sendWindows = clone(schedule);
+  const saves = { count: 0 };
+  doc.save = async () => {
+    saves.count += 1;
+    return doc;
+  };
+  state.doc = doc;
+  try {
+    return await fn({ doc, saves });
+  } finally {
+    state.doc = shared;
+  }
+}
+
+t('the schema: alarm.sendWindows has exactly the shape and defaults of schedule.sendWindows (Mon–Fri 09:00–21:00, Sat 10:00–18:00, Sun off)', () => {
+  const fresh = new Setting({}).toObject();
+  assert.deepStrictEqual(clone(fresh.alarm.sendWindows), DEFAULT_HOURS);
+  assert.deepStrictEqual(clone(fresh.schedule.sendWindows), DEFAULT_HOURS);
+  const shape = (prefix) =>
+    Object.entries(Setting.schema.paths)
+      .filter(([p]) => p.startsWith(prefix))
+      .map(([p, type]) => [p.slice(prefix.length), type.instance, type.defaultValue])
+      .sort((a, b) => a[0].localeCompare(b[0]));
+  assert.strictEqual(shape('alarm.sendWindows.').length, 21, 'seven days × enabled / start / end');
+  assert.deepStrictEqual(shape('alarm.sendWindows.'), shape('schedule.sendWindows.'));
+  assert.deepStrictEqual(Setting.SEND_WINDOW_DAYS, WEEK);
+  assert.deepStrictEqual(clone(Setting.SEND_WINDOW_DEFAULTS), DEFAULT_HOURS);
+  assert.ok(Object.isFrozen(Setting.SEND_WINDOW_DEFAULTS) && Object.isFrozen(Setting.SEND_WINDOW_DEFAULTS.monday), 'the defaults cannot be changed in place');
+});
+t('GET /api/settings: alarm.sendWindows, all seven days, for Alarm Monitoring users only; never the appointment send windows', () =>
+  withHours(async () => {
+    for (const as of ['monStaff', 'monManager', 'bothStaff', 'admin']) {
+      const r = await request('GET', '', { as });
+      assert.strictEqual(r.status, 200, as);
+      assert.deepStrictEqual(r.body.alarm.sendWindows, MON_HOURS, as);
+    }
+    for (const as of ['monStaff', 'monManager']) {
+      const r = await request('GET', '', { as });
+      assert.ok(!('sendWindows' in r.body.schedule), `${as} never gets the appointment send windows`);
+    }
+    for (const as of ['apptStaff', 'apptManager', 'nobody']) {
+      const r = await request('GET', '', { as });
+      assert.strictEqual(r.status, 200, as);
+      assert.ok(!('alarm' in r.body), `${as} gets no alarm group`);
+      assert.ok(!JSON.stringify(r.body).includes('07:15'), `${as} never sees the Alarm Monitoring email hours`);
+    }
+    const appt = await request('GET', '', { as: 'apptManager' });
+    assert.deepStrictEqual(appt.body.schedule.sendWindows, APPT_HOURS, 'Genius Appointments still sees its own send windows');
+  }));
+t('a stored value missing a day or a field is shown with the defaults (seven full days)', () => {
+  const v = settingsRouter.alarmView({ alarm: { sendWindows: { monday: { enabled: false }, sunday: { enabled: true, start: '11:00', end: '16:00' } } } });
+  assert.deepStrictEqual(v.sendWindows, { ...DEFAULT_HOURS, monday: { enabled: false, start: '09:00', end: '21:00' }, sunday: { enabled: true, start: '11:00', end: '16:00' } });
+  assert.deepStrictEqual(settingsRouter.alarmView({ alarm: {} }).sendWindows, DEFAULT_HOURS);
+});
+t('PATCH /alarm with one field of one day: merged over the stored hours; the answer and the store hold the whole week; the appointment windows untouched', () =>
+  withHours(async ({ saves }) => {
+    const r = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { sendWindows: { tuesday: { end: '19:30' } } } }));
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    const one = week({ tuesday: { end: '19:30' } });
+    assert.deepStrictEqual(r.body.sendWindows, one);
+    assert.deepStrictEqual(storedHours(), one);
+    assert.deepStrictEqual(storedAppointmentHours(), APPT_HOURS);
+    assert.strictEqual(saves.count, 1);
+    // Several days at once, with another alarm field (an admin this time).
+    const json = { reminderDaysBefore: 5, sendWindows: { saturday: { enabled: true }, sunday: { enabled: true, start: '11:00', end: '15:00' }, monday: { enabled: false } } };
+    const r2 = await quiet(() => request('PATCH', '/alarm', { as: 'admin', json }));
+    assert.strictEqual(r2.status, 200, JSON.stringify(r2.body));
+    const several = week({ tuesday: { end: '19:30' }, saturday: { enabled: true }, sunday: { enabled: true, start: '11:00', end: '15:00' }, monday: { enabled: false } });
+    assert.deepStrictEqual(r2.body.sendWindows, several);
+    assert.deepStrictEqual(storedHours(), several);
+    assert.strictEqual(r2.body.reminderDaysBefore, 5);
+    // A disabled day may keep times that would be wrong for an enabled one.
+    const r3 = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { sendWindows: { monday: { start: '20:00', end: '08:00' } } } }));
+    assert.strictEqual(r3.status, 200, JSON.stringify(r3.body));
+    const inverted = week({ monday: { start: '20:00', end: '08:00' } }, several);
+    assert.deepStrictEqual(storedHours(), inverted);
+    // No hours sent (absent, null or no days): the stored week stays as it is.
+    for (const body of [{ requireClosedLot: true }, { sendWindows: null }, { sendWindows: {} }]) {
+      const r4 = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: body }));
+      assert.strictEqual(r4.status, 200, JSON.stringify(body));
+      assert.deepStrictEqual(storedHours(), inverted, JSON.stringify(body));
+    }
+    assert.deepStrictEqual((await request('GET', '', { as: 'monStaff' })).body.alarm.sendWindows, inverted);
+    assert.deepStrictEqual(storedAppointmentHours(), APPT_HOURS);
+    assert.strictEqual(saves.count, 6);
+  }));
+
+// [what, body.sendWindows, expected problems as [field, message]]
+const HOURS_PROBLEMS = [
+  ['an unknown day', { funday: { enabled: true } }, [['sendWindows', HOURS_MSG.day('funday')]]],
+  ['a day in another case', { Monday: { start: '08:00' } }, [['sendWindows', HOURS_MSG.day('Monday')]]],
+  ['on / off as a string', { monday: { enabled: 'true' } }, [['sendWindows.monday.enabled', HOURS_MSG.enabled('Monday')]]],
+  ['on / off as a number', { saturday: { enabled: 1 } }, [['sendWindows.saturday.enabled', HOURS_MSG.enabled('Saturday')]]],
+  ['on / off null', { sunday: { enabled: null } }, [['sendWindows.sunday.enabled', HOURS_MSG.enabled('Sunday')]]],
+  ['a start without its leading zero', { tuesday: { start: '7:15' } }, [['sendWindows.tuesday.start', HOURS_MSG.time('Tuesday', 'start')]]],
+  ['an end of 24:00', { tuesday: { end: '24:00' } }, [['sendWindows.tuesday.end', HOURS_MSG.time('Tuesday', 'end')]]],
+  ['minutes past 59', { wednesday: { start: '12:60' } }, [['sendWindows.wednesday.start', HOURS_MSG.time('Wednesday', 'start')]]],
+  ['a 12-hour time', { thursday: { end: '5pm' } }, [['sendWindows.thursday.end', HOURS_MSG.time('Thursday', 'end')]]],
+  ['seconds', { friday: { start: '07:15:00' } }, [['sendWindows.friday.start', HOURS_MSG.time('Friday', 'start')]]],
+  ['a number', { friday: { end: 1530 } }, [['sendWindows.friday.end', HOURS_MSG.time('Friday', 'end')]]],
+  ['a blank time', { sunday: { start: '' } }, [['sendWindows.sunday.start', HOURS_MSG.time('Sunday', 'start')]]],
+  ['an enabled day whose start equals its end after the merge', { monday: { start: '16:45' } }, [['sendWindows.monday.end', HOURS_MSG.order]]],
+  ['an enabled day whose end is before its start', { thursday: { start: '18:00', end: '09:00' } }, [['sendWindows.thursday.end', HOURS_MSG.order]]],
+  ['turning on a day with its end before its start', { saturday: { enabled: true, start: '14:00', end: '10:00' } }, [['sendWindows.saturday.end', HOURS_MSG.order]]],
+  [
+    'every day off after the merge',
+    { monday: { enabled: false }, tuesday: { enabled: false }, wednesday: { enabled: false }, thursday: { enabled: false }, friday: { enabled: false } },
+    [['sendWindows', HOURS_MSG.allOff]],
+  ],
+  ['not an object', 'weekdays', [['sendWindows', HOURS_MSG.shape]]],
+  ['a list', [MON_HOURS.monday], [['sendWindows', HOURS_MSG.shape]]],
+  ['a day that is not an object', { monday: 'on' }, [['sendWindows.monday', HOURS_MSG.dayShape('Monday')]]],
+  [
+    'several problems: all reported, the first on top',
+    { funday: {}, monday: { enabled: 'no', start: '7:00' } },
+    [['sendWindows', HOURS_MSG.day('funday')], ['sendWindows.monday.enabled', HOURS_MSG.enabled('Monday')], ['sendWindows.monday.start', HOURS_MSG.time('Monday', 'start')]],
+  ],
+];
+t('every validation rule: 400 validation_failed with field, message and problems; nothing stored (not even the valid fields sent alongside)', () =>
+  withHours(async ({ doc, saves }) => {
+    const before = JSON.stringify(doc.toObject());
+    for (const [what, sendWindows, expected] of HOURS_PROBLEMS) {
+      const r = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { reminderDaysBefore: 9, requireClosedLot: true, sendWindows } }));
+      assert.strictEqual(r.status, 400, `${what}: ${JSON.stringify(r.body)}`);
+      const problems = expected.map(([field, message]) => ({ field, message }));
+      assert.deepStrictEqual(r.body, { error: 'validation_failed', field: problems[0].field, message: problems[0].message, problems }, what);
+      assert.deepStrictEqual(storedHours(), MON_HOURS, what);
+      assert.strictEqual(JSON.stringify(doc.toObject()), before, `${what}: nothing stored`);
+    }
+    assert.strictEqual(saves.count, 0);
+  }));
+t('the week is checked as it would be stored: an enabled day stored with its end before its start (an overnight window copied from the appointments) blocks any change of the hours until fixed, never a PATCH without hours', () =>
+  withHours(
+    async ({ saves }) => {
+      const r = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { sendWindows: { tuesday: { end: '20:00' } } } }));
+      assert.strictEqual(r.status, 400);
+      assert.deepStrictEqual(r.body.problems, [{ field: 'sendWindows.monday.end', message: HOURS_MSG.order }]);
+      assert.strictEqual(saves.count, 0);
+      assert.strictEqual((await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { requireClosedLot: true } }))).status, 200, 'other alarm settings still save');
+      const fixed = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { sendWindows: { monday: { end: '23:30' }, tuesday: { end: '20:00' } } } }));
+      assert.strictEqual(fixed.status, 200, JSON.stringify(fixed.body));
+      assert.deepStrictEqual(storedHours(), week({ monday: { start: '21:00', end: '23:30' }, tuesday: { end: '20:00' } }));
+      assert.strictEqual(saves.count, 2);
+    },
+    { alarm: week({ monday: { start: '21:00', end: '07:00' } }) }
+  ));
+t('only an Alarm Monitoring manager (or an admin) changes the hours: 403 for its staff, the other module’s manager and staff, both-modules staff and no access; 401 without a session; nothing stored', () =>
+  withHours(async ({ saves }) => {
+    const json = { sendWindows: { monday: { start: '06:00' } } };
+    for (const as of ['monStaff', 'apptManager', 'apptStaff', 'bothStaff', 'nobody']) {
+      const r = await request('PATCH', '/alarm', { as, json });
+      assert.strictEqual(r.status, 403, as);
+      assert.strictEqual(r.body.error, 'forbidden', as);
+    }
+    assert.strictEqual((await request('PATCH', '/alarm', { json })).status, 401);
+    assert.deepStrictEqual(storedHours(), MON_HOURS);
+    assert.strictEqual(saves.count, 0);
+  }));
+t('validateAlarmInput (pure): the hours sent are merged over the stored ones, over the defaults when none are stored; a new week every time', () => {
+  const { validateAlarmInput } = settingsRouter;
+  const fromDefaults = validateAlarmInput({ sendWindows: { monday: { start: '08:00' } } });
+  assert.deepStrictEqual(fromDefaults.problems, []);
+  assert.deepStrictEqual(fromDefaults.patch.sendWindows, week({ monday: { start: '08:00' } }, DEFAULT_HOURS));
+  const stored = new Setting({ alarm: { sendWindows: clone(MON_HOURS) } }).alarm.sendWindows; // a Mongoose subdocument
+  const merged = validateAlarmInput({ sendWindows: { friday: { enabled: false } } }, { sendWindows: stored });
+  assert.deepStrictEqual(merged.patch.sendWindows, week({ friday: { enabled: false } }));
+  merged.patch.sendWindows.monday.start = '00:00';
+  assert.strictEqual(stored.monday.start, '07:15', 'the stored hours are never changed in place');
+  assert.strictEqual(Setting.SEND_WINDOW_DEFAULTS.monday.start, '09:00');
+  assert.ok(!('sendWindows' in validateAlarmInput({ requireClosedLot: true }).patch), 'no hours sent, none patched');
+  assert.ok(!('sendWindows' in validateAlarmInput({ sendWindows: null }).patch));
+  const bad = validateAlarmInput({ reminderDaysBefore: 5, sendWindows: { funday: {} } }, { sendWindows: stored });
+  assert.deepStrictEqual(bad.problems, [{ field: 'sendWindows', message: HOURS_MSG.day('funday') }]);
+  assert.ok(!('sendWindows' in bad.patch));
+});
+
+group('scripts/seedBoot.migrateAlarmSendWindows: existing installs keep their hours (stubbed Setting.collection, no DB)');
+const seedBoot = require('../../scripts/seedBoot');
+
+const HOURS_COPIED_LOG = '[migration] alarm email hours: copied from the appointment send windows';
+// A production install's own appointment send windows.
+const PROD_APPT_HOURS = {
+  monday: { enabled: true, start: '08:30', end: '20:00' },
+  tuesday: { enabled: true, start: '08:30', end: '20:00' },
+  wednesday: { enabled: false, start: '09:00', end: '21:00' },
+  thursday: { enabled: true, start: '08:30', end: '20:00' },
+  friday: { enabled: true, start: '08:30', end: '17:00' },
+  saturday: { enabled: true, start: '11:00', end: '15:00' },
+  sunday: { enabled: true, start: '12:00', end: '16:00' },
+};
+// The stored singleton as production has it today: an alarm group (PR #52
+// and later) without email hours.
+const productionSingleton = (id = 'settings-1') => ({
+  _id: id,
+  key: 'singleton',
+  emailFromName: 'Mariyam Amir - Treasure Hill',
+  schedule: { timezone: 'America/Toronto', reminderIntervalDays: 4, sendWindows: clone(PROD_APPT_HOURS) },
+  alarm: { paymentRemindersEnabled: true, reminderDaysBefore: 3, contractSeq: 41, accountSeq: 84517, accountPrefix: 'AK', accountDigits: 5, brand: { companyName: 'Acme Security' } },
+});
+// A tiny stand-in for the stored settings collection: equality and
+// {$exists} filters on dotted paths, a projection, a $set of dotted paths.
+const getPath = (doc, p) => p.split('.').reduce((o, k) => (o == null ? undefined : o[k]), doc);
+function setPath(doc, p, value) {
+  const keys = p.split('.');
+  let o = doc;
+  for (const k of keys.slice(0, -1)) {
+    if (o[k] == null || typeof o[k] !== 'object') o[k] = {};
+    o = o[k];
+  }
+  o[keys[keys.length - 1]] = value;
+}
+function storedMatches(doc, filter) {
+  return Object.entries(filter).every(([k, v]) => {
+    if (v && typeof v === 'object' && '$exists' in v) return (getPath(doc, k) !== undefined) === v.$exists;
+    return getPath(doc, k) === v;
+  });
+}
+// Runs the migration over `docs` with the console captured. `failFind`:
+// 'sync' throws from find(), any other string rejects toArray(); `failWrite`
+// makes the n-th updateOne reject; `between` runs after the read (a
+// concurrent writer). Returns { result, finds, writes, logs, errors }.
+async function runHoursMigration(docs, { failFind = null, failWrite = -1, between = null } = {}) {
+  const finds = [];
+  const writes = [];
+  const logs = [];
+  const errors = [];
+  const coll = Setting.collection;
+  const saved = { find: coll.find, updateOne: coll.updateOne, ownFind: Object.prototype.hasOwnProperty.call(coll, 'find'), ownUpdate: Object.prototype.hasOwnProperty.call(coll, 'updateOne'), log: console.log, error: console.error };
+  coll.find = (filter, options) => {
+    finds.push({ filter, options });
+    if (failFind === 'sync') throw new Error('not connected');
+    return {
+      toArray: async () => {
+        if (failFind) throw new Error(failFind);
+        // Mongo answers copies, with the projection applied.
+        const rows = docs.filter((d) => storedMatches(d, filter)).map((d) => {
+          const row = { _id: d._id };
+          for (const p of Object.keys((options && options.projection) || {})) {
+            const v = getPath(d, p);
+            if (v !== undefined) setPath(row, p, clone(v));
+          }
+          return row;
+        });
+        if (between) between();
+        return rows;
+      },
+    };
+  };
+  coll.updateOne = async (filter, update) => {
+    writes.push({ filter, update });
+    if (writes.length - 1 === failWrite) throw new Error('connection reset');
+    const doc = docs.find((d) => storedMatches(d, filter));
+    if (!doc) return { matchedCount: 0, modifiedCount: 0 };
+    for (const [k, v] of Object.entries(update.$set)) setPath(doc, k, clone(v));
+    return { matchedCount: 1, modifiedCount: 1 };
+  };
+  console.log = (...args) => logs.push(args.join(' '));
+  console.error = (...args) => errors.push(args.join(' '));
+  try {
+    return { result: await seedBoot.migrateAlarmSendWindows(), finds, writes, logs, errors };
+  } finally {
+    if (saved.ownFind) coll.find = saved.find;
+    else delete coll.find;
+    if (saved.ownUpdate) coll.updateOne = saved.updateOne;
+    else delete coll.updateOne;
+    console.log = saved.log;
+    console.error = saved.error;
+  }
+}
+
+t('a production-shaped singleton (its own appointment send windows, an alarm group without hours) gets an exact copy; the boot log says so', async () => {
+  const doc = productionSingleton();
+  const before = clone(doc);
+  const { result, finds, writes, logs, errors } = await runHoursMigration([doc]);
+  assert.deepStrictEqual(result, { copied: 1, failed: 0 });
+  assert.deepStrictEqual(finds.map((f) => f.filter), [{ 'alarm.sendWindows': { $exists: false } }], 'every stored doc without hours, read raw');
+  assert.deepStrictEqual(writes, [{ filter: { _id: 'settings-1', 'alarm.sendWindows': { $exists: false } }, update: { $set: { 'alarm.sendWindows': PROD_APPT_HOURS } } }]);
+  assert.deepStrictEqual(doc.alarm.sendWindows, PROD_APPT_HOURS);
+  const { sendWindows, ...alarmRest } = doc.alarm;
+  assert.deepStrictEqual({ ...doc, alarm: alarmRest }, before, 'nothing else changed');
+  assert.deepStrictEqual(logs, [HOURS_COPIED_LOG]);
+  assert.deepStrictEqual(errors, []);
+  assert.deepStrictEqual(seedBoot.ALARM_SEND_WINDOWS_MISSING, { 'alarm.sendWindows': { $exists: false } });
+});
+t('a second boot changes nothing and logs nothing', async () => {
+  const doc = productionSingleton();
+  await runHoursMigration([doc]);
+  const after = clone(doc);
+  const again = await runHoursMigration([doc]);
+  assert.deepStrictEqual(again.result, { copied: 0, failed: 0 });
+  assert.deepStrictEqual([again.writes.length, again.logs.length, again.errors.length], [0, 0, 0]);
+  assert.deepStrictEqual(doc, after);
+});
+t('afterwards the two settings are independent: a later edit to either never reaches the other, and no boot copies again', async () => {
+  const doc = productionSingleton();
+  await runHoursMigration([doc]);
+  // A Genius Appointments manager narrows Monday: the monitoring hours keep the copy.
+  doc.schedule.sendWindows.monday = { enabled: true, start: '10:00', end: '12:00' };
+  assert.deepStrictEqual(doc.alarm.sendWindows.monday, PROD_APPT_HOURS.monday);
+  // A monitoring manager closes Sunday: the appointment windows keep theirs.
+  doc.alarm.sendWindows.sunday.enabled = false;
+  assert.strictEqual(doc.schedule.sendWindows.sunday.enabled, true);
+  const again = await runHoursMigration([doc]);
+  assert.strictEqual(again.writes.length, 0);
+  assert.deepStrictEqual(doc.alarm.sendWindows, week({ sunday: { enabled: false } }, PROD_APPT_HOURS));
+  assert.deepStrictEqual(doc.schedule.sendWindows, week({ monday: { start: '10:00', end: '12:00' } }, PROD_APPT_HOURS));
+});
+t('a day or a field missing from the stored appointment windows is filled with its default (seven full days); nothing else is copied', async () => {
+  const doc = {
+    _id: 'settings-2',
+    key: 'singleton',
+    schedule: { sendWindows: { monday: { enabled: false, start: '08:00' }, saturday: { enabled: true, start: '09:00', end: '13:00' }, holiday: { enabled: true, start: '00:00', end: '23:59' } } },
+    alarm: { contractSeq: 3 },
+  };
+  const { result } = await runHoursMigration([doc]);
+  assert.deepStrictEqual(result, { copied: 1, failed: 0 });
+  assert.deepStrictEqual(doc.alarm.sendWindows, week({ monday: { enabled: false, start: '08:00' }, saturday: { start: '09:00', end: '13:00' } }, DEFAULT_HOURS));
+  assert.strictEqual(doc.alarm.contractSeq, 3);
+});
+t('alarm.sendWindows already stored (even part of it) is never overwritten, also when it appears between the read and the write', async () => {
+  const partial = { _id: 'settings-3', key: 'singleton', schedule: { sendWindows: clone(PROD_APPT_HOURS) }, alarm: { sendWindows: { monday: { enabled: false } } } };
+  const r1 = await runHoursMigration([partial]);
+  assert.deepStrictEqual([r1.result, r1.writes.length, r1.logs.length], [{ copied: 0, failed: 0 }, 0, 0]);
+  assert.deepStrictEqual(partial.alarm.sendWindows, { monday: { enabled: false } });
+  const raced = productionSingleton();
+  const r2 = await runHoursMigration([raced], {
+    between: () => {
+      raced.alarm.sendWindows = clone(MON_HOURS); // another process saved the hours meanwhile
+    },
+  });
+  assert.strictEqual(r2.writes.length, 1, 'one guarded update');
+  assert.deepStrictEqual(r2.result, { copied: 0, failed: 0 });
+  assert.deepStrictEqual(raced.alarm.sendWindows, MON_HOURS);
+  assert.deepStrictEqual(r2.logs, []);
+});
+t('nothing stored to copy (no appointment windows, or not an object): the doc is left alone; no settings at all: nothing happens', async () => {
+  const docs = [
+    { _id: 'a', key: 'singleton', alarm: { contractSeq: 1 } },
+    { _id: 'b', key: 'second', schedule: { timezone: 'America/Toronto' } },
+    { _id: 'c', key: 'third', schedule: { sendWindows: null } },
+    { _id: 'd', key: 'fourth', schedule: { sendWindows: [] } },
+  ];
+  const before = clone(docs);
+  const r = await runHoursMigration(docs);
+  assert.deepStrictEqual(r.result, { copied: 0, failed: 0 });
+  assert.deepStrictEqual([r.writes.length, r.logs.length, r.errors.length], [0, 0, 0]);
+  assert.deepStrictEqual(docs, before);
+  const empty = await runHoursMigration([]);
+  assert.deepStrictEqual([empty.result, empty.writes.length, empty.logs.length], [{ copied: 0, failed: 0 }, 0, 0]);
+});
+t('every stored settings doc is handled, one without any alarm group too (a dotted $set, nothing else added); one log line', async () => {
+  const main = productionSingleton();
+  const old = { _id: 'settings-old', key: 'singleton-2025', schedule: { sendWindows: clone(DEFAULT_HOURS) } };
+  const r = await runHoursMigration([main, old]);
+  assert.deepStrictEqual(r.result, { copied: 2, failed: 0 });
+  assert.deepStrictEqual(main.alarm.sendWindows, PROD_APPT_HOURS);
+  assert.deepStrictEqual(old.alarm, { sendWindows: DEFAULT_HOURS });
+  for (const w of r.writes) assert.deepStrictEqual(Object.keys(w.update), ['$set']);
+  for (const w of r.writes) assert.deepStrictEqual(Object.keys(w.update.$set), ['alarm.sendWindows']);
+  assert.deepStrictEqual(r.logs, [HOURS_COPIED_LOG]);
+});
+t('a failure is logged and never stops the boot: the read failing, or one write failing (the others still copied, the failed one next boot)', async () => {
+  for (const failFind of ['sync', 'cursor killed']) {
+    const doc = productionSingleton();
+    const r = await runHoursMigration([doc], { failFind });
+    assert.deepStrictEqual(r.result, { copied: 0, failed: 1 }, failFind);
+    assert.deepStrictEqual([r.writes.length, r.logs.length, r.errors.length], [0, 0, 1], failFind);
+    assert.ok(r.errors[0].startsWith('[migration] alarm email hours: could not read the settings:'), r.errors[0]);
+    assert.strictEqual(doc.alarm.sendWindows, undefined);
+  }
+  const first = productionSingleton('settings-1');
+  const second = productionSingleton('settings-9');
+  const r = await runHoursMigration([first, second], { failWrite: 0 });
+  assert.deepStrictEqual(r.result, { copied: 1, failed: 1 });
+  assert.strictEqual(first.alarm.sendWindows, undefined, 'left for the next boot');
+  assert.deepStrictEqual(second.alarm.sendWindows, PROD_APPT_HOURS);
+  assert.strictEqual(r.errors.length, 1);
+  assert.ok(r.errors[0].startsWith('[migration] alarm email hours: could not copy the appointment send windows (settings settings-1):') && r.errors[0].endsWith('connection reset'), r.errors[0]);
+  assert.deepStrictEqual(r.logs, [HOURS_COPIED_LOG]);
+  const next = await runHoursMigration([first, second]);
+  assert.deepStrictEqual(next.result, { copied: 1, failed: 0 });
+  assert.deepStrictEqual(first.alarm.sendWindows, PROD_APPT_HOURS);
+});
+t('index.js runs it right after connecting, before anything can save the Setting singleton (a Mongoose save would store the default hours first)', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'index.js'), 'utf8');
+  const start = src.indexOf('async function main()');
+  assert.ok(start > 0, 'index.js has main()');
+  const body = src.slice(start, src.indexOf('\n}\n', start));
+  const awaited = [...body.matchAll(/await\s+([\w.]+)\(/g)].map((m) => m[1]);
+  assert.deepStrictEqual(awaited.slice(0, 2), ['connectDb', 'migrateAlarmSendWindows'], awaited.join(', '));
+  for (const later of ['migrateUsers', 'seedAdmin', 'migrateScheduleTimezone', 'migrateAlarmDefaults']) assert.ok(awaited.indexOf(later) > 1, `${later} runs after it`);
+  assert.ok(/migrateAlarmSendWindows[\s\S]*require\('\.\/scripts\/seedBoot'\)/.test(src.slice(0, start)), 'imported from scripts/seedBoot');
 });
 
 group('access fallbacks (track A modules missing)');
