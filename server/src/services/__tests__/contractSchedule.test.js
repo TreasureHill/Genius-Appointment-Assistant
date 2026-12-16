@@ -291,6 +291,135 @@ t('nudges repeat with the configured cadence and count', () => {
   assert.strictEqual(r.nudge, true);
 });
 
+group('worker: Alarm Monitoring email gate (Resend only)');
+t('runOnce does nothing without Resend, even with SMTP configured (no fallback, no database touched)', async () => {
+  const env = require('../../config/env');
+  const { runOnce } = require('../../workers/paymentReminderWorker');
+  const saved = { smtp: { ...env.smtp }, resend: { ...env.resend } };
+  try {
+    Object.assign(env.smtp, { host: 'smtp.treasurehill.test', from: 'mariyama@treasurehill.test', configured: true });
+    Object.assign(env.resend, { apiKey: '', from: '', configured: false });
+    assert.deepStrictEqual(await runOnce({ now: new Date('2026-12-15T15:00:00Z') }), { skipped: 'resend_not_configured' });
+  } finally {
+    Object.assign(env.smtp, saved.smtp);
+    Object.assign(env.resend, saved.resend);
+  }
+});
+
+group('worker: Alarm Monitoring email hours (alarm.sendWindows, never the Genius Appointments send windows)');
+const { withinMonitoringHours } = require('../../workers/paymentReminderWorker');
+const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+const week = (fn) => Object.fromEntries(DAYS.map((d) => [d, fn(d)]));
+// Genius Appointments windows an appointments manager could set: open only
+// Monday 00:00–00:30 (the hourly :23 run would almost never fit), wide open,
+// or every day off.
+const narrow = week((d) => ({ enabled: d === 'monday', start: '00:00', end: '00:30' }));
+const wide = week(() => ({ enabled: true, start: '00:00', end: '23:59' }));
+const apptAllOff = week(() => ({ enabled: false, start: '09:00', end: '17:00' }));
+// The Alarm Monitoring email hours a monitoring manager set: weekdays
+// 08:00–17:00, Saturday 10:00–14:00, Sunday off. (Toronto is UTC−4 in June.)
+const monHours = week((d) => (d === 'saturday' ? { enabled: true, start: '10:00', end: '14:00' } : { enabled: d !== 'sunday', start: '08:00', end: '17:00' }));
+const MON_HOURS_CASES = [
+  ['2026-06-10T12:23:00Z', true, 'Wed 08:23'],
+  ['2026-06-10T20:59:00Z', true, 'Wed 16:59'],
+  ['2026-06-10T21:23:00Z', false, 'Wed 17:23, after the monitoring hours'],
+  ['2026-06-10T11:23:00Z', false, 'Wed 07:23, before them'],
+  ['2026-06-13T17:23:00Z', true, 'Sat 13:23'],
+  ['2026-06-13T18:23:00Z', false, 'Sat 14:23'],
+  ['2026-06-14T16:23:00Z', false, 'Sun 12:23, Sunday off'],
+  ['2026-06-15T04:23:00Z', false, 'Mon 00:23, inside the narrow appointment window'],
+];
+t('withinMonitoringHours: the Alarm Monitoring email hours (alarm.sendWindows) in the schedule timezone', () => {
+  const setting = { schedule: { timezone: TZ }, alarm: { sendWindows: monHours } };
+  for (const [iso, want, label] of MON_HOURS_CASES) assert.strictEqual(withinMonitoringHours(setting, D(iso)), want, label);
+  // The zone is the shared one: 08:23 in Vancouver is 11:23 in Toronto.
+  const vancouver = { schedule: { timezone: 'America/Vancouver' }, alarm: { sendWindows: monHours } };
+  assert.strictEqual(withinMonitoringHours(vancouver, D('2026-06-10T15:23:00Z')), true, 'Wed 08:23 there');
+  assert.strictEqual(withinMonitoringHours(vancouver, D('2026-06-10T14:23:00Z')), false, 'Wed 07:23 there (10:23 in Toronto)');
+});
+t('narrowing, widening or switching off the appointment send windows changes nothing for monitoring (they are never read)', () => {
+  for (const sendWindows of [narrow, wide, apptAllOff, undefined]) {
+    const setting = { schedule: { timezone: TZ, sendWindows }, alarm: { sendWindows: monHours } };
+    for (const [iso, want, label] of MON_HOURS_CASES) assert.strictEqual(withinMonitoringHours(setting, D(iso)), want, `${label} (${sendWindows === narrow ? 'narrow' : sendWindows === wide ? 'wide' : sendWindows ? 'all off' : 'none'})`);
+  }
+  // Not even looked at: a getter on schedule.sendWindows is never called.
+  let reads = 0;
+  const schedule = { timezone: TZ };
+  Object.defineProperty(schedule, 'sendWindows', {
+    enumerable: true,
+    get() {
+      reads += 1;
+      return wide;
+    },
+  });
+  assert.strictEqual(withinMonitoringHours({ schedule, alarm: { sendWindows: monHours } }, D('2026-06-10T21:23:00Z')), false);
+  assert.strictEqual(withinMonitoringHours({ schedule }, D('2026-06-10T21:23:00Z')), true, 'no hours stored: the 9:00–18:00 fallback, still not the appointment windows');
+  assert.strictEqual(reads, 0, 'schedule.sendWindows is never read');
+});
+t('Sunday off by default: a Setting with no hours stored uses the schema defaults (Mon–Fri 09:00–21:00, Sat 10:00–18:00, Sun off)', () => {
+  const Setting = require('../../models/Setting');
+  const doc = new Setting({ schedule: { timezone: TZ } });
+  assert.deepStrictEqual(doc.alarm.sendWindows.toObject(), Setting.SEND_WINDOW_DEFAULTS);
+  for (const [iso, want, label] of [
+    ['2026-06-14T16:23:00Z', false, 'Sun 12:23'],
+    ['2026-06-13T16:23:00Z', true, 'Sat 12:23'],
+    ['2026-06-13T22:23:00Z', false, 'Sat 18:23'],
+    ['2026-06-16T00:23:00Z', true, 'Mon 20:23'],
+    ['2026-06-16T01:23:00Z', false, 'Mon 21:23'],
+    ['2026-06-15T12:23:00Z', false, 'Mon 08:23'],
+  ]) {
+    assert.strictEqual(withinMonitoringHours(doc, D(iso)), want, label);
+  }
+  // An appointments manager opening Sunday opens it for appointments only.
+  doc.schedule.sendWindows.sunday.enabled = true;
+  assert.strictEqual(withinMonitoringHours(doc, D('2026-06-14T16:23:00Z')), false, 'Sun 12:23 stays closed for monitoring');
+  doc.alarm.sendWindows.sunday.enabled = true;
+  assert.strictEqual(withinMonitoringHours(doc, D('2026-06-14T16:23:00Z')), true, 'the monitoring manager opening Sunday opens it');
+});
+t('documented fallback: every day off (never stored by the app: PATCH refuses it, and the upgrade copy stores these very hours instead) or no hours at all → schedule.isWithinReminderHours’ 9:00–18:00 every day', () => {
+  const Setting = require('../../models/Setting');
+  const allOff = week(() => ({ enabled: false, start: '08:00', end: '17:00' }));
+  const doc = new Setting({ schedule: { timezone: TZ }, alarm: { sendWindows: allOff } });
+  for (const setting of [{ schedule: { timezone: TZ }, alarm: { sendWindows: allOff } }, doc, { schedule: { timezone: TZ }, alarm: {} }, { schedule: { timezone: TZ } }]) {
+    assert.strictEqual(withinMonitoringHours(setting, D('2026-06-14T14:23:00Z')), true, 'Sun 10:23 (the fallback runs every day)');
+    assert.strictEqual(withinMonitoringHours(setting, D('2026-06-10T21:59:00Z')), true, 'Wed 17:59');
+    assert.strictEqual(withinMonitoringHours(setting, D('2026-06-10T22:23:00Z')), false, 'Wed 18:23');
+    assert.strictEqual(withinMonitoringHours(setting, D('2026-06-10T12:23:00Z')), false, 'Wed 08:23, although the stored days say 08:00');
+  }
+});
+t('runOnce: the worker gate is the monitoring email hours; the appointment windows neither stop nor widen it', async () => {
+  const env = require('../../config/env');
+  const { runOnce } = require('../../workers/paymentReminderWorker');
+  const Setting = require('../../models/Setting');
+  const AlarmContract = require('../../models/AlarmContract');
+  const saved = { resend: { ...env.resend }, getSingleton: Setting.getSingleton, find: AlarmContract.find };
+  const queries = [];
+  try {
+    Object.assign(env.resend, { apiKey: 're_test_key', from: 'no-reply@apex.test', configured: true });
+    const doc = { schedule: { timezone: TZ, sendWindows: narrow }, alarm: { sendWindows: monHours } };
+    Setting.getSingleton = async () => doc;
+    AlarmContract.find = (q) => {
+      queries.push(q);
+      return { limit: () => ({ lean: async () => [] }) };
+    };
+    const idle = { reminders: 0, cardNotices: 0, failedNotices: 0, nudges: 0, failed: 0 };
+    for (const sendWindows of [narrow, wide]) {
+      doc.schedule.sendWindows = sendWindows;
+      queries.length = 0;
+      assert.deepStrictEqual(await runOnce({ now: D('2026-06-10T12:23:00Z') }), idle, 'Wed 08:23: inside the monitoring hours');
+      assert.ok(queries.length > 0, 'the worker ran its passes');
+      queries.length = 0;
+      assert.deepStrictEqual(await runOnce({ now: D('2026-06-10T22:23:00Z') }), { skipped: 'outside_send_window' }, 'Wed 18:23');
+      assert.deepStrictEqual(await runOnce({ now: D('2026-06-14T16:23:00Z') }), { skipped: 'outside_send_window' }, 'Sun 12:23');
+      assert.strictEqual(queries.length, 0, 'nothing queried outside the monitoring hours');
+    }
+  } finally {
+    Object.assign(env.resend, saved.resend);
+    Setting.getSingleton = saved.getSingleton;
+    AlarmContract.find = saved.find;
+  }
+});
+
 group('worker: the payment-setup nudge never leaks a magic link');
 const jwt = require('jsonwebtoken');
 const emailsMod = require('../contracts/emails');

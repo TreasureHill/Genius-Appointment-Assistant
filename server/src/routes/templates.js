@@ -108,7 +108,10 @@ router.post('/:id/test', async (req, res) => {
 
   try {
     if (tpl.type === 'email') {
+      // Genius Appointments templates: the test goes out like the real
+      // sends, through SMTP only.
       const info = await sendEmail({
+        module: 'appointments',
         to,
         subject: `[TEST] ${rendered.subject || tpl.name}`,
         html: rendered.html,

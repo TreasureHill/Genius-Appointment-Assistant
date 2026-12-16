@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { GuardedLink } from '../components/Access.jsx';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
 import { fmtDateTime } from '../time';
@@ -785,7 +786,11 @@ export default function ContractDetail() {
               )}
               {g.paymentRemindersEnabled === false && (
                 <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
-                  (global reminders are off in <Link to="/contracts/settings?tab=reminders">Monitoring settings › Reminders &amp; emails</Link>)
+                  (global reminders are off in{' '}
+                  <GuardedLink module="monitoring" level="manager" to="/contracts/settings?tab=reminders">
+                    Alarm Monitoring settings › Reminders &amp; emails
+                  </GuardedLink>
+                  )
                 </span>
               )}
             </label>
@@ -794,7 +799,11 @@ export default function ContractDetail() {
               Email a receipt after each payment
               {g.autoSendInvoices === false && (
                 <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
-                  (automatic receipts are off in <Link to="/contracts/settings?tab=reminders">Monitoring settings › Reminders &amp; emails</Link>)
+                  (automatic receipts are off in{' '}
+                  <GuardedLink module="monitoring" level="manager" to="/contracts/settings?tab=reminders">
+                    Alarm Monitoring settings › Reminders &amp; emails
+                  </GuardedLink>
+                  )
                 </span>
               )}
             </label>

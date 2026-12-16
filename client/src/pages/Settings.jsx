@@ -4,7 +4,9 @@ import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
 import { browserTimezone, calendarDays, fmtClock, fmtDateTime, isValidTimezone, timezoneOptions, tzAbbrev } from '../time';
 import { RECOMMENDED_FIRST_MESSAGE, RECOMMENDED_SYSTEM_PROMPT } from '../ariaDefaults';
-import { DocuSignCard, MonitoringLinkCard, StripeCard } from '../components/contracts/SettingsCards.jsx';
+import { useAuth } from '../auth.jsx';
+import { authErrorText } from '../access.js';
+import { GuardedLink } from '../components/Access.jsx';
 
 const DAY_DEFS = [
   { key: 'monday', label: 'Monday' },
@@ -121,7 +123,7 @@ function ScheduleCard({ schedule, templates, onSaved }) {
       <div className="tz-box">
         <div className="row">
           <div style={{ flex: 2 }}>
-            <label style={{ marginTop: 0 }}>Timezone — send windows and every queued time use this zone</label>
+            <label style={{ marginTop: 0 }}>Timezone — send windows, every queued time and the Alarm Monitoring email hours use this zone</label>
             <input
               list="tz-options"
               value={form.timezone}
@@ -360,10 +362,10 @@ function OwnerCard({ owner, onSaved }) {
     <div className="card">
       <h2 style={{ marginTop: 0 }}>Owner</h2>
       <p className="muted">
-        This system is for a single person. These details appear in email / SMS templates as{' '}
-        <span className="kbd">{'{{owner.name}}'}</span>,{' '}
+        The person Genius Appointments emails and texts come from. These details appear in email /
+        SMS templates as <span className="kbd">{'{{owner.name}}'}</span>,{' '}
         <span className="kbd">{'{{owner.calendlyUrl}}'}</span>, etc., and the Calendly sync uses
-        the user URI below.
+        the user URI below. Staff accounts are managed separately, on the Users page.
       </p>
       <div className="row">
         <div>
@@ -936,24 +938,34 @@ function DangerZone({ onDone }) {
   );
 }
 
+// Genius Appointments settings (/settings, appointments managers). Alarm
+// Monitoring has its own page (/contracts/settings): Stripe, DocuSign,
+// Resend and the monitoring product live there, not here.
 export default function Settings() {
+  const { isAdmin } = useAuth();
   const [s, setS] = useState(null);
+  const [loadErr, setLoadErr] = useState('');
   const [templates, setTemplates] = useState([]);
   const [testEmailTo, setTestEmailTo] = useState('');
   const [testSmsTo, setTestSmsTo] = useState('');
   const [msg, setMsg] = useState('');
 
   async function load() {
-    const [a, b] = await Promise.all([api.get('/api/settings'), api.get('/api/templates')]);
-    setS(a);
-    setTemplates(b);
+    try {
+      const [a, b] = await Promise.all([api.get('/api/settings'), api.get('/api/templates').catch(() => [])]);
+      setS(a || {});
+      setTemplates(Array.isArray(b) ? b : []);
+      setLoadErr('');
+    } catch (ex) {
+      setLoadErr(authErrorText(ex, 'The settings could not be loaded.'));
+    }
   }
   useEffect(() => {
     load();
   }, []);
 
-  // Deep links such as /settings#stripe (from the Contracts page) scroll to
-  // their card once the page has rendered.
+  // Deep links such as /settings#smtp scroll to their card once the page
+  // has rendered.
   const loaded = Boolean(s);
   useEffect(() => {
     if (!loaded || !window.location.hash) return;
@@ -1030,16 +1042,37 @@ export default function Settings() {
     }
   }
 
+  if (!s && loadErr)
+    return (
+      <div>
+        <h1>Genius Appointments settings</h1>
+        <div className="card alert alert-err">
+          {loadErr}{' '}
+          <button type="button" className="secondary small" onClick={load} style={{ marginLeft: 8 }}>
+            Retry
+          </button>
+        </div>
+      </div>
+    );
   if (!s) return <div className="muted">Loading…</div>;
+
+  const smtp = { ...((s.email && s.email.appointments) || {}), ...(s.smtp || {}) };
+  const twilio = s.twilio || {};
+  const calendly = s.calendly || {};
+  const defaults = s.defaults || {};
 
   return (
     <div>
       <div className="page-head">
         <div>
-          <h1 style={{ margin: 0 }}>Settings</h1>
-          <div className="muted" style={{ fontSize: 13 }}>
+          <h1 style={{ margin: 0 }}>Genius Appointments settings</h1>
+          <div className="muted" style={{ fontSize: 13, maxWidth: 820 }}>
             The sending schedule and timezone come first — they decide when queued emails and texts go
-            out. Provider connections, Calendly and Aria are below.
+            out. Email (SMTP), SMS, Calendly and Aria are below.{' '}
+            <GuardedLink module="monitoring" level="manager" to="/contracts/settings">
+              Alarm Monitoring settings
+            </GuardedLink>{' '}
+            are separate.
           </div>
         </div>
         <Link to="/queue" className="btn-link">
@@ -1085,16 +1118,24 @@ export default function Settings() {
 
       <OwnerCard owner={s.owner || {}} onSaved={load} />
 
-      <div className="card">
-        <h2 style={{ marginTop: 0 }}>Email (SMTP)</h2>
+      <div className="card" id="smtp">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 6 }}>
+          <h2 style={{ margin: 0 }}>Email (SMTP)</h2>
+          <span className={`badge ${smtp.configured ? 'ok' : 'err'}`}>{smtp.configured ? 'configured' : 'not configured'}</span>
+        </div>
+        <p className="muted" style={{ marginTop: 0 }}>
+          Every Genius Appointments email goes out through this SMTP mailbox (<span className="kbd">SMTP_*</span> in .env):
+          queued outreach emails and reminders, sends from the Board, template test sends, Aria call
+          emails and the test below. Alarm Monitoring emails never use it; they are sent through Resend.
+        </p>
         <div className="muted" style={{ marginBottom: 8 }}>
-          Host: {s.smtp.host || '—'} · From: {s.smtp.from || '—'} ·{' '}
-          {s.smtp.configured ? 'configured in .env' : 'not configured'}
+          Host: {smtp.host || '—'} · From: {smtp.from || '—'} ·{' '}
+          {smtp.configured ? 'configured in .env' : 'not configured: set SMTP_HOST and SMTP_FROM in .env (plus SMTP_USER and SMTP_PASS if the mailbox needs a login)'}
         </div>
         <div>
-          Last check: <Health h={s.smtp.health} />
+          Last check: <Health h={smtp.health} />
         </div>
-        <SenderNameField smtp={s.smtp} onSaved={load} />
+        <SenderNameField smtp={smtp} onSaved={load} />
         <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
           <div className="muted" style={{ marginBottom: 6 }}>
             High importance flag — when on, outgoing emails are tagged with{' '}
@@ -1132,11 +1173,11 @@ export default function Settings() {
       <div className="card">
         <h2 style={{ marginTop: 0 }}>SMS (Twilio)</h2>
         <div className="muted" style={{ marginBottom: 8 }}>
-          From: {s.twilio.from || '—'} ·{' '}
-          {s.twilio.configured ? 'configured in .env' : 'not configured'}
+          From: {twilio.from || '—'} ·{' '}
+          {twilio.configured ? 'configured in .env' : 'not configured'}
         </div>
         <div>
-          Last check: <Health h={s.twilio.health} />
+          Last check: <Health h={twilio.health} />
         </div>
         <div className="row" style={{ marginTop: 10 }}>
           <div>
@@ -1156,9 +1197,9 @@ export default function Settings() {
       <div className="card">
         <h2 style={{ marginTop: 0 }}>Calendly</h2>
         <div className="muted" style={{ marginBottom: 8 }}>
-          {s.calendly.configured ? 'Token set in .env' : 'Token not configured'} · Last sync:{' '}
-          {s.calendly.lastSync ? new Date(s.calendly.lastSync).toLocaleString() : '—'} ·{' '}
-          {s.calendly.health?.message || ''}
+          {calendly.configured ? 'Token set in .env' : 'Token not configured'} · Last sync:{' '}
+          {calendly.lastSync ? new Date(calendly.lastSync).toLocaleString() : '—'} ·{' '}
+          {calendly.health?.message || ''}
         </div>
         <div
           className="muted"
@@ -1170,7 +1211,7 @@ export default function Settings() {
           through it. Time window scanned: 30 days ago → 1 year ahead.
         </div>
         <div>
-          Last check: <Health h={s.calendly.health} />
+          Last check: <Health h={calendly.health} />
         </div>
         <div style={{ marginTop: 10, display: 'flex', gap: 8 }}>
           <button onClick={testCalendly} className="secondary">
@@ -1182,17 +1223,12 @@ export default function Settings() {
 
       <AriaCard aria={s.aria || {}} onSaved={load} />
 
-      {/* Alarm monitoring: everything else lives on /contracts/settings. */}
-      <MonitoringLinkCard />
-      <StripeCard stripe={s.stripe || {}} onSaved={load} />
-      <DocuSignCard docusign={s.docusign || {}} onSaved={load} />
-
       <div className="card">
         <h2 style={{ marginTop: 0 }}>Defaults (.env)</h2>
         <ul className="muted" style={{ marginTop: 0 }}>
-          <li>Pacing: {s.defaults.pacingMin}–{s.defaults.pacingMax} seconds between sends</li>
-          <li>Reminder interval: {s.defaults.reminderDays} days</li>
-          <li>Max reminders per lot: {s.defaults.maxReminders}</li>
+          <li>Pacing: {defaults.pacingMin}–{defaults.pacingMax} seconds between sends</li>
+          <li>Reminder interval: {defaults.reminderDays} days</li>
+          <li>Max reminders per lot: {defaults.maxReminders}</li>
         </ul>
         <p className="muted" style={{ marginBottom: 0 }}>
           Per-project default template overrides live on each project's detail page — when set,
@@ -1200,7 +1236,8 @@ export default function Settings() {
         </p>
       </div>
 
-      <DangerZone onDone={load} />
+      {/* System action: admins only (the server refuses everyone else). */}
+      {isAdmin && <DangerZone onDone={load} />}
     </div>
   );
 }

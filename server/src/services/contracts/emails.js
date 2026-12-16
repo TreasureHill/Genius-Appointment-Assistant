@@ -12,27 +12,33 @@ const { resolveBrand, textOn } = require('./templateDefaults');
 // v2: every email is branded (Setting.alarm.brand, defaults = Apex
 // Surveillance: brandLayout = company-name header, contact line, "Regards,
 // <company>", footer "<company> · <phone> · <email> · <website>") and the
-// sender name is brand.emailFromName when set (mailer `fromName`).
+// sender name is brand.emailFromName when set (mailer `fromName`; blank =
+// the name in RESEND_FROM, else the company name, never the Genius
+// Appointments sender name).
 // Rendering is template-first: when an enabled DocumentTemplate
 // `email_<kind>` exists it is rendered by templates.renderEmail; a missing,
 // disabled or broken template (template_invalid) falls back to the builder
 // below, with one console.warn per kind. Builders therefore stay complete.
 //
 // sendContractEmail is the ONLY way contract code sends mail:
-//  - calls mailer.sendEmail directly — NEVER the Outbox (the sender worker
-//    cancels outbox rows for lots in STOP_STATUSES, e.g. 'completed')
+//  - calls mailer.sendEmail directly with module 'monitoring' — NEVER the
+//    Outbox (the sender worker cancels outbox rows for lots in STOP_STATUSES,
+//    e.g. 'completed'). Alarm Monitoring email goes through Resend only: the
+//    default deps.sendEmail forces the module, so a contract email can never
+//    leave through the Genius Appointments SMTP mailbox
 //  - default recipients: emailFormat.splitRecipients(signer emails) → To the
 //    primary purchaser, CC the co-buyers; BCC Setting.alarm.contractsCcEmail
 //    (except welcome / password_reset: they carry a personal one-time link,
 //    and a copy in a shared inbox would let its readers claim the account).
 //    `to` overrides (welcome / password_reset go to one person, no CC;
-//    admin_alert goes to contractsCcEmail || Setting.owner.email)
+//    admin_alert goes to adminAlertRecipient: contractsCcEmail || the
+//    Genius Appointments Setting.owner.email, shown in the alarm settings)
 //  - checks the gates below unless force:true
-//  - answers { ok:false, skipped:'smtp_not_configured' } when no email
-//    provider can send: mailer.providerInfo(setting) — SMTP or Resend,
-//    honouring Settings → Email provider (a provider forced to SMTP with no
-//    SMTP_HOST counts as not configured). The reason keeps its historical
-//    name; callers map it to 503 not_configured
+//  - answers { ok:false, skipped:'resend_not_configured' } when Resend is not
+//    configured (mailer.isConfiguredFor('monitoring'): RESEND_API_KEY and
+//    RESEND_FROM), whatever SMTP_* holds: there is no SMTP fallback, and a
+//    blank RESEND_FROM never borrows SMTP_FROM. Nothing is logged then;
+//    callers map it to 503 not_configured with mailer.NOT_CONFIGURED.monitoring
 //  - writes a MessageLog row (type 'email', lot, project,
 //    sendGroup `contract:<id>:<kind>`, isReminder for upcoming_payment) and a
 //    ContractEvent (welcome→invite_sent, upcoming_payment→reminder_sent,
@@ -657,10 +663,26 @@ function isKindEnabled(kind, setting, contract) {
 }
 
 /**
+ * Where internal alerts go (pure): Setting.alarm.contractsCcEmail, Alarm
+ * Monitoring's own inbox, else Setting.owner.email — the business owner's
+ * address from the Genius Appointments settings, kept as the fallback so an
+ * install that never set the inbox still gets its alerts. Alarm Monitoring
+ * users cannot see that section, so the alarm settings view shows which one
+ * applies (routes/settings.js alarmView → alertEmail).
+ * @returns {{address: string, source: 'contracts_inbox'|'owner'|'none'}}
+ */
+function adminAlertRecipient(setting) {
+  const inbox = String((setting && setting.alarm && setting.alarm.contractsCcEmail) || '').trim().toLowerCase();
+  if (inbox) return { address: inbox, source: 'contracts_inbox' };
+  const owner = String((setting && setting.owner && setting.owner.email) || '').trim();
+  return owner ? { address: owner, source: 'owner' } : { address: '', source: 'none' };
+}
+
+/**
  * Who gets this email (pure). Default: signers with an email in purchaser
  * order — the primary on To, the co-buyers on CC (emailFormat.splitRecipients
  * drops repeats, so a shared inbox gets one copy). `to` overrides that list.
- * admin_alert goes to contractsCcEmail, else the owner's email.
+ * admin_alert goes to adminAlertRecipient (contractsCcEmail, else the owner's email).
  * BCC = contractsCcEmail, except personal-link kinds and admin alerts, and
  * never when it is already a To/CC address.
  * @returns {{to: string, cc: string, bcc: string, recipients: Array<{role, name, address}>}}
@@ -669,7 +691,7 @@ function resolveRecipients({ contract, kind, to, setting }) {
   const alarm = (setting && setting.alarm) || {};
   const internal = String(alarm.contractsCcEmail || '').trim().toLowerCase();
   if (kind === 'admin_alert') {
-    const addr = to || internal || String((setting && setting.owner && setting.owner.email) || '').trim();
+    const addr = to || adminAlertRecipient(setting).address;
     const r = splitRecipients(addr);
     return { to: r.to, cc: r.cc, bcc: '', recipients: r.to ? [{ role: 'staff', name: '', address: r.to }] : [] };
   }
@@ -701,22 +723,21 @@ function dbReady() {
   return Boolean(mongoose.connection && mongoose.connection.readyState === 1);
 }
 
-// Injectable dependencies (tests replace them; no DB / SMTP in tests).
+// Injectable dependencies (tests replace them; no DB / mail provider in tests).
 const deps = {
-  // Can anything send email right now? Provider-aware through S3's
-  // mailer.providerInfo (Settings → Email provider; SMTP or Resend), with the
-  // plain env check as the fallback while that module is missing.
-  emailConfigured: (setting) => {
+  // Can Alarm Monitoring send email right now? Resend only
+  // (mailer.isConfiguredFor('monitoring')); SMTP never counts. Should the
+  // mailer fail to load, the same rule straight from env (never throws).
+  emailConfigured: () => {
     try {
-      const mailer = require('../mailer');
-      if (typeof mailer.providerInfo === 'function') return Boolean(mailer.providerInfo(setting).configured);
-      if (typeof mailer.isEmailConfigured === 'function') return Boolean(mailer.isEmailConfigured());
+      return Boolean(require('../mailer').isConfiguredFor('monitoring'));
     } catch (err) {
       console.warn('[contracts] mailer unavailable', err.message);
+      return Boolean(env.resend && env.resend.configured);
     }
-    return Boolean(env.smtp.configured || (env.resend && env.resend.configured));
   },
-  sendEmail: (msg) => require('../mailer').sendEmail(msg),
+  // Always the monitoring route, whatever the caller passed.
+  sendEmail: (msg) => require('../mailer').sendEmail({ ...msg, module: 'monitoring' }),
   // No database → no settings (instead of mongoose buffering for 10 s and
   // then throwing); the send then runs on the schema defaults.
   getSetting: async () => (dbReady() ? require('../../models/Setting').getSingleton() : null),
@@ -746,8 +767,9 @@ const plainObj = (doc) => (doc && typeof doc.toObject === 'function' ? doc.toObj
  *   Pass contract:null only for password_reset of a user with no contract.
  *   test: a staff test send (template editor) — "[Test]" subject, no internal
  *   BCC, logged as a test (see the header).
- * @returns {Promise<{ok: boolean, skipped?: 'disabled'|'no_recipient'|'smtp_not_configured'|'not_implemented',
- *   messageId?: string, error?: string}>}  skipped 'smtp_not_configured' = no email provider (SMTP or Resend) can send
+ * @returns {Promise<{ok: boolean, skipped?: 'disabled'|'no_recipient'|'resend_not_configured'|'not_implemented',
+ *   messageId?: string, error?: string}>}  skipped 'resend_not_configured' = Resend (the only route for
+ *   Alarm Monitoring email) is not configured
  */
 async function sendContractEmail({ contract, kind, data = {}, to, attachments, force = false, actor = 'system', actorName = '', test = false }) {
   const builder = BUILDERS[kind];
@@ -762,7 +784,7 @@ async function sendContractEmail({ contract, kind, data = {}, to, attachments, f
   if (!force && !isKindEnabled(kind, setting, c)) return { ok: false, skipped: 'disabled' };
   const rcpt = resolveRecipients({ contract: c, kind, to, setting });
   if (!rcpt.to) return { ok: false, skipped: 'no_recipient' };
-  if (!deps.emailConfigured(setting)) return { ok: false, skipped: 'smtp_not_configured' };
+  if (!deps.emailConfigured(setting)) return { ok: false, skipped: 'resend_not_configured' };
   if (test) rcpt.bcc = ''; // a test never lands in the shared contracts inbox
 
   // Template first (an enabled DocumentTemplate email_<kind>), builder second.
@@ -792,6 +814,7 @@ async function sendContractEmail({ contract, kind, data = {}, to, attachments, f
   let error = '';
   try {
     const r = await deps.sendEmail({
+      module: 'monitoring',
       to: rcpt.to,
       cc: rcpt.cc || undefined,
       bcc: rcpt.bcc || undefined,
@@ -799,7 +822,8 @@ async function sendContractEmail({ contract, kind, data = {}, to, attachments, f
       html: built.html,
       text: built.text,
       attachments,
-      // Brand sender name (mailer honours it; harmless where it doesn't).
+      // Brand sender name; blank = mailer's monitoring default (the name in
+      // RESEND_FROM, else the brand company name).
       fromName: brand.emailFromName || undefined,
     });
     messageId = (r && r.messageId) || '';
@@ -892,6 +916,7 @@ module.exports = {
   // helpers (pure) + test seam
   isKindEnabled,
   resolveRecipients,
+  adminAlertRecipient,
   redactTokens,
   fmtDate,
   brandLayout,

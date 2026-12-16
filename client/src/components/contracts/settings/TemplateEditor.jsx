@@ -249,7 +249,8 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
         if (ct.includes('application/json')) {
           const data = await res.json().catch(() => null);
           if (data) {
-            reason = data.message || data.error || '';
+            // A code (server_error included) as its sentence, like errText.
+            reason = data.message || (data.error ? errText({ message: data.error, data }) : '');
             textFromPdfCall = data.text || data.html || '';
           }
         } else if (!res.ok) reason = res.statusText;

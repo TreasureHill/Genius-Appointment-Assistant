@@ -7,6 +7,7 @@ const portalTokens = require('../services/contracts/portalTokens');
 const contractDocuments = require('../services/contracts/contractDocuments');
 // Module object, not destructured: the tests stub eventLogger.logContractEvent.
 const eventLogger = require('../services/contracts/eventLogger');
+const mailer = require('../services/mailer');
 
 // Signed-contract follow-through that must not depend on DocuSign or Stripe
 // being configured (every 15 min, at :07/:22/:37/:52):
@@ -33,6 +34,16 @@ const eventLogger = require('../services/contracts/eventLogger');
 //     is on; sendWelcomePacket itself bounds the attempts
 //     (MAX_WELCOME_PACKET_ATTEMPTS) and the run that hits the cap logs one
 //     'alert' so staff see it on the contract page and the Clients list.
+//
+// Steps 1 and 3 send Alarm Monitoring email, which goes through Resend only:
+// while Resend is not configured they do not run (summary.emailSkipped =
+// 'resend_not_configured'), so nothing is claimed, counted or logged every
+// 15 minutes. The first pass after Resend is set up sends what the two steps
+// select: every welcome email still pending, and the welcome packets of
+// contracts activated within WELCOME_PACKET_RETRY_WINDOW_MS (7 days; an
+// older contract's held packet is not retried, staff send it with "Send to
+// homeowner" on the contract page). inviteContractUsers / sendWelcomePacket
+// do not count a 'resend_not_configured' run as a failed attempt either.
 //
 // Same worker pattern as docusignPoller: `running` re-entrancy flag, boot run
 // after 45 s, runOnce() returns a summary and logs only when it did work.
@@ -89,16 +100,18 @@ function inviteRetryDue(c, now = new Date()) {
 
 /**
  * @param {{now?: Date}} [opts]
- * @returns {Promise<{skipped?: 'running', invited: number, inviteFailed: number, tailsRetried: number,
- *   packetsSent: number, packetsFailed: number, failed: number}>}
+ * @returns {Promise<{skipped?: 'running', emailSkipped?: 'resend_not_configured', invited: number, inviteFailed: number,
+ *   tailsRetried: number, packetsSent: number, packetsFailed: number, failed: number}>}
  */
 async function runOnce({ now = new Date() } = {}) {
   if (running) return { skipped: 'running' };
   running = true;
   const summary = { invited: 0, inviteFailed: 0, tailsRetried: 0, packetsSent: 0, packetsFailed: 0, failed: 0 };
   try {
+    const canEmail = mailer.isConfiguredFor('monitoring');
+    if (!canEmail) summary.emailSkipped = 'resend_not_configured';
     // ---- 1. Signed, package known, completion done, but nobody invited ------
-    const pending = await AlarmContract.find({
+    const pending = !canEmail ? [] : await AlarmContract.find({
       isCurrent: true,
       status: { $in: ['awaiting_payment', 'active', 'past_due', 'unpaid'] },
       'envelope.status': 'completed',
@@ -149,7 +162,7 @@ async function runOnce({ now = new Date() } = {}) {
     }
 
     // ---- 3. Activated, but the welcome packet never went out ----------------
-    if (await welcomePacketsEnabled()) {
+    if (canEmail && (await welcomePacketsEnabled())) {
       const unsent = await AlarmContract.find(welcomePacketRetryFilter(now)).select('_id number lot project alarm.documents').limit(BATCH_LIMIT).lean();
       for (const c of unsent) {
         try {

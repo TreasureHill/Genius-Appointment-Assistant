@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
 import StatusBadge from '../components/StatusBadge.jsx';
 import MultiSelect from '../components/MultiSelect.jsx';
 import { useTimezone } from '../timezone.jsx';
 import { fmtDayLabel, fmtTime, tzAbbrev } from '../time';
 import { CONTRACT_STATUS_META } from '../components/contracts/bits.jsx';
 import { fmtDay } from '../components/contracts/fmt.js';
+import { useAuth } from '../auth.jsx';
+import { GuardedLink } from '../components/Access.jsx';
 
 const BOARD_PAGE_SIZES = [25, 50, 100, 200];
 
@@ -304,8 +307,40 @@ function AddLotModal({ projects, defaultProjectId, onClose, onCreated }) {
   );
 }
 
+// Every buyer in one cell: the read-only board (Alarm Monitoring without
+// Genius Appointments), where three buyer columns would push the status,
+// the contract badge and Open past the right edge of a laptop screen.
+function BuyersCell({ buyers }) {
+  const list = Object.keys(ROLE_LABELS)
+    .map((role) => (buyers || []).find((b) => b && b.role === role))
+    .filter((b) => b && (b.name || b.email || b.phone));
+  if (!list.length) return <span className="muted">—</span>;
+  return (
+    <div style={{ display: 'grid', gap: 6 }}>
+      {list.map((b) => (
+        <div key={b.role}>
+          {list.length > 1 && (
+            <div className="muted" style={{ fontSize: 10.5, textTransform: 'uppercase', letterSpacing: 0.3 }}>
+              {ROLE_LABELS[b.role]}
+            </div>
+          )}
+          <BuyerCell buyer={b} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function ProjectBoard() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const { can } = useAuth();
+  // Contract badges link into Alarm Monitoring: only with access to it.
+  const monitoring = can('monitoring');
+  // Sending, calling, statuses, adding and deleting lots are Genius
+  // Appointments. An Alarm Monitoring user without it gets a read-only board
+  // (the server sends them only the shared lot fields: no reminders, comms,
+  // queued counts or calls) to find a lot and open it, e.g. to mark it closed.
+  const canWork = can('appointments');
   const [projects, setProjects] = useState([]);
   const [selectedProjectIds, setSelectedProjectIds] = useState(
     () => new Set(parseIds(searchParams.get('project') || localStorage.getItem('board:project') || ''))
@@ -335,7 +370,13 @@ export default function ProjectBoard() {
   const [busyLotId, setBusyLotId] = useState(null);
   const [sendMsg, setSendMsg] = useState('');
   const [sending, setSending] = useState(false);
-  const [loadError, setLoadError] = useState('');
+  // The two loads report separately, so a failure is never hidden by the
+  // other one answering after it (or shown as an empty project).
+  const [projectsError, setProjectsError] = useState('');
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [lotsError, setLotsError] = useState('');
+  // The selection the lots on screen were loaded for (null before any answer).
+  const [lotsKey, setLotsKey] = useState(null);
   const [showAdd, setShowAdd] = useState(false);
   const [queue, setQueue] = useState(null);
   const [page, setPage] = useState(1);
@@ -350,7 +391,7 @@ export default function ProjectBoard() {
         // throw and blank the page.
         const arr = Array.isArray(list) ? list : [];
         setProjects(arr);
-        setLoadError('');
+        setProjectsError('');
         // Reconcile any saved selection (URL / localStorage) against the projects
         // that actually exist. Without this, a deleted or stale project id leaves
         // the board querying a phantom project — empty table, nothing highlighted,
@@ -363,12 +404,15 @@ export default function ProjectBoard() {
           return arr.length ? new Set([arr[0]._id]) : new Set();
         });
       })
-      .catch((e) => setLoadError('Could not load projects: ' + e.message));
-    api
-      .get('/api/settings')
-      .then((s) => setMaxReminders(s?.schedule?.maxReminders ?? null))
-      .catch(() => {});
-  }, []);
+      .catch((e) => setProjectsError('Could not load projects: ' + authErrorText(e)))
+      .finally(() => setProjectsLoaded(true));
+    if (canWork) {
+      api
+        .get('/api/settings')
+        .then((s) => setMaxReminders(s?.schedule?.maxReminders ?? null))
+        .catch(() => {});
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const selectedIdsKey = Array.from(selectedProjectIds).sort().join(',');
 
@@ -376,24 +420,36 @@ export default function ProjectBoard() {
     if (!selectedIdsKey) {
       setLots([]);
       setSelected(new Set());
+      setLotsError('');
+      setLotsKey('');
       localStorage.setItem('board:project', '');
       setSearchParams({}, { replace: true });
-      return;
+      return undefined;
     }
     localStorage.setItem('board:project', selectedIdsKey);
     setSearchParams({ project: selectedIdsKey }, { replace: true });
+    // An answer for a selection that has changed since is dropped.
+    let stale = false;
     api
       .get(`/api/lots?projects=${selectedIdsKey}&limit=1000`)
       .then((l) => {
+        if (stale) return;
         setLots(Array.isArray(l) ? l : []);
         setSelected(new Set());
-        setLoadError('');
+        setLotsError('');
+        setLotsKey(selectedIdsKey);
       })
       .catch((e) => {
+        if (stale) return;
         setLots([]);
-        setLoadError('Could not load lots: ' + e.message);
+        setLotsError('Could not load lots: ' + authErrorText(e));
+        setLotsKey(selectedIdsKey);
       });
+    return () => {
+      stale = true;
+    };
   }, [selectedIdsKey]);
+  const lotsLoading = Boolean(selectedIdsKey) && lotsKey !== selectedIdsKey;
 
   function toggleProjectId(id) {
     setSelectedProjectIds((prev) => {
@@ -519,10 +575,10 @@ export default function ProjectBoard() {
     }
   }
 
-  // Load any existing queue on mount.
+  // Load any existing queue on mount (the call queue is Genius Appointments).
   useEffect(() => {
-    refreshQueue();
-  }, []);
+    if (canWork) refreshQueue();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // While the queue has anything active/pending, poll it (and refresh lots so
   // the per-row call badges track calling → completed) every 5s.
@@ -756,31 +812,56 @@ export default function ProjectBoard() {
     return (
       <div>
         <h1>Board</h1>
-        <div className="muted">
-          No projects yet. <Link to="/import">Import a sheet</Link> to create lots under a project.
-        </div>
+        {projectsError ? (
+          <div className="card alert alert-err">{projectsError}</div>
+        ) : !projectsLoaded ? (
+          <div className="muted">Loading projects…</div>
+        ) : canWork ? (
+          <div className="muted">
+            No projects yet. <Link to="/import">Import a sheet</Link> to create lots under a project.
+          </div>
+        ) : (
+          <div className="muted">No projects yet. Projects and lots are added in Genius Appointments.</div>
+        )}
       </div>
     );
   }
+
+  // Columns: select, project (several projects), lot, address, the three
+  // buyers (one Buyers column on the read-only board), status, then
+  // reminders / comms / last contact (Genius Appointments), actions.
+  const colCount = (canWork ? 1 : 0) + (showProjectCol ? 1 : 0) + 3 + (canWork ? 3 : 1) + (canWork ? 3 : 0) + 1;
 
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <h1 style={{ margin: 0 }}>Board</h1>
-        {singleProject && (
+        {canWork && singleProject && (
           <Link to={`/projects/${singleProject._id}`} className="muted" style={{ fontSize: 13 }}>
             {singleProject.name} settings →
           </Link>
         )}
         <div style={{ flex: 1 }} />
-        <button onClick={() => setShowAdd(true)}>+ Add lot</button>
-        <div className="muted" style={{ fontSize: 12 }}>
-          Queued messages go out inside the send window — see when on the <Link to="/queue">Queue</Link>,
-          change the window in <Link to="/settings">Settings</Link>.
-        </div>
+        {canWork ? (
+          <>
+            <button onClick={() => setShowAdd(true)}>+ Add lot</button>
+            <div className="muted" style={{ fontSize: 12 }}>
+              Queued messages go out inside the send window — see when on the <Link to="/queue">Queue</Link>,
+              change the window in{' '}
+              <GuardedLink module="appointments" level="manager" to="/settings">
+                Settings
+              </GuardedLink>
+              .
+            </div>
+          </>
+        ) : (
+          <div className="muted" style={{ fontSize: 12 }}>
+            Read-only for Alarm Monitoring: open a lot to mark it closed or to see its agreement.
+          </div>
+        )}
       </div>
 
-      {showAdd && (
+      {canWork && showAdd && (
         <AddLotModal
           projects={projects}
           defaultProjectId={Array.from(selectedProjectIds)[0] || projects[0]?._id}
@@ -814,11 +895,11 @@ export default function ProjectBoard() {
         </div>
       </div>
 
-      {loadError && (
-        <div className="card alert alert-err" style={{ marginTop: 12 }}>
-          {loadError}
+      {[projectsError, lotsError].filter(Boolean).map((text) => (
+        <div key={text} className="card alert alert-err" style={{ marginTop: 12 }}>
+          {text}
         </div>
-      )}
+      ))}
 
       <div className="tiles" style={{ marginTop: 16 }}>
         <Tile
@@ -851,44 +932,49 @@ export default function ProjectBoard() {
             className={`chip${filter.closed ? ' active' : ''}`}
             onClick={() => setFilter({ ...filter, closed: !filter.closed })}
             aria-pressed={filter.closed}
-            title="Only lots whose home has closed (alarm monitoring agreements)"
+            title={monitoring ? 'Only lots whose home has closed (alarm monitoring agreements)' : 'Only lots whose home has closed'}
           >
             Closed lots ({closedCount})
           </button>
         </div>
         <div className="muted" style={{ fontSize: 12 }}>
-          Showing {filtered.length} of {lots.length} · {selected.size} selected
+          Showing {filtered.length} of {lots.length}
+          {canWork ? ` · ${selected.size} selected` : ''}
         </div>
         <div style={{ flex: 1 }} />
-        <button
-          className="secondary"
-          onClick={() => sendDefaults({ all: true })}
-          disabled={sending || (byStatus.pending || 0) === 0}
-          title="Sends the default email + SMS to every pending lot in this project. Already-contacted, scheduled, and opted-out lots are skipped."
-        >
-          Send to all pending ({byStatus.pending || 0})
-        </button>
-        <button onClick={() => sendDefaults({})} disabled={sending || selected.size === 0}>
-          Send to {selected.size} selected
-        </button>
-        <button
-          onClick={queueSelected}
-          disabled={selected.size === 0}
-          title="Call the selected lots one by one with Aria — each call starts when the previous ends"
-        >
-          📞 Call {selected.size} selected
-        </button>
-        <button
-          className="danger"
-          onClick={deleteSelected}
-          disabled={selected.size === 0}
-          title="Permanently delete the selected lots and any pending messages for them"
-        >
-          Delete {selected.size} selected
-        </button>
+        {canWork && (
+          <>
+            <button
+              className="secondary"
+              onClick={() => sendDefaults({ all: true })}
+              disabled={sending || (byStatus.pending || 0) === 0}
+              title="Sends the default email + SMS to every pending lot in this project. Already-contacted, scheduled, and opted-out lots are skipped."
+            >
+              Send to all pending ({byStatus.pending || 0})
+            </button>
+            <button onClick={() => sendDefaults({})} disabled={sending || selected.size === 0}>
+              Send to {selected.size} selected
+            </button>
+            <button
+              onClick={queueSelected}
+              disabled={selected.size === 0}
+              title="Call the selected lots one by one with Aria — each call starts when the previous ends"
+            >
+              📞 Call {selected.size} selected
+            </button>
+            <button
+              className="danger"
+              onClick={deleteSelected}
+              disabled={selected.size === 0}
+              title="Permanently delete the selected lots and any pending messages for them"
+            >
+              Delete {selected.size} selected
+            </button>
+          </>
+        )}
       </div>
 
-      {queue && (queue.activeCount > 0 || queue.queuedCount > 0) && (
+      {canWork && queue && (queue.activeCount > 0 || queue.queuedCount > 0) && (
         <div className="card" style={{ marginBottom: 10, borderColor: 'var(--primary)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <strong>📞 Aria call queue</strong>
@@ -935,25 +1021,38 @@ export default function ProjectBoard() {
         <table className="compact-table">
           <thead>
             <tr>
-              <th style={{ width: 32 }}>
-                <input
-                  type="checkbox"
-                  ref={selectAllRef}
-                  checked={allSelected}
-                  onChange={toggleAll}
-                  title="Select all matching lots"
-                />
-              </th>
+              {canWork && (
+                <th style={{ width: 32 }}>
+                  <input
+                    type="checkbox"
+                    ref={selectAllRef}
+                    checked={allSelected}
+                    onChange={toggleAll}
+                    title="Select all matching lots"
+                    aria-label="Select all matching lots"
+                  />
+                </th>
+              )}
               {showProjectCol && <th style={{ minWidth: 140 }}>Project</th>}
               <th style={{ minWidth: 70 }}>Lot #</th>
               <th style={{ minWidth: 140 }}>Address</th>
-              <th style={{ minWidth: 200 }}>{ROLE_LABELS.buyer}</th>
-              <th style={{ minWidth: 200 }}>{ROLE_LABELS.coBuyer}</th>
-              <th style={{ minWidth: 200 }}>{ROLE_LABELS.thirdBuyer}</th>
+              {canWork ? (
+                <>
+                  <th style={{ minWidth: 200 }}>{ROLE_LABELS.buyer}</th>
+                  <th style={{ minWidth: 200 }}>{ROLE_LABELS.coBuyer}</th>
+                  <th style={{ minWidth: 200 }}>{ROLE_LABELS.thirdBuyer}</th>
+                </>
+              ) : (
+                <th style={{ minWidth: 180 }}>Buyers</th>
+              )}
               <th style={{ minWidth: 140 }}>Status</th>
-              <th style={{ minWidth: 100 }}>Reminders</th>
-              <th style={{ minWidth: 84 }}>Comms</th>
-              <th style={{ minWidth: 120 }}>Last contact</th>
+              {canWork && (
+                <>
+                  <th style={{ minWidth: 100 }}>Reminders</th>
+                  <th style={{ minWidth: 84 }}>Comms</th>
+                  <th style={{ minWidth: 120 }}>Last contact</th>
+                </>
+              )}
               <th></th>
             </tr>
           </thead>
@@ -962,13 +1061,16 @@ export default function ProjectBoard() {
               const disabled = busyLotId === lot._id;
               return (
                 <tr key={lot._id}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      checked={selected.has(lot._id)}
-                      onChange={() => toggle(lot._id)}
-                    />
-                  </td>
+                  {canWork && (
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={selected.has(lot._id)}
+                        onChange={() => toggle(lot._id)}
+                        aria-label={`Select lot ${lot.lotNumber}`}
+                      />
+                    </td>
+                  )}
                   {showProjectCol && (
                     <td className="muted" style={{ fontSize: 12 }}>
                       {lot.project?.name || projectById.get(String(lot.project))?.name || ''}
@@ -991,20 +1093,28 @@ export default function ProjectBoard() {
                     )}
                   </td>
                   <td>{lot.address || <span className="muted">—</span>}</td>
-                  <td>
-                    <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'buyer')} />
-                  </td>
-                  <td>
-                    <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'coBuyer')} />
-                  </td>
-                  <td>
-                    <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'thirdBuyer')} />
-                  </td>
+                  {canWork ? (
+                    <>
+                      <td>
+                        <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'buyer')} />
+                      </td>
+                      <td>
+                        <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'coBuyer')} />
+                      </td>
+                      <td>
+                        <BuyerCell buyer={(lot.buyers || []).find((b) => b.role === 'thirdBuyer')} />
+                      </td>
+                    </>
+                  ) : (
+                    <td>
+                      <BuyersCell buyers={lot.buyers} />
+                    </td>
+                  )}
                   <td>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                         <StatusBadge status={lot.status} />
-                        {lot.pendingMessages > 0 && (
+                        {canWork && lot.pendingMessages > 0 && (
                           <Link
                             to={`/queue?lot=${lot._id}`}
                             className="badge pending"
@@ -1014,7 +1124,7 @@ export default function ProjectBoard() {
                             {lot.pendingMessages} queued
                           </Link>
                         )}
-                        {lot.contract && (
+                        {monitoring && lot.contract && (
                           <Link
                             to={`/contracts/${lot.contract._id}`}
                             className={`badge ${lot.contract.needsAttention ? 'err' : CONTRACT_STATUS_META[lot.contract.status]?.badge || 'pending'}`}
@@ -1025,37 +1135,44 @@ export default function ProjectBoard() {
                           </Link>
                         )}
                       </div>
-                      <select
-                        value={lot.status}
-                        onChange={(e) => changeStatus(lot, e.target.value)}
-                        disabled={disabled}
-                        style={{ fontSize: 12 }}
-                      >
-                        {STATUSES.map((s) => (
-                          <option key={s} value={s}>
-                            {s.replace('_', ' ')}
-                          </option>
-                        ))}
-                      </select>
+                      {canWork && (
+                        <select
+                          value={lot.status}
+                          onChange={(e) => changeStatus(lot, e.target.value)}
+                          disabled={disabled}
+                          style={{ fontSize: 12 }}
+                          aria-label={`Status of lot ${lot.lotNumber}`}
+                        >
+                          {STATUSES.map((s) => (
+                            <option key={s} value={s}>
+                              {s.replace('_', ' ')}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </div>
                   </td>
-                  <td>
-                    {lot.reminderCount}
-                    {maxReminders != null ? ` / ${maxReminders}` : ''}
-                  </td>
-                  <td>
-                    <CommsIcons comms={lot.comms} />
-                  </td>
-                  <td className="muted nowrap">
-                    {lot.lastContactedAt
-                      ? new Date(lot.lastContactedAt).toLocaleDateString()
-                      : '—'}
-                  </td>
+                  {canWork && (
+                    <>
+                      <td>
+                        {lot.reminderCount}
+                        {maxReminders != null ? ` / ${maxReminders}` : ''}
+                      </td>
+                      <td>
+                        <CommsIcons comms={lot.comms} />
+                      </td>
+                      <td className="muted nowrap">
+                        {lot.lastContactedAt
+                          ? new Date(lot.lastContactedAt).toLocaleDateString()
+                          : '—'}
+                      </td>
+                    </>
+                  )}
                   <td className="nowrap">
                     <Link to={`/lots/${lot._id}`}>
                       <button className="secondary">Open</button>
                     </Link>{' '}
-                    {(lot.buyers || []).some((b) => b.phone && !b.optedOut) && (
+                    {canWork && (lot.buyers || []).some((b) => b.phone && !b.optedOut) && (
                       <>
                         <button
                           className="secondary"
@@ -1071,26 +1188,34 @@ export default function ProjectBoard() {
                         </button>{' '}
                       </>
                     )}
-                    <button
-                      className="danger"
-                      onClick={() => deleteLot(lot)}
-                      disabled={disabled}
-                      title="Delete this lot"
-                    >
-                      Delete
-                    </button>
+                    {canWork && (
+                      <button
+                        className="danger"
+                        onClick={() => deleteLot(lot)}
+                        disabled={disabled}
+                        title="Delete this lot"
+                      >
+                        Delete
+                      </button>
+                    )}
                   </td>
                 </tr>
               );
             })}
             {filtered.length === 0 && (
               <tr>
-                <td colSpan={showProjectCol ? 12 : 11} className="muted" style={{ textAlign: 'center', padding: 24 }}>
+                <td colSpan={colCount} className="muted" style={{ textAlign: 'center', padding: 24 }}>
                   {selectedProjectIds.size === 0
                     ? 'Select a project above to see its lots.'
-                    : lots.length === 0
-                      ? 'This project has no lots yet. Import a sheet to add some.'
-                      : 'No lots match your filters.'}
+                    : lotsError
+                      ? 'The lots could not be loaded.'
+                      : lotsLoading
+                        ? 'Loading lots…'
+                        : lots.length === 0
+                          ? canWork
+                            ? 'This project has no lots yet. Import a sheet to add some.'
+                            : 'This project has no lots yet.'
+                          : 'No lots match your filters.'}
                 </td>
               </tr>
             )}
@@ -1144,17 +1269,19 @@ export default function ProjectBoard() {
         </div>
       )}
 
-      <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
-        <strong>How sending works:</strong> tick lots and click <em>Send to selected</em> (or{' '}
-        <em>Send to all pending</em>). Each lot gets the project's default email (one email, addressed to
-        every buyer on the lot) and a text to each buyer's phone, queued a pacing gap apart per lot and only
-        inside the send window — the{' '}
-        <Link to="/queue">Queue</Link> shows exactly when each one goes out. Once the first message is
-        sent the lot flips to <span className="badge contacted">contacted</span> and reminders repeat on
-        the schedule until the lot is <span className="badge scheduled">scheduled</span> (by hand, a
-        Calendly match, or an Aria booking), <span className="badge opted_out">opted out</span>, or the
-        reminder cap is reached. <em>Call selected</em> queues Aria to phone each lot in turn.
-      </div>
+      {canWork && (
+        <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
+          <strong>How sending works:</strong> tick lots and click <em>Send to selected</em> (or{' '}
+          <em>Send to all pending</em>). Each lot gets the project's default email (one email, addressed to
+          every buyer on the lot) and a text to each buyer's phone, queued a pacing gap apart per lot and only
+          inside the send window — the{' '}
+          <Link to="/queue">Queue</Link> shows exactly when each one goes out. Once the first message is
+          sent the lot flips to <span className="badge contacted">contacted</span> and reminders repeat on
+          the schedule until the lot is <span className="badge scheduled">scheduled</span> (by hand, a
+          Calendly match, or an Aria booking), <span className="badge opted_out">opted out</span>, or the
+          reminder cap is reached. <em>Call selected</em> queues Aria to phone each lot in turn.
+        </div>
+      )}
     </div>
   );
 }

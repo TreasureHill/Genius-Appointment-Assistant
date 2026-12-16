@@ -274,7 +274,7 @@ function fakeContracts(contract) {
     },
   };
 }
-function setupInvite({ sendOk = true, contract: over = {} } = {}) {
+function setupInvite({ sendOk = true, sendResult = null, contract: over = {} } = {}) {
   reset();
   const contract = {
     _id: 'c9',
@@ -304,6 +304,7 @@ function setupInvite({ sendOk = true, contract: over = {} } = {}) {
     setPasswordUrl: realEmails.setPasswordUrl,
     sendContractEmail: async (a) => {
       sent.push(a);
+      if (sendResult) return typeof sendResult === 'function' ? sendResult(a) : sendResult;
       return sendOk ? { ok: true, messageId: 'm' } : { ok: false, error: 'smtp down' };
     },
   });
@@ -355,6 +356,34 @@ t('every send failing releases the claim so a retry can send', async () => {
   assert.ok(r.results.every((x) => !x.ok && x.error === 'smtp down'));
   assert.strictEqual(AC.doc.portal.invitedAt, null);
   assert.strictEqual(AC.doc.portal.inviteFailures, 1, 'counted for the retry backoff');
+});
+t('Resend not configured: the claim goes back without counting a failure (the tail worker sends it once Resend is set up)', async () => {
+  const { AC } = setupInvite({ sendResult: { ok: false, skipped: 'resend_not_configured' } });
+  const w = require('../../workers/contractTailWorker');
+  for (let i = 0; i < w.MAX_INVITE_FAILURES + 1; i += 1) {
+    const r = await pt.inviteContractUsers({ _id: 'c9' });
+    assert.strictEqual(r.sent, 0);
+    assert.ok(r.results.length === 2 && r.results.every((x) => !x.ok && x.error === 'resend_not_configured'));
+    assert.strictEqual(AC.doc.portal.invitedAt, null, 'claim released');
+    assert.ok(!AC.doc.portal.inviteFailures, `run ${i + 1}: not counted`);
+    assert.ok(!AC.doc.portal.lastInviteFailureAt);
+  }
+  assert.strictEqual(w.inviteRetryDue(AC.doc), true, 'still due for the tail worker');
+});
+t('Resend not configured on a forced resend: invitedAt goes back to what it was', async () => {
+  const before = new Date('2026-11-01T10:00:00Z');
+  for (const invitedAt of [null, before]) {
+    const { AC } = setupInvite({ sendResult: { ok: false, skipped: 'resend_not_configured' }, contract: { portal: { invitedAt, inviteCount: invitedAt ? 1 : 0 } } });
+    const r = await pt.inviteContractUsers({ _id: 'c9' }, { force: true, user: 'admin' });
+    assert.strictEqual(r.sent, 0);
+    assert.strictEqual(AC.doc.portal.invitedAt ? new Date(AC.doc.portal.invitedAt).toISOString() : null, invitedAt ? before.toISOString() : null);
+    assert.ok(!AC.doc.portal.inviteFailures);
+  }
+});
+t('a real failure next to a Resend skip still counts', async () => {
+  const { AC } = setupInvite({ sendResult: (a) => (a.to === 'jane@example.com' ? { ok: false, skipped: 'resend_not_configured' } : { ok: false, error: 'Resend is unavailable right now (HTTP 500)' }) });
+  await pt.inviteContractUsers({ _id: 'c9' });
+  assert.strictEqual(AC.doc.portal.inviteFailures, 1);
 });
 t('a later successful send resets the failure count', async () => {
   const { AC } = setupInvite({ contract: { portal: { invitedAt: null, inviteCount: 0, inviteFailures: 2 } } });

@@ -21,7 +21,8 @@ param(
     [int]   $Port       = 4000,
     # Blank = listen on every interface (as before). When Caddy proxies to
     # this box's loopback, pass -ListenHost "127.0.0.1" to keep :4000 off the
-    # network so X-Forwarded-For (trusted one hop) can't be spoofed.
+    # network. The server only trusts X-Forwarded-For from a loopback or
+    # private-network proxy (Caddy on this box), so it can't be spoofed.
     [string]$ListenHost = ""
 )
 

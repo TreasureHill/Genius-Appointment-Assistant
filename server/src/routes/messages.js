@@ -5,6 +5,7 @@ const Lot = require('../models/Lot');
 const { enqueueBroadcast, bumpReminderCount, queueTail } = require('../services/enqueue');
 const { scheduleStatus } = require('../services/outboxPlanner');
 const { resolveDefaultsForProject } = require('../services/templateResolver');
+const { can } = require('../services/access');
 
 const router = express.Router();
 
@@ -14,6 +15,9 @@ router.get('/history', async (req, res) => {
   const pageSize = Math.min(200, Math.max(5, Number(req.query.pageSize) || 25));
 
   const filter = {};
+  // Alarm Monitoring (contract) emails are logged here too; only users with
+  // monitoring access see them (same rule as routes/activity.js).
+  if (!can(req.user, 'monitoring')) filter.sendGroup = { $not: /^contract:/ };
   if (project) filter.project = project;
   if (lot) filter.lot = lot;
   if (type) filter.type = type;

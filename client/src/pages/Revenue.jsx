@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { GuardedLink } from '../components/Access.jsx';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
 import { fmtDateTime } from '../time';
@@ -354,7 +355,15 @@ export default function Revenue() {
                     <tbody>
                       {byProject.map((p, i) => (
                         <tr key={p.projectId || p.name || i}>
-                          <td>{p.projectId ? <Link to={`/projects/${p.projectId}`}>{p.name || 'Unnamed project'}</Link> : p.name || <span className="muted">No project</span>}</td>
+                          <td>
+                            {p.projectId ? (
+                              <GuardedLink module="appointments" to={`/projects/${p.projectId}`}>
+                                {p.name || 'Unnamed project'}
+                              </GuardedLink>
+                            ) : (
+                              p.name || <span className="muted">No project</span>
+                            )}
+                          </td>
                           <td className="ct-num">{p.active || 0}</td>
                           <td className="ct-num">{money(p.mrrCents)}</td>
                           <td className="ct-num">{money(p.collectedCents)}</td>
@@ -444,7 +453,7 @@ export default function Revenue() {
           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
             MRR history counts each contract whose billing had started by the end of the month and had not ended before it began, at its contracted price before
             tax. Per-contract detail is on the <Link to="/contracts">Contracts</Link> tab; prices and tax settings are in{' '}
-            <Link to="/contracts/settings">Monitoring settings</Link>.
+            <Link to="/contracts/settings">Alarm Monitoring settings</Link>.
           </div>
         </>
       )}

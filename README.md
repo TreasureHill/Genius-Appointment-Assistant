@@ -21,8 +21,11 @@ npm run dev                 # server :4000 + Vite dev server :5173 (proxies /api
 ```
 
 Open http://localhost:5173 and log in with `admin / changeme` (values from
-`.env`). The app boots even when SMTP / Twilio / Calendly are blank — those
-features fail loudly in Settings → Health, everything else works.
+`.env`). That first account is an admin; create everyone else on the Users
+page ([Users, roles and modules](#users-roles-and-modules)). The app boots
+even when SMTP / Twilio / Calendly are blank — their cards in Genius
+Appointments settings say *not configured* and show the last check,
+everything else works.
 
 ### Production
 ```bash
@@ -33,7 +36,8 @@ npm start         # Express serves the SPA + API on $PORT
 ## Feature map
 | Area | Where |
 | --- | --- |
-| Login (single admin, env-seeded) | `server/src/routes/auth.js`, `client/src/pages/Login.jsx` |
+| **Users, roles and the two modules** (sign-in by username or email, Users page, Account, forced password change, module guards) | `server/src/routes/{auth,users}.js`, `server/src/services/access.js`, `server/src/middleware/auth.js`, `server/src/index.js`, `client/src/pages/{Login,Users,Account,SetPassword}.jsx`, `client/src/components/Layout.jsx`, `docs/users-modules-design.md` |
+| Email routing per module (Genius Appointments → SMTP, Alarm Monitoring → Resend) | `server/src/services/mailer.js`, `server/src/services/resend.js` |
 | Projects (marketing name, default templates, per-project reminder pause) | `server/src/models/Project.js`, `client/src/pages/ProjectDetail.jsx` |
 | Lots + up to 3 buyers + status | `server/src/models/Lot.js`, `client/src/pages/LotDetail.jsx` |
 | HTML email + SMS editors | `client/src/components/EmailEditor.jsx`, `SmsEditor.jsx` |
@@ -48,6 +52,160 @@ npm start         # Express serves the SPA + API on $PORT
 | **Reviews tab (Google reviews → reps, weekly deck)** | `server/src/routes/reviews.js`, `server/src/services/reviews/`, `server/src/workers/reviewSyncWorker.js`, `client/src/pages/Reviews.jsx`, `client/src/components/reviews/` |
 | **Monitoring contracts (closing → DocuSign → Stripe subscription) + homeowner portal** | `server/src/routes/contracts.js`, `server/src/routes/portal.js`, `server/src/services/contracts/`, `server/src/workers/{docusignPoller,stripeReconciler,paymentReminderWorker,contractTailWorker}.js`, `client/src/pages/Contracts.jsx`, `ContractDetail.jsx`, `client/src/components/contracts/`, `client/src/portal/` |
 | **Monitoring v2: Apex branding, editable templates, panel codes + code sheet / welcome packet PDFs, pay link, Resend, configurable pricing & reminders, Clients and Revenue pages** | `server/src/services/contracts/{templates,documentPdf,codes,alarmAccount,contractDocuments,paylink,analytics,branding}.js`, `server/src/routes/{contractTemplates,contractsExtra,brand}.js`, `client/src/pages/{Clients,Revenue,MonitoringSettings}.jsx`, `docs/alarm-monitoring-v2-design.md` |
+
+## Users, roles and modules
+Design and the full permission table: `docs/users-modules-design.md`.
+
+**Two modules**, each with its own menu and its own settings page. Someone
+with access to both gets a module switcher at the top of the sidebar; with
+one module only that menu shows. The sidebar footer has Users (admins only),
+Account and Log out.
+
+| Module | Menu | Settings page (managers) |
+| --- | --- | --- |
+| Genius Appointments | Dashboard, Board, Queue, Activity, Projects, Templates, Import / Export, Calendly events, Reports, Reviews, Settings | *Genius Appointments settings* (`/settings`): Sending schedule (timezone, send windows), Sending controls, Owner, Email (SMTP), SMS (Twilio), Calendly, Aria, Defaults; Danger zone for admins |
+| Alarm Monitoring | Contracts, Clients, Revenue, Settings | *Alarm Monitoring settings* (`/contracts/settings`), tabs: Branding, Packages & pricing, Reminders & emails, Installation defaults, Email templates, Document templates, Email (Resend), Integrations (Stripe, DocuSign), Webhook log |
+
+Elsewhere in this README, "Settings → …" on its own means Genius
+Appointments settings.
+
+**Roles.** An *admin* has everything: both modules as manager, the Users
+page and system actions. A *member* gets, per module, *none*, *staff* (the
+daily work) or *manager* (staff plus that module's settings). The server
+enforces this (`server/src/index.js`, `server/src/middleware/auth.js`); the
+menus only follow it.
+
+| Who | Can |
+| --- | --- |
+| Admin | Everything below, plus Users and the Danger zone |
+| Genius Appointments staff | Every Genius Appointments page except Settings; change projects and lots (import, send, edit); play call recordings |
+| Genius Appointments manager | Also Genius Appointments settings and their tests, Pause sending (Queue), Sync now (Calendly events) |
+| Alarm Monitoring staff | Contracts, Clients, contract documents, codes (each reveal is audited), pay links; read projects and lots to start contracts (the Board and lot pages, read-only); mark a lot closed, change its closing date or reopen it (lot page → Alarm monitoring card) |
+| Alarm Monitoring manager | Also Revenue, the payments CSV, the webhook log, editing contract templates, Alarm Monitoring settings and their tests (Resend, Stripe, DocuSign), the Reminders / Auto invoices switches on the Contracts page |
+
+- Projects and lots are read by either module and changed only with
+  Genius Appointments access, with one exception: the closing (mark closed,
+  change the closing date, reopen; `POST /api/lots/:id/closing`), which
+  Alarm Monitoring staff may change too. In the app those controls are on
+  the lot page's Alarm monitoring card, which shows only with Alarm
+  Monitoring access. Copying a new contract's purchasers and model to the
+  lot (*Save changes to the lot's buyers and model* in the contract dialog)
+  is a lot change too: only someone with Genius Appointments access gets
+  the checkbox; for anyone else the lot keeps its buyers and model.
+- Alarm Monitoring-only users see a trimmed lot (number, address, model,
+  buyers, status, closing, project, appointment start time) and its
+  contract; `/` opens Contracts for them. They open the Board and lot pages
+  read-only (from Contracts, Clients, a contract page or *New contract*),
+  apart from the Alarm monitoring card.
+- Without Alarm Monitoring access nothing about contracts shows: no alarm
+  card or contract badges, no contract emails in lot history, Activity,
+  Queue or Dashboard counts, no alarm tiles; a refusal caused by a contract
+  only says the lot has one.
+- Staff see no Settings item and no manager buttons; pages they cannot open
+  say so instead of failing.
+
+### The Users page
+Admins only (sidebar footer → Users).
+- **New user**: username (2–40 letters, digits, `.`, `_` or `-`; saved in
+  lowercase and never changes), full name, optional email, role, module
+  access and a temporary password (*Generate*, *Copy*). Share it yourself:
+  **no email is ever sent to staff**. At the first sign-in they must set
+  their own password before anything else opens.
+- **Edit user**: name, email, role, modules. Changing the role, modules or
+  active state signs them out; they get the new access at the next sign-in.
+- **Reset password**: a new temporary password; they are signed out
+  everywhere and must choose a new one at the next sign-in. Not for
+  yourself (use Account) or an inactive user (reactivate first).
+- **Deactivate / Reactivate**: a deactivated user is signed out within 30
+  seconds and cannot sign in; their name stays on everything they did. You
+  cannot deactivate or demote yourself, and the last active admin cannot be
+  deactivated or demoted, also when two admins demote each other at the same
+  moment. A change refused this way changes nothing: that user keeps their
+  name, email, access and sessions.
+- Passwords: 10–200 characters, not one character repeated, not the
+  username; a new password must differ from the current one.
+- Sign in with the username or the email. Sign-in allows 20 failed
+  attempts per 15 minutes per IP (successful sign-ins do not count);
+  change-password allows 20 requests per 15 minutes per IP.
+- Every access change reaches open sessions within 30 seconds.
+- **Account** (everyone): your profile and access, and *Change password*
+  (other devices are signed out). Name, email and access are changed by an
+  admin.
+
+### Upgrading from the single-admin version
+On the first boot, existing accounts are kept as admins (the log shows
+`[migration] users: filled defaults (…)`). Nobody is logged out: existing
+sessions keep working, and the first admin signs in exactly as before. Then
+open Users and create everyone else's account. Windows steps:
+`docs/vps-deploy-runbook.md` → *Upgrading to users and modules (Windows)*.
+
+### Email: which module sends through what
+| Module | Sends through | `.env` | Test |
+| --- | --- | --- | --- |
+| Genius Appointments | **SMTP only** (the Office 365 mailbox) | `SMTP_*` (off while `SMTP_HOST` or `SMTP_FROM` is blank) | Genius Appointments settings → Email (SMTP) |
+| Alarm Monitoring | **Resend only** | `RESEND_API_KEY` **and** `RESEND_FROM`, both required | Alarm Monitoring settings → Email (Resend) → *Test Resend* |
+
+- Genius Appointments email: outbox sends, template test sends, Aria call
+  emails, the SMTP test. Alarm Monitoring email: every contract and portal
+  email (welcome email, pay links, welcome packets, nudges, reminders,
+  receipts, failed-payment and card-expiring notices, homeowner password
+  resets, cancellations), internal alerts and template test sends.
+- No fallback either way: SMTP never carries Alarm Monitoring email, and
+  `RESEND_FROM` never falls back to `SMTP_FROM`. `RESEND_FROM` must be a
+  verified sender on your Resend domain.
+- The provider switch is gone: `PATCH /api/settings/email-provider` no
+  longer exists and a stored `Setting.email.provider` is ignored.
+- While Resend is not configured, no Alarm Monitoring email is sent. Staff
+  actions say "Resend is not configured" (a pay link is still created and
+  can be copied from the contract page). Welcome emails, welcome packets
+  (contracts activated in the last 7 days; for an older one use *Send to
+  homeowner* on its contract page), receipts and failed-payment emails are
+  held and go out on the first worker run after both values are set
+  (restart after editing `.env`; the workers' first run is about 45 seconds
+  after the start); scheduled reminders go out when next due, inside the
+  [email hours](#alarm-monitoring-email-hours). Held emails never use up
+  retry attempts. Cancellations, internal alerts and password resets are not
+  held. Alarm Monitoring settings → *Email (Resend)* lists which emails wait
+  and which are not sent, and the Contracts page's *Setup needed* box says
+  Resend is not configured.
+- *Email (Resend)* shows the status, the sender and the last check;
+  *Test Resend* checks the key and the sending domain and, with an address
+  filled in, sends a test email.
+- Sender name: Alarm Monitoring uses Branding → *Email sender name*, else
+  the name in `RESEND_FROM`, else the company name. Genius Appointments uses
+  Email (SMTP) → *Sender name*, else the name in `SMTP_FROM`.
+- Internal alerts (Alarm Monitoring) go to the *Internal copy* address
+  (Alarm Monitoring settings → Reminders & emails); when it is blank, to the
+  owner email in Genius Appointments settings → Owner.
+
+### Alarm Monitoring email hours
+Alarm Monitoring → Settings → Reminders & emails → *Email hours*: a window
+per weekday (same shape as the Genius Appointments send windows), in the
+shared timezone (Genius Appointments settings → Sending schedule). They only
+hold the scheduled reminder emails: upcoming payment, card expiring,
+payment-setup nudges and failed-payment reminders. Their worker runs hourly
+at :23, so a reminder that falls due outside the hours waits for the first
+run inside them; an upcoming-payment reminder whose charge happens before
+then is skipped. Emails triggered by an action or event are not held by
+these hours (while Resend is not configured they wait or are not sent, as
+above).
+On upgrade the hours are copied once from the current Genius Appointments
+send windows (boot log: `[migration] alarm email hours: copied from the
+appointment send windows`); a week with no day on is copied as 09:00–18:00
+every day, the hours those reminders fell back to. After that the two are
+independent. Alarm Monitoring managers edit them: each day that is on needs
+a start before its end (stored as 24-hour `HH:MM`), and at least one day must stay on
+(`Setting.alarm.sendWindows`, `PATCH /api/settings/alarm { sendWindows }`).
+
+### Other server changes in this release
+- Unexpected server errors answer `{ "error": "server_error" }`; the details
+  are in the server log as `[api error]` lines (`logs\server.err.log`).
+- `X-Forwarded-For` is trusted only from loopback and private-network
+  proxies: keep Caddy proxying to `localhost:4000` on the same machine.
+  Listening on 127.0.0.1 only is recommended (`-ListenHost 127.0.0.1` with
+  `deploy.ps1` / `start-server.ps1`, `HOST=127.0.0.1` elsewhere).
+- Repeated slashes in a request path are collapsed (`//api//lots` is
+  `/api/lots`), so they cannot slip past a guard.
 
 ## How messages are paced (anti-junk)
 When you bulk send or the scheduler enqueues reminders, each message gets a
@@ -82,10 +240,12 @@ personalised email per buyer; either way the lot still counts as one send and
 uses one reminder. The Aria call-time outreach follows the same rule.
 
 ## How emails look in the inbox
-- **Sender name.** Settings → Email (SMTP) → *Sender name* is the name shown
-  next to the `SMTP_FROM` address (default **Mariyam Amir - Treasure Hill**,
-  so inboxes no longer show the bare "mariyama"). Blank uses the name in
-  `SMTP_FROM`, if it has one.
+- **Sender name.** Genius Appointments settings → Email (SMTP) → *Sender
+  name* is the name shown next to the `SMTP_FROM` address (default **Mariyam
+  Amir - Treasure Hill**, so inboxes no longer show the bare mailbox name).
+  Blank uses the name in `SMTP_FROM`, if it has one. Alarm Monitoring email
+  has its own sender (see
+  [Email: which module sends through what](#email-which-module-sends-through-what)).
 - **Blue links.** Every link gets an inline blue (`#0000EE`) unless it sets
   its own colour, so links stay blue after they are clicked instead of
   turning purple; editor `rgb()` colours are sent as hex for Outlook.
@@ -107,7 +267,8 @@ send, with all of its recipients) and every Aria call waiting in the call
 queue, in the order they will happen, grouped by day, with times in the
 schedule timezone. Per send: **Send now** (skips the window, pacing and
 reminder holds; only "Pause sending" still stops it) and **Cancel**;
-bulk cancel; **Re-plan queue**; pause/resume sending. Rows expand to the full
+bulk cancel; **Re-plan queue**; pause/resume sending (Genius Appointments
+managers). Rows expand to the full
 rendered message. The old History page is folded into Activity (`/history`
 redirects), which now filters by channel, replies received, failed sends, and
 status changes.
@@ -119,13 +280,23 @@ npm run test:contracts -w server   # just the monitoring-contract suites
 ```
 The monitoring-contract suites (`server/src/services/__tests__/contract*.test.js`,
 run by `runContracts.js`, no database and no network) cover pricing and HST,
-the status derivation and action guards, admin/portal auth isolation,
+the status derivation and action guards, staff/portal auth isolation,
 webhook signatures (Stripe `constructEvent`, DocuSign HMAC rotation), signer
 routing and the package radio group, the agreement PDF and its anchors,
 DocuSign envelope sync, Stripe checkout/webhook/reconcile flows against a fake
 client (basil and legacy shapes), portal tokens and lockout, the portal
 routes, reminder scheduling across Toronto DST, contract emails and the
-metrics/CSV. A new `contract*.test.js` file is picked up automatically.
+metrics/CSV. Users, roles and modules have their own suites:
+`contractAccess.test.js` (access rules, the guards, the 30-second user
+cache, the real `index.js` mount table, the user migration, lot / dashboard /
+activity filtering), `contractUsers.test.js` (the Users and sign-in routes),
+`contractSettingsModules.test.js` (settings split per module, manager
+guards, each test endpoint on its own provider), `contractResend.test.js`
+(Resend payloads and the per-module email routing, no fallback) and
+`contractModuleWrites.test.js` (writes that cross modules: an import revert
+keeps lots with a contract, *save to the lot* needs Genius Appointments
+access). A new
+`contract*.test.js` file is picked up automatically.
 
 ## How the sheet diff works
 - **Key** = `(project, lotNumber)`.
@@ -136,7 +307,10 @@ metrics/CSV. A new `contract*.test.js` file is picked up automatically.
 - Unknown project names create a new Project; the commit asks for a
   **marketing name** for each new project first (Aria speaks it on calls).
 - The UI shows a preview (`created / skipped / warnings`) before you commit,
-  and every import can be reverted from the history table.
+  and every import can be reverted from the history table. A revert deletes
+  the lots the import created, except a lot that has an Alarm Monitoring
+  contract (even a draft): like *Delete*, it keeps that lot, its queued sends
+  and its project as the contract's record, and says how many it kept.
 
 ## Calendly
 Three ways to stay in sync:
@@ -337,21 +511,27 @@ log did with "Edited 5 days ago" reviews.
 Genius sells the alarm system on the APS addendum ($980, billed there) plus
 **monthly monitoring**: *Basic* $24.99 or *Smart* $32.99, with 13% HST added
 on top ($28.24 / $37.28 a month) — those are the defaults; packages, prices
-and the tax rate are editable in Contracts → Settings → Packages & pricing.
-This feature tracks each lot's monitoring contract from the home closing to
-the monthly payments.
+and the tax rate are editable in Alarm Monitoring → Settings → Packages &
+pricing. This feature tracks each lot's monitoring contract from the home
+closing to the monthly payments.
 
 ### How it works
 1. **Close the lot.** On the lot page, *Alarm monitoring → Mark closed*
    records `Lot.closing` (a flag and date, deliberately **not** a lot status,
-   so the appointment workers and outbox are unaffected). A lot with a live
-   contract can't be reopened or deleted.
+   so the appointment workers and outbox are unaffected). The card shows
+   with Alarm Monitoring access, and Alarm Monitoring staff can mark a lot
+   closed, change its closing date or reopen it without Genius Appointments
+   access (the one lot change they may make). A lot can't be reopened once
+   its current contract is past draft (unless it was declined or voided), and
+   a lot with any contract can't be deleted (a draft can be deleted first;
+   every other contract is kept as a record).
 2. **Prepare and send the agreement.** *Prepare agreement* prefills the
    purchasers from the lot's buyers. The app generates the agreement PDF
    itself (pdfkit, `services/contracts/agreementPdf.js`; the terms text comes
-   from the editable `agreement` document template — Contracts → Settings →
-   Document templates — with the built-in default as the fallback, and
-   `termsVersion` is stamped on each contract; have legal approve the text
+   from the editable `agreement` document template — Alarm Monitoring →
+   Settings → Document templates — with the built-in default as the
+   fallback, and `termsVersion` is stamped on each contract; have legal
+   approve the text
    before the first real signature) and places DocuSign tabs on it with white
    anchor strings. Signing modes:
    - **Remote** (default): DocuSign emails the purchasers in order. The
@@ -382,25 +562,29 @@ the monthly payments.
    (plus `declined` / `voided`, which can be regenerated as a new draft).
    Homeowners can't cancel; staff cancel from the contract page (end of
    period by default).
-6. **Emails** (our own, via SMTP or Resend — Contracts → Settings → Email
-   provider — never the Outbox): welcome, payment-setup
-   nudge (3 days unpaid), upcoming payment (N days before the charge), receipt,
-   payment failed, card expiring, password reset, cancelled, and internal
-   alerts to *Contracts CC email*. To = primary purchaser, CC = co-buyers,
-   BCC = Contracts CC email (except emails that carry a personal login link).
-   Toggles: global in *Settings → Alarm monitoring billing* (and the Contracts
-   page header), per contract on the lot card / contract page, and the homeowner's
-   own reminder switch in the portal.
+6. **Emails** (our own, through **Resend only** — never SMTP, never the
+   Outbox; see [Email: which module sends through what](#email-which-module-sends-through-what)):
+   welcome, payment-setup nudge (3 days unpaid), upcoming payment (N days
+   before the charge), receipt, payment failed, card expiring, password
+   reset, cancelled, and internal alerts to the *Internal copy* address
+   (blank = the Genius Appointments owner email). To = primary purchaser,
+   CC = co-buyers, BCC = the *Internal copy* address (except emails that
+   carry a personal login link). Toggles: global in Alarm Monitoring →
+   Settings → Reminders & emails (managers also get Reminders / Auto invoices
+   in the Contracts page header), per contract on the lot card / contract
+   page, and the homeowner's own reminder switch in the portal. Scheduled
+   reminders wait for the [email hours](#alarm-monitoring-email-hours).
 
 Staff views: the lot card, `/contracts` (tiles for active, MRR, collected,
 missed, past due, awaiting signature/payment, average months active, charges
 in the next 7 days; paid-vs-failed chart; filters; CSV export) and
 `/contracts/:id` (documents, envelope, billing, payments, portal users,
-history). The Dashboard shows Stripe/DocuSign health and a monitoring row.
+history). With Alarm Monitoring access the Dashboard also shows Stripe /
+DocuSign health and a monitoring row.
 
-The portal is isolated from the admin app: its own `psid` cookie (path
+The portal is isolated from the staff app: its own `psid` cookie (path
 `/api/portal`, JWT `aud:'portal'` signed with `PORTAL_JWT_SECRET`), and the
-admin API rejects any portal token. Logins are rate-limited per IP and per
+staff API rejects any portal token. Logins are rate-limited per IP and per
 email (failed attempts only) and lock for 15 minutes after 10 failures; a
 locked account answers like a wrong password, so the lock never confirms
 that an email has an account. Portal POSTs accept JSON only (login CSRF).
@@ -418,8 +602,8 @@ that an email has an account. Portal POSTs accept JSON only (login CSRF).
 | `STRIPE_PRICE_BASIC`, `STRIPE_PRICE_SMART` | Optional price id overrides (default: lookup keys `genius_monitoring_basic_monthly` / `genius_monitoring_smart_monthly`) |
 | `STRIPE_API_VERSION` | Pinned API version; blank = the SDK's (`2025-08-27.basil`). Create the Stripe webhook endpoint on that same version — the app re-fetches every object from Stripe, so a mismatch is tolerated but not recommended |
 | `STRIPE_TEST_CLOCKS` | Dev only: attach new customers to a test clock |
-| `RESEND_API_KEY` | Optional: send app email through Resend; with *Email provider* on Auto it is used whenever the key is set, else SMTP |
-| `RESEND_FROM` | Verified sender on the Resend domain (blank = `SMTP_FROM`) |
+| `RESEND_API_KEY` | Required for Alarm Monitoring email, which goes through Resend only (never SMTP). While it or `RESEND_FROM` is blank, no Alarm Monitoring email is sent |
+| `RESEND_FROM` | Required with the key: a verified sender on your Resend domain, e.g. `"Apex Surveillance <noreply@your-verified-domain>"`. Never falls back to `SMTP_FROM` |
 | `APP_ENCRYPTION_KEY` | Encrypts the homeowners' panel codes at rest (≥ 32 random chars; blank = derived from `JWT_SECRET`). Set it explicitly in production and back it up: changing it makes every stored code unreadable |
 | `DOCUSIGN_ENV` | `demo` or `prod` |
 | `DOCUSIGN_INTEGRATION_KEY`, `DOCUSIGN_USER_ID`, `DOCUSIGN_ACCOUNT_ID` | The app, the user it acts as, and the account |
@@ -428,8 +612,8 @@ that an email has an account. Portal POSTs accept JSON only (login CSRF).
 | `DOCUSIGN_REDIRECT_URI` | Redirect URI for the one-time consent link (default `${APP_URL}/settings`) |
 
 With the Stripe or DocuSign variables blank the server still boots; those
-features report *not configured* in Settings and the related buttons are
-disabled.
+features report *not configured* in Alarm Monitoring → Settings →
+Integrations and the related buttons are disabled.
 
 ### Setup runbook
 **DocuSign**
@@ -437,7 +621,7 @@ disabled.
    key), generate an RSA key pair, and add the redirect URI
    (`${APP_URL}/settings`, or `DOCUSIGN_REDIRECT_URI`). Copy the API username
    (user GUID) and account id. Put the private key file outside the repo.
-2. Fill in the `DOCUSIGN_*` variables and restart. In *Settings → Agreements (DocuSign)*,
+2. Fill in the `DOCUSIGN_*` variables and restart. In *Alarm Monitoring → Settings → Integrations → Agreements (DocuSign)*,
    click *Grant consent* once (signature + impersonation), then *Test connection*.
 3. Connect (push updates): in DocuSign *Settings → Connect → Connect Keys*,
    add an HMAC key and put it in `DOCUSIGN_CONNECT_HMAC_KEYS`, and make sure
@@ -456,7 +640,7 @@ disabled.
 
 **Stripe**
 1. Set `STRIPE_SECRET_KEY` (test key first) and click *Sync prices to Stripe*
-   in Contracts → Settings → Packages & pricing (CLI alternative:
+   in Alarm Monitoring → Settings → Packages & pricing (CLI alternative:
    `npm run stripe:bootstrap -w server`). It finds or creates one product and
    monthly CAD price per configured package (by lookup key) and the HST tax
    rate (exclusive), and shows the ids. Put the tax rate id in
@@ -481,10 +665,10 @@ disabled.
    subscription **unpaid** when retries run out.
 6. Set the HST number in Stripe's invoice settings and in
    `HST_REGISTRATION_NUMBER`.
-7. *Settings → Payments (Stripe) → Test connection* checks the key and the catalog. Checkout is
+7. *Alarm Monitoring → Settings → Integrations → Payments (Stripe) → Test connection* checks the key and the catalog. Checkout is
    blocked (and the boot log warns) whenever Stripe's prices or tax rate
-   differ from the packages and tax rate configured in Contracts → Settings →
-   Packages & pricing (`server/src/services/contracts/pricing.js` holds only
+   differ from the packages and tax rate configured in Alarm Monitoring →
+   Settings → Packages & pricing (`server/src/services/contracts/pricing.js` holds only
    the defaults); *Sync prices to Stripe* brings the catalog back in line.
 
 **Backups.** Signed agreements, certificates and the contract history now
@@ -496,47 +680,53 @@ They are legal records: include the database in backups.
 Design and integration contract: `docs/alarm-monitoring-v2-design.md`.
 Deployment on the Windows server (`deploy.ps1` / `start-server.ps1`; Linux appendix): `docs/vps-deploy-runbook.md`.
 
-- **Branding** (Contracts → Settings → Branding): company name, logo (upload
+- **Branding** (Alarm Monitoring → Settings → Branding): company name, logo (upload
   or the bundled Apex Surveillance logo at `server/src/assets/apex-logo.png`),
-  phone, email, website, colours, monitoring-centre name, emergency number.
+  phone, email, website, colours, monitoring-centre name, emergency number,
+  and the *Email sender name* shown next to `RESEND_FROM`.
   Every PDF, contract email and the homeowner portal use it.
-- **Templates** (Contracts → Settings → Document / Email templates): the
+- **Templates** (Alarm Monitoring → Settings → Document / Email templates; editing is for managers): the
   agreement text, the welcome packet, the code sheet and every contract
   email are editable with Handlebars placeholders (`{{homeowner.name}}`,
   `{{account.number}}`, `{{brand.phone}}`…) and, for PDFs, block tags that
   position generated content (`[[account]]`, `[[codewords]]`, `[[usercodes]]`,
   `[[calllist]]`, `[[system]]`, `[[whotocall]]`, `[[emergencybar]]`,
-  `[[signoff]]`, `[[kv]]`, `[[cover]]`). Live preview, send test, reset to
-  default, version history. Defaults are seeded at boot
+  `[[signoff]]`, `[[kv]]`, `[[cover]]`). Live preview, send test (through
+  Resend), reset to default, version history. Defaults are seeded at boot
   (`services/contracts/templateDefaults.js`).
 - **Alarm account** (contract page → Alarm account card): monitoring account
   number (`AK84501`, prefix + counter), system details, installation status,
   PIN holders, emergency call list. **Codes** (passcode phrase, duress phrase,
   one PIN per user, duress PIN) are generated randomly, stored encrypted with
   `APP_ENCRYPTION_KEY` (`services/contracts/codes.js`), revealed only through
-  an audited admin action, and printed on the **code sheet** PDF. The
+  an audited staff action (Alarm Monitoring staff), and printed on the **code sheet** PDF. The
   **welcome packet** PDF is generated from its template and emailed on
   activation (switchable).
 - **Pay link**: the welcome email carries a signed "Set up your monthly
   payment" link (`services/contracts/paylink.js`, `POST /api/portal/auth/paylink`)
   that opens Stripe Checkout without a password; staff can resend it.
-- **Email provider**: SMTP or Resend (`RESEND_API_KEY`, `RESEND_FROM`),
-  chosen in Contracts → Settings → Email provider with a test button.
+- **Email (Resend)** (Alarm Monitoring → Settings → Email (Resend)): status,
+  sender, last check and *Test Resend*. There is no provider choice: Alarm
+  Monitoring email always goes through Resend (`RESEND_API_KEY` and
+  `RESEND_FROM`, both required), never SMTP.
 - **Pricing**: packages, prices and the tax rate are editable; contracts keep
   the price snapshot they signed with; *Sync prices to Stripe* updates the
   Stripe catalog (`scripts/stripeBootstrap.js syncCatalog`).
-- **Reminders**: days before a charge, failed-payment reminder cadence and
-  cap, payment-setup nudges (first / repeat / max), welcome packet on
-  activation, pay link on signing, code sheet in portal, require-closed-lot.
+- **Reminders** (Alarm Monitoring → Settings → Reminders & emails): days
+  before a charge, failed-payment reminder cadence and cap, payment-setup
+  nudges (first / repeat / max), [email hours](#alarm-monitoring-email-hours),
+  welcome packet on activation, pay link on signing, code sheet in portal,
+  require-closed-lot, the *Internal copy* address.
 - **Clients** (`/contracts/clients`): every homeowner account with status,
   package, next charge, installation, documents and codes; *Export CSV* is
   `GET /api/contracts/clients.csv` (same filters as the page: account number,
   installation, stored documents, codes version, pay link — never a code).
-- **Revenue** (`/contracts/revenue`): MRR / ARR, collected by month,
+- **Revenue** (`/contracts/revenue`, Alarm Monitoring managers): MRR / ARR, collected by month,
   outstanding, churn, activations, package mix, upcoming charges, aging,
   payments CSV (`GET /api/contracts/analytics`, `/payments.csv`).
 
 ## Branch
-`main` is what `deploy.ps1` deploys. The alarm monitoring v2 work (this
-section, plus the Aria Calendly location fix and the Reviews full-read fixes)
-lives on `claude/relaxed-wright-y0ug2b` until it is merged.
+`main` is what `deploy.ps1` deploys. The alarm monitoring v2 work is on
+`main` (pull request #54). The users, roles and modules work
+([Users, roles and modules](#users-roles-and-modules)) lives on
+`claude/relaxed-wright-y0ug2b` until its pull request is merged.

@@ -8,6 +8,7 @@ const { replanPendingOutbox, scheduleStatus } = require('../services/outboxPlann
 const { resolveScheduleTimezone, startOfDayInTimezone } = require('../services/sendWindow');
 const { GROUP_KEY_EXPR, groupKeyOf } = require('../services/sendGroups');
 const { htmlToText } = require('../services/emailFormat');
+const { can } = require('../services/access');
 
 // The Queue tab: every email / SMS waiting in the outbox and every Aria call
 // waiting in the call queue, with the exact time each goes out (in the
@@ -127,10 +128,13 @@ async function liveCounts() {
   return counts;
 }
 
-// Sends (not rows) logged since `since`, by type and by status.
-async function sentCounts(since) {
+// Sends (not rows) logged since `since`, by type and by status. Without
+// monitoring access, Alarm Monitoring (contract) emails are left out.
+async function sentCounts(since, { monitoring = true } = {}) {
+  const match = { direction: 'out', type: { $in: ['email', 'sms', 'call'] }, createdAt: { $gte: since } };
+  if (!monitoring) match.sendGroup = { $not: /^contract:/ };
   const rows = await MessageLog.aggregate([
-    { $match: { direction: 'out', type: { $in: ['email', 'sms', 'call'] }, createdAt: { $gte: since } } },
+    { $match: match },
     { $group: { _id: { type: '$type', status: '$status', g: GROUP_KEY_EXPR } } },
     { $group: { _id: { type: '$_id.type', status: '$_id.status' }, n: { $sum: 1 } } },
   ]);
@@ -161,7 +165,7 @@ router.get('/', async (req, res) => {
     liveCounts(),
     Outbox.findOne({ status: 'pending' }).sort({ sendAfter: 1 }).select('sendAfter type').lean(),
     callQueue.getStatus(),
-    sentCounts(dayStart),
+    sentCounts(dayStart, { monitoring: can(req.user, 'monitoring') }),
     scheduleStatus(setting),
   ]);
 

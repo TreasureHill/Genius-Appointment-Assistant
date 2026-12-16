@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
 
 const STATUS_LABELS = {
   pending: 'Pending',
@@ -60,7 +61,7 @@ export default function Reports() {
       setData(d);
       if (!projects.length) setProjects(p);
     } catch (e) {
-      setErr(e.message);
+      setErr(authErrorText(e, 'The reports could not be loaded.'));
     }
   }
 
@@ -70,23 +71,49 @@ export default function Reports() {
 
   async function exportXlsx() {
     setBusy(true);
+    setErr('');
     try {
       const qs = project ? `?project=${project}` : '';
       const res = await api.raw(`/api/reports/projects-by-status/export${qs}`);
+      // An error answer is JSON, not a spreadsheet: say what went wrong
+      // instead of downloading it as .xlsx.
+      if (!res.ok) {
+        let body = null;
+        try {
+          body = await res.json();
+        } catch {
+          /* not JSON */
+        }
+        const e = new Error((body && body.error) || res.statusText);
+        e.status = res.status;
+        e.data = body;
+        throw e;
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `genius-status-report-${new Date().toISOString().slice(0, 10)}.xlsx`;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      setErr(authErrorText(e, 'The Excel report could not be exported. Try again.'));
     } finally {
       setBusy(false);
     }
   }
 
-  if (err) return <div className="error">{err}</div>;
-  if (!data) return <div className="muted">Loading…</div>;
+  if (!data) {
+    return err ? (
+      <div className="card alert alert-err" role="alert">
+        {err}
+      </div>
+    ) : (
+      <div className="muted">Loading…</div>
+    );
+  }
 
   const totals = data.totals || { total: 0 };
 
@@ -100,7 +127,7 @@ export default function Reports() {
             Calendly appointments, and upcoming vs past bookings on dedicated sheets.
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flex: 'none', flexWrap: 'wrap', maxWidth: '100%' }}>
           <select value={project} onChange={(e) => setProject(e.target.value)} style={{ minWidth: 220 }}>
             <option value="">All projects</option>
             {projects.map((p) => (
@@ -109,11 +136,16 @@ export default function Reports() {
               </option>
             ))}
           </select>
-          <button onClick={exportXlsx} disabled={busy}>
+          <button onClick={exportXlsx} disabled={busy} style={{ whiteSpace: 'nowrap' }}>
             {busy ? 'Exporting…' : 'Export Excel report'}
           </button>
         </div>
       </div>
+      {err && (
+        <div className="card alert alert-err" role="alert">
+          {err}
+        </div>
+      )}
 
       <div className="tiles">
         <div className="tile">

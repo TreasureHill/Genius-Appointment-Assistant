@@ -328,6 +328,153 @@ a:hover {
   padding: 7px 0;
 }
 
+/* Module switcher (Genius Appointments / Alarm Monitoring) under the brand,
+   shown with access to both modules; a caption names the only module
+   otherwise. Kept apart from the menu below: a contained segmented block,
+   not nav items. */
+.module-switch {
+  margin: 0 10px 14px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 11px;
+}
+.module-switch-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  color: #aeb8c9;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.1px;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.module-switch-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: #fff;
+  text-decoration: none;
+}
+.module-switch-item.active {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+.module-mark {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #cbd5e1;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.module-mark svg {
+  width: 15px;
+  height: 15px;
+}
+.module-switch-item.active .module-mark {
+  background: linear-gradient(140deg, #818cf8, #4f46e5);
+  color: #fff;
+  box-shadow: 0 3px 8px rgba(79, 70, 229, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+.module-switch-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Full module names; the short ones ("Appointments", "Monitoring") only on
+   phones, where the two sit side by side (see the max-width: 440px block). */
+.module-label-short {
+  display: none;
+}
+.module-caption,
+.nav-empty {
+  color: #7d8ba3;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+}
+.module-caption {
+  padding: 0 22px 8px;
+}
+.nav-empty {
+  padding: 8px 12px;
+}
+.sidebar.collapsed .module-switch {
+  margin: 0 8px 12px;
+  padding: 3px;
+}
+.sidebar.collapsed .module-switch-item {
+  justify-content: center;
+  padding: 6px 0;
+}
+
+/* Footer: Users (admins), Account, then who is signed in and Log out. */
+.sidebar .sidebar-foot nav {
+  flex: none;
+  overflow: visible;
+  padding: 0;
+  margin: 0 -6px;
+}
+.sidebar .sidebar-foot nav a {
+  padding: 7px 12px;
+  margin: 1px 0;
+}
+.user-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.user-row .user-chip {
+  flex: 1;
+  min-width: 0;
+}
+.user-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+.user-meta .user-name {
+  color: #e5e7eb;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.user-meta .user-role {
+  color: #8592a8;
+  font-size: 11px;
+}
+.user-chip .avatar {
+  flex: 0 0 30px;
+}
+.sidebar-foot .logout svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+  margin: 0 auto;
+}
+.sidebar.collapsed .sidebar-foot nav {
+  margin: 0;
+  align-self: stretch;
+}
+.sidebar.collapsed .user-row {
+  flex-direction: column;
+  margin-top: 4px;
+}
+
 /* Multi-select dropdown (searchable) */
 .multiselect {
   position: relative;
@@ -743,6 +890,10 @@ tbody tr:last-child td {
 .login-page {
   min-height: 100vh;
   display: grid;
+  /* One column no wider than the page: an auto column would grow to the
+     card's width and push it off narrow phones (max-width: 100% never
+     clamps). */
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   background: radial-gradient(1200px 600px at 50% -10%, #3b3fb6 0%, transparent 60%),
     linear-gradient(180deg, #312e81 0%, #1e1b4b 100%);
@@ -767,6 +918,21 @@ tbody tr:last-child td {
   color: var(--muted);
   font-size: 13px;
   margin-bottom: 18px;
+}
+.login-notice {
+  font-size: 13px;
+  padding: 10px 12px;
+  margin: -6px 0 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid rgba(180, 83, 9, 0.25);
+  color: #92400e;
+}
+.login-foot {
+  margin-top: 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 /* Stat tiles */
@@ -1036,7 +1202,17 @@ tbody tr:last-child td {
 
 @media (max-width: 900px) {
   .app {
-    grid-template-columns: 1fr;
+    /* minmax(0, …): the column is the screen's width, never the menu's
+       (the module switcher's two labels side by side would widen a plain
+       1fr column past a 320–375px phone and scroll the page sideways). */
+    grid-template-columns: minmax(0, 1fr);
+    /* Sidebar on top at its own height; the page takes the rest (otherwise
+       min-height: 100vh is shared out and a short page stretches the menu). */
+    grid-template-rows: auto 1fr;
+  }
+  .app.collapsed {
+    /* The collapsed rail stays beside the page, in one full-height row. */
+    grid-template-rows: none;
   }
   .sidebar {
     position: static;
@@ -1049,8 +1225,43 @@ tbody tr:last-child td {
     flex-wrap: wrap;
     gap: 4px;
   }
+  /* The collapsed rail keeps its vertical list at the top (a wrapping row
+     would stretch each icon link to the rail's full height). */
+  .sidebar.collapsed > nav {
+    display: block;
+  }
+  .module-switch {
+    flex-direction: row;
+  }
+  .module-switch-item {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .sidebar-foot {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .sidebar .sidebar-foot nav {
+    margin: 0;
+  }
+  .user-row {
+    margin-top: 0;
+  }
   .main {
     padding: 18px 16px 40px;
+  }
+}
+
+/* Phones: each half of the module switcher is too narrow for the full names
+   ("Genius Appointme…"), so it shows the short ones. */
+@media (max-width: 440px) {
+  .module-label-full {
+    display: none;
+  }
+  .module-label-short {
+    display: inline;
   }
 }
 
@@ -1091,7 +1302,7 @@ tbody tr:last-child td {
   width: auto;
 }
 .schedule-row input[type="time"] {
-  width: 110px;
+  width: 132px;
 }
 .schedule-summary {
   margin-left: auto;

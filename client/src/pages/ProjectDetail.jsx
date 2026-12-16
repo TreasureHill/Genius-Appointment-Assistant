@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
+import { GuardedLink } from '../components/Access.jsx';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
 
 export default function ProjectDetail() {
   const { id } = useParams();
@@ -32,7 +34,7 @@ export default function ProjectDetail() {
     } catch (ex) {
       // Bad/stale id (404, cast error) or a network blip. Without this the
       // rejection is unhandled and the page shows "Loading…" forever.
-      setLoadErr(ex.message || 'failed to load project');
+      setLoadErr(authErrorText(ex, 'The project could not be loaded.'));
     }
   }
 
@@ -192,7 +194,10 @@ export default function ProjectDetail() {
         <p className="muted" style={{ marginTop: 0 }}>
           Pick which email and SMS templates this project uses for "send defaults" and automatic
           reminders. Leave blank to fall back to the system-wide defaults from{' '}
-          <Link to="/settings">Settings</Link>.
+          <GuardedLink module="appointments" level="manager" to="/settings">
+            Settings
+          </GuardedLink>
+          .
         </p>
         <div className="row">
           <div>
@@ -247,7 +252,10 @@ export default function ProjectDetail() {
         </div>
         <p className="muted" style={{ marginBottom: 0, fontSize: 12 }}>
           Pacing, reminder interval, max reminders, send windows, the timezone, and the master
-          reminder switch are configured system-wide on the <Link to="/settings">Settings</Link>{' '}
+          reminder switch are configured system-wide on the{' '}
+          <GuardedLink module="appointments" level="manager" to="/settings">
+            Settings
+          </GuardedLink>{' '}
           page. Everything waiting to go out is listed on the <Link to="/queue">Queue</Link>.
         </p>
       </div>

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
+import { useAuth } from '../auth.jsx';
 import Tile from '../components/Tile.jsx';
 import MultiSelect from '../components/MultiSelect.jsx';
 import ContractsChart from '../components/contracts/ContractsChart.jsx';
@@ -80,11 +81,16 @@ export default function Contracts() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const { timezone: tz } = useTimezone();
+  // The global switches below change Alarm Monitoring settings: managers only.
+  const manager = useAuth().can('monitoring', 'manager');
   const [settings, setSettings] = useState(null);
   const [summary, setSummary] = useState(null);
   const [rows, setRows] = useState(null);
   const [projects, setProjects] = useState([]);
   const [err, setErr] = useState('');
+  // The table's own load failure, shown above it (the page itself renders
+  // from the summary and settings).
+  const [rowsErr, setRowsErr] = useState('');
   const [msg, setMsg] = useState('');
   const [loadingRows, setLoadingRows] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -163,8 +169,16 @@ export default function Contracts() {
     p.set('limit', String(PAGE_SIZE));
     api
       .get(`/api/contracts?${p.toString()}`)
-      .then((r) => live && setRows(r))
-      .catch((e) => live && setErr(errText(e)))
+      .then((r) => {
+        if (!live) return;
+        setRows(r);
+        setRowsErr('');
+      })
+      .catch((e) => {
+        if (!live) return;
+        setRows(null);
+        setRowsErr(errText(e));
+      })
       .finally(() => live && setLoadingRows(false));
     return () => {
       live = false;
@@ -226,6 +240,12 @@ export default function Contracts() {
   else if (!stripe.billable) setup.push(`Stripe has no ${taxLabel} tax rate set (STRIPE_TAX_RATE_ID), so checkout is blocked.`);
   else if (stripe.health && stripe.health.checkedAt && !stripe.health.ok) setup.push(`Stripe check failed: ${stripe.health.message}`);
   if (stripe.configured && !stripe.webhookSecretSet) setup.push('The Stripe webhook secret is not set, so payments only sync on the nightly check.');
+  // Every Alarm Monitoring email goes through Resend only (no SMTP fallback);
+  // the welcome email carries the payment set-up link.
+  const resendMissing = !(settings.resend || {}).configured;
+  if (resendMissing) setup.push('Resend is not configured, so Alarm Monitoring emails (welcome emails with the payment set-up link, receipts, reminders) are not being sent.');
+  // Resend alone: its own tab (Email (Resend)); otherwise Integrations.
+  const setupTab = resendMissing && setup.length === 1 ? 'email' : 'integrations';
 
   const pastDue = (counts.past_due || 0) + (counts.unpaid || 0);
   const items = (rows && rows.items) || [];
@@ -252,24 +272,28 @@ export default function Contracts() {
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button
-            type="button"
-            className={alarm.paymentRemindersEnabled === false ? '' : 'secondary'}
-            onClick={() => toggleGlobal('reminders', 'paymentRemindersEnabled')}
-            disabled={!!toggling}
-            title="Every contract's upcoming payment reminder (each contract can also turn its own off)"
-          >
-            Reminders: {alarm.paymentRemindersEnabled === false ? 'off' : 'on'}
-          </button>
-          <button
-            type="button"
-            className={alarm.autoSendInvoices === false ? '' : 'secondary'}
-            onClick={() => toggleGlobal('auto-invoices', 'autoSendInvoices')}
-            disabled={!!toggling}
-            title="Email a receipt after every payment"
-          >
-            Auto invoices: {alarm.autoSendInvoices === false ? 'off' : 'on'}
-          </button>
+          {manager && (
+            <>
+              <button
+                type="button"
+                className={alarm.paymentRemindersEnabled === false ? '' : 'secondary'}
+                onClick={() => toggleGlobal('reminders', 'paymentRemindersEnabled')}
+                disabled={!!toggling}
+                title="Every contract's upcoming payment reminder (each contract can also turn its own off)"
+              >
+                Reminders: {alarm.paymentRemindersEnabled === false ? 'off' : 'on'}
+              </button>
+              <button
+                type="button"
+                className={alarm.autoSendInvoices === false ? '' : 'secondary'}
+                onClick={() => toggleGlobal('auto-invoices', 'autoSendInvoices')}
+                disabled={!!toggling}
+                title="Email a receipt after every payment"
+              >
+                Auto invoices: {alarm.autoSendInvoices === false ? 'off' : 'on'}
+              </button>
+            </>
+          )}
           <button type="button" className="secondary" onClick={exportCsv} disabled={exporting} title="The table below with its filters, every page">
             {exporting ? 'Exporting…' : 'Export CSV'}
           </button>
@@ -288,7 +312,11 @@ export default function Contracts() {
             ))}
           </ul>
           <div style={{ marginTop: 4 }}>
-            <Link to="/contracts/settings?tab=integrations">Open monitoring settings</Link>
+            {manager ? (
+              <Link to={`/contracts/settings?tab=${setupTab}`}>Open Alarm Monitoring settings</Link>
+            ) : (
+              <span className="muted">An Alarm Monitoring manager can finish the set-up in Alarm Monitoring settings.</span>
+            )}
           </div>
         </div>
       )}
@@ -412,6 +440,11 @@ export default function Contracts() {
         </div>
       </div>
 
+      {rowsErr && (
+        <div className="error" role="alert" style={{ marginBottom: 8 }}>
+          The contract list could not be loaded: {rowsErr}
+        </div>
+      )}
       <div className="card ct-table-wrap" style={{ padding: 0 }}>
         <table className="compact-table">
           <thead>
@@ -532,10 +565,12 @@ export default function Contracts() {
           </button>
         </div>
       )}
-      <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
-        Branding, package prices, reminders, templates and the Stripe / DocuSign connections are in{' '}
-        <Link to="/contracts/settings">Monitoring settings</Link>.
-      </div>
+      {manager && (
+        <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
+          Branding, package prices, reminders, templates, Resend and the Stripe / DocuSign connections are in{' '}
+          <Link to="/contracts/settings">Alarm Monitoring settings</Link>.
+        </div>
+      )}
 
       {newOpen && (
         <NewContractModal

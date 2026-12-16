@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useBlocker, useLocation, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
+import { GuardedLink } from '../components/Access.jsx';
 import MonitoringNav from '../components/contracts/MonitoringNav.jsx';
 import { DocuSignCard, StripeCard } from '../components/contracts/SettingsCards.jsx';
 import { errText } from '../components/contracts/fmt.js';
@@ -17,11 +18,15 @@ import { useBeforeUnload } from '../components/contracts/settings/shared.jsx';
 import '../components/contracts/ct-admin.css';
 import '../components/contracts/settings/ct-settings.css';
 
-// Monitoring → Settings (/contracts/settings): everything configurable about
-// the alarm monitoring product, in tabs synced to ?tab=. GET /api/settings
-// feeds every form; each form PATCHes its own slice and calls `reload`.
-// Forms report unsaved changes so a tab switch asks before discarding them
-// (and the browser warns before leaving the page).
+// Alarm Monitoring settings (/contracts/settings, monitoring managers):
+// everything configurable about the alarm monitoring product, in tabs synced
+// to ?tab=. GET /api/settings feeds every form; each form PATCHes its own
+// slice and calls `reload`. Email is Resend only (no provider choice): the
+// Genius Appointments settings (schedule, SMTP, Aria) are a separate page.
+// Forms report unsaved changes; while there are any, a tab switch and leaving
+// the page inside the app (a link, the menu, Back) ask before discarding them
+// (useBlocker, which needs the data router in main.jsx), and the browser
+// warns before the page is closed or reloaded.
 
 const TAB_GROUPS = [
   {
@@ -43,7 +48,7 @@ const TAB_GROUPS = [
   {
     group: 'Connections',
     items: [
-      { key: 'email', label: 'Email provider', icon: 'send' },
+      { key: 'email', label: 'Email (Resend)', icon: 'send' },
       { key: 'integrations', label: 'Integrations', icon: 'plug' },
       { key: 'webhooks', label: 'Webhook log', icon: 'activity' },
     ],
@@ -52,6 +57,66 @@ const TAB_GROUPS = [
 const TABS = TAB_GROUPS.flatMap((g) => g.items);
 const TAB_KEYS = TABS.map((t) => t.key);
 const DEFAULT_TAB = 'branding';
+const tabOf = (search) => {
+  const t = new URLSearchParams(search || '').get('tab') || '';
+  return TAB_KEYS.includes(t) ? t : DEFAULT_TAB;
+};
+const templateOf = (search) => new URLSearchParams(search || '').get('template') || '';
+
+// "Unsaved changes" before a blocked navigation (useBlocker): to another tab,
+// out of a template (Back), or off the page. Escape keeps editing, Tab stays
+// on the two buttons, and the focus goes back where it was when the dialog
+// closes and nothing else took it.
+function DiscardDialog({ labels, question, confirmLabel, onDiscard, onKeep }) {
+  const [returnTo] = useState(() => (typeof document !== 'undefined' ? document.activeElement : null));
+  const cardRef = useRef(null);
+  useEffect(() => {
+    const h = (e) => {
+      if (e.key === 'Escape') onKeep();
+      else if (e.key === 'Tab' && cardRef.current) {
+        const els = [...cardRef.current.querySelectorAll('button:not(:disabled)')];
+        if (!els.length) return;
+        const first = els[0];
+        const last = els[els.length - 1];
+        const a = document.activeElement;
+        const wrapTo = !cardRef.current.contains(a) ? (e.shiftKey ? last : first) : e.shiftKey && a === first ? last : !e.shiftKey && a === last ? first : null;
+        if (wrapTo) {
+          e.preventDefault();
+          wrapTo.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', h);
+    return () => window.removeEventListener('keydown', h);
+  }, [onKeep]);
+  useEffect(
+    () => () => {
+      const a = document.activeElement;
+      if (returnTo && returnTo.isConnected && typeof returnTo.focus === 'function' && (!a || a === document.body)) returnTo.focus();
+    },
+    [returnTo]
+  );
+  return (
+    <div className="modal-overlay" onClick={onKeep}>
+      <div ref={cardRef} className="card cts-modal" role="dialog" aria-modal="true" aria-labelledby="cts-discard-title" aria-describedby="cts-discard-text" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 480 }}>
+        <div className="ct-head">
+          <h2 id="cts-discard-title">Unsaved changes</h2>
+        </div>
+        <p id="cts-discard-text" style={{ margin: '4px 0 0', fontSize: 13.5 }}>
+          You have unsaved changes in <strong>{labels.join(', ') || 'this tab'}</strong>. {question}
+        </p>
+        <div className="ct-actions">
+          <button type="button" className="danger" onClick={onDiscard} autoFocus>
+            {confirmLabel}
+          </button>
+          <button type="button" className="secondary" onClick={onKeep}>
+            Keep editing
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function TabIcon({ name }) {
   const paths = {
@@ -135,18 +200,19 @@ function useMediaQuery(query) {
 
 export default function MonitoringSettings() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const { pathname } = useLocation();
   const { timezone: tz } = useTimezone();
   const narrow = useMediaQuery('(max-width: 900px)');
   const [settings, setSettings] = useState(null);
   const [err, setErr] = useState('');
   const [dirty, setDirty] = useState({});
-  const [pendingTab, setPendingTab] = useState(null);
   const tabRefs = useRef({});
 
   const tabParam = searchParams.get('tab') || '';
   const tab = TAB_KEYS.includes(tabParam) ? tabParam : DEFAULT_TAB;
   const templateKey = searchParams.get('template') || '';
 
+  // Resolves true once the settings are read, false when that failed.
   const load = useCallback(
     () =>
       api
@@ -154,8 +220,12 @@ export default function MonitoringSettings() {
         .then((s) => {
           setSettings(s || {});
           setErr('');
+          return true;
         })
-        .catch((e) => setErr(errText(e))),
+        .catch((e) => {
+          setErr(errText(e));
+          return false;
+        }),
     []
   );
   useEffect(() => {
@@ -164,6 +234,23 @@ export default function MonitoringSettings() {
 
   const anyDirty = Object.values(dirty).some(Boolean);
   useBeforeUnload(anyDirty);
+  // In-app navigation while anything is unsaved: another page (a link, the
+  // menu, the module switcher, Back), another tab (also a link to
+  // /contracts/settings, which opens the first tab), or Back / Forward into or
+  // out of a template editor (the editor's own ← button asks itself).
+  const shouldBlock = useCallback(
+    ({ currentLocation: from, nextLocation: to, historyAction }) => {
+      if (!anyDirty) return false;
+      if (from.pathname !== to.pathname) return true;
+      if (tabOf(from.search) !== tabOf(to.search)) return true;
+      return historyAction === 'POP' && templateOf(from.search) !== templateOf(to.search);
+    },
+    [anyDirty]
+  );
+  const blocker = useBlocker(shouldBlock);
+  const blocked = blocker.state === 'blocked' ? blocker.location : null;
+  // What the blocked navigation would do: 'page' (leave), 'tab' or 'template'.
+  const blockedKind = !blocked ? '' : blocked.pathname !== pathname ? 'page' : tabOf(blocked.search) !== tab ? 'tab' : 'template';
 
   const markDirty = useCallback((key, v) => {
     setDirty((d) => (Boolean(d[key]) === Boolean(v) ? d : { ...d, [key]: Boolean(v) }));
@@ -180,15 +267,22 @@ export default function MonitoringSettings() {
     p.delete('status');
     setSearchParams(p, { replace: true });
   }
+  // With unsaved changes the blocker stops the switch and asks first.
   function selectTab(next) {
     if (next === tab) return;
-    if (anyDirty) return setPendingTab(next);
     go(next);
   }
+  const keepEditing = useCallback(() => blocker.reset && blocker.reset(), [blocker]);
   function discardAndGo() {
+    const to = blocked;
+    const kind = blockedKind;
     setDirty({});
-    go(pendingTab);
-    setPendingTab(null);
+    if (blocker.proceed) blocker.proceed();
+    // A tab switch: focus the tab now shown (the dialog had the focus).
+    if (to && kind === 'tab') {
+      const el = tabRefs.current[tabOf(to.search)];
+      if (el) el.focus();
+    }
   }
   // Opening an editor is a step into a sub-view (Back returns to the list);
   // closing it replaces, so the list is not stacked twice.
@@ -211,18 +305,11 @@ export default function MonitoringSettings() {
     e.preventDefault();
     const key = TAB_KEYS[j];
     selectTab(key);
+    // With unsaved changes the dialog takes the focus (and gives it to the
+    // new tab if the switch goes ahead).
     const el = tabRefs.current[key];
-    if (el) el.focus();
+    if (el && !anyDirty) el.focus();
   }
-
-  useEffect(() => {
-    if (!pendingTab) return undefined;
-    const h = (e) => {
-      if (e.key === 'Escape') setPendingTab(null);
-    };
-    window.addEventListener('keydown', h);
-    return () => window.removeEventListener('keydown', h);
-  }, [pendingTab]);
 
   const alarm = (settings && settings.alarm) || {};
   const current = TABS.find((t) => t.key === tab) || TABS[0];
@@ -234,9 +321,12 @@ export default function MonitoringSettings() {
   else if (!settings && err) panel = <div className="error">{err}</div>;
   else if (tab === 'branding') panel = <BrandingForm alarm={alarm} onSaved={load} onDirty={dirtyFor.branding} />;
   else if (tab === 'packages') panel = <PackagesForm alarm={alarm} stripe={settings.stripe || {}} onSaved={load} onDirty={dirtyFor.packages} tz={tz} />;
-  else if (tab === 'reminders') panel = <RemindersForm alarm={alarm} onSaved={load} onDirty={dirtyFor.reminders} />;
-  else if (tab === 'install') panel = <InstallDefaultsForm alarm={alarm} onSaved={load} onDirty={dirtyFor.install} />;
-  else if (tab === 'email') panel = <EmailProviderCard email={settings.email || {}} resend={settings.resend || {}} smtp={settings.smtp || {}} onSaved={load} tz={tz} />;
+  else if (tab === 'reminders') {
+    // The email hours are in the shared business timezone (read-only here).
+    const zone = settings.timezone || (settings.schedule && settings.schedule.timezone) || tz;
+    panel = <RemindersForm alarm={alarm} onSaved={load} onReload={load} onDirty={dirtyFor.reminders} timezone={zone} timezoneSource={settings.schedule && settings.schedule.timezoneSource} />;
+  } else if (tab === 'install') panel = <InstallDefaultsForm alarm={alarm} onSaved={load} onDirty={dirtyFor.install} />;
+  else if (tab === 'email') panel = <EmailProviderCard email={settings.email || {}} resend={settings.resend || {}} onSaved={load} tz={tz} />;
   else if (tab === 'email-templates' || tab === 'document-templates') {
     const kind = tab === 'email-templates' ? 'email' : 'pdf';
     panel = templateKey ? <TemplateEditor key={templateKey} templateKey={templateKey} kind={kind} onBack={() => openTemplate('')} onDirty={dirtyFor[tab]} tz={tz} /> : <TemplateList kind={kind} onOpen={openTemplate} tz={tz} />;
@@ -246,7 +336,6 @@ export default function MonitoringSettings() {
       <>
         <StripeCard stripe={settings.stripe || {}} onSaved={load} />
         <DocuSignCard docusign={settings.docusign || {}} onSaved={load} />
-        <EmailProviderCard email={settings.email || {}} resend={settings.resend || {}} smtp={settings.smtp || {}} onSaved={load} tz={tz} />
       </>
     );
   }
@@ -256,10 +345,14 @@ export default function MonitoringSettings() {
       <MonitoringNav />
       <div className="page-head">
         <div>
-          <h1 style={{ margin: 0 }}>Monitoring settings</h1>
+          <h1 style={{ margin: 0 }}>Alarm Monitoring settings</h1>
           <div className="muted" style={{ fontSize: 13 }}>
-            Branding, packages and pricing, reminder cadence, installation defaults, email and document templates, providers and the webhook log for the
-            alarm monitoring product. App-wide settings (schedule, Aria, reviews) stay in <Link to="/settings">Settings</Link>.
+            Branding, packages and pricing, reminder cadence and email hours, installation defaults, email and document templates, Resend, Stripe and DocuSign, and the
+            webhook log.{' '}
+            <GuardedLink module="appointments" level="manager" to="/settings">
+              Genius Appointments settings
+            </GuardedLink>{' '}
+            (schedule, SMTP, Calendly, Aria) are separate.
           </div>
         </div>
         {anyDirty && (
@@ -282,7 +375,7 @@ export default function MonitoringSettings() {
       )}
 
       <div className="cts-layout">
-        <nav className="cts-tabs" role="tablist" aria-label="Monitoring settings sections" aria-orientation={narrow ? 'horizontal' : 'vertical'} onKeyDown={onTabKey}>
+        <nav className="cts-tabs" role="tablist" aria-label="Alarm Monitoring settings sections" aria-orientation={narrow ? 'horizontal' : 'vertical'} onKeyDown={onTabKey}>
           {TAB_GROUPS.map((g) => (
             <div key={g.group} style={{ display: 'contents' }}>
               <div className="cts-tab-group" aria-hidden="true">
@@ -316,26 +409,20 @@ export default function MonitoringSettings() {
         </section>
       </div>
 
-      {pendingTab && (
-        <div className="modal-overlay" onClick={() => setPendingTab(null)}>
-          <div className="card cts-modal" role="dialog" aria-modal="true" aria-labelledby="cts-discard-title" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 480 }}>
-            <div className="ct-head">
-              <h2 id="cts-discard-title">Unsaved changes</h2>
-            </div>
-            <p style={{ margin: '4px 0 0', fontSize: 13.5 }}>
-              You have unsaved changes in <strong>{dirtyLabels.join(', ') || 'this tab'}</strong>. Switch to{' '}
-              <strong>{(TABS.find((t) => t.key === pendingTab) || {}).label}</strong> anyway and discard them?
-            </p>
-            <div className="ct-actions">
-              <button type="button" className="danger" onClick={discardAndGo} autoFocus>
-                Discard and switch
-              </button>
-              <button type="button" className="secondary" onClick={() => setPendingTab(null)}>
-                Keep editing
-              </button>
-            </div>
-          </div>
-        </div>
+      {blocked && (
+        <DiscardDialog
+          labels={dirtyLabels}
+          question={
+            blockedKind === 'page'
+              ? 'Leave this page anyway and discard them?'
+              : blockedKind === 'tab'
+                ? `Switch to ${(TABS.find((t) => t.key === tabOf(blocked.search)) || {}).label} anyway and discard them?`
+                : 'Close the template anyway and discard them?'
+          }
+          confirmLabel={blockedKind === 'page' ? 'Discard and leave' : blockedKind === 'tab' ? 'Discard and switch' : 'Discard and close'}
+          onDiscard={discardAndGo}
+          onKeep={keepEditing}
+        />
       )}
     </div>
   );

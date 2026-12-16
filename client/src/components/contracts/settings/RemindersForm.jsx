@@ -1,13 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../../api';
+import { useAuth } from '../../../auth.jsx';
+import { tzAbbrev } from '../../../time';
+import { GuardedLink } from '../../Access.jsx';
 import { SIGNING_MODE_LABEL } from '../bits.jsx';
 import { ShieldIcon } from '../LotContractCard.jsx';
+import EmailHoursEditor from './EmailHoursEditor.jsx';
+import { hoursChanges, hoursFrom, hoursProblemLines, hoursProblems, hoursServerProblems, sameHours } from './emailHours.js';
 import { EMAIL_RE, Field, Help, IntChips, Problems, SaveBar, Section, Switch, errDetail as errText, useReportDirty } from './shared.jsx';
 
 // Monitoring → Settings → Reminders & emails. Every cadence knob the payment
-// reminder worker and the completion tail read, with help text, plus the
-// agreement defaults (require closed lot, signing mode, internal copy).
-// PATCH /api/settings/alarm.
+// reminder worker and the completion tail read, with help text, the email
+// hours of its scheduled emails (alarm.sendWindows, EmailHoursEditor), plus
+// the agreement defaults (require closed lot, signing mode, internal copy and
+// where internal alerts go). PATCH /api/settings/alarm; only a monitoring
+// manager can save (anyone else sees the form read-only).
+//
+// Saving sends only what this screen changed (fields, and email hours by day,
+// see emailHours.hoursChanges), so a change another manager saved meanwhile
+// to something this screen did not touch is kept, not undone.
 
 const LIMITS = {
   reminderDaysBefore: [1, 14],
@@ -36,7 +47,88 @@ function fromAlarm(a) {
     requireClosedLot: Boolean(a.requireClosedLot),
     defaultSigningMode: a.defaultSigningMode || 'remote',
     contractsCcEmail: a.contractsCcEmail || '',
+    // null when the server does not report the email hours (older build).
+    sendWindows: hoursFrom(a.sendWindows),
   };
+}
+
+const NO_SERVER_HOURS = { days: {}, week: '' };
+
+// A form field as PATCH /api/settings/alarm takes it (and stores it).
+function sendable(k, v) {
+  if (k in LIMITS) return Number(v);
+  if (k === 'contractsCcEmail') return String(v || '').trim().toLowerCase();
+  return v;
+}
+
+// The fields (all but the email hours) whose value differs from `base`, the
+// settings this screen loaded.
+function changedFields(form, base) {
+  const out = {};
+  for (const k of Object.keys(form)) {
+    if (k === 'sendWindows') continue;
+    const v = sendable(k, form[k]);
+    if (JSON.stringify(v) !== JSON.stringify(sendable(k, base[k]))) out[k] = v;
+  }
+  return out;
+}
+
+const hoursRefusedText = (sp) => `Error: Nothing was saved. ${sp.other.length ? `${sp.other.join(' ')} ` : ''}Check the email hours marked above.`;
+
+// Where internal alerts go right now (alarm.alertEmail, as saved): the
+// contracts inbox, else the Genius Appointments owner email (masked by the
+// server), else nobody.
+function AlertTarget({ alertEmail }) {
+  if (!alertEmail || typeof alertEmail !== 'object') return null;
+  const { source, address } = alertEmail;
+  let text = null;
+  if (source === 'contracts_inbox' && address) {
+    text = (
+      <>
+        Alerts currently go to <strong>{address}</strong>.
+      </>
+    );
+  } else if (source === 'owner') {
+    text = address ? (
+      <>
+        Alerts currently go to <strong>{address}</strong> (Genius Appointments owner email).
+      </>
+    ) : (
+      'Alerts currently go to the Genius Appointments owner email.'
+    );
+  } else if (source === 'none') {
+    text = 'Alerts currently go to nobody — set an address above.';
+  }
+  if (!text) return null;
+  return (
+    <div className={`cts-help cts-alert-target${source === 'none' ? ' is-warn' : ''}`} data-testid="alert-target">
+      {text}
+    </div>
+  );
+}
+
+// "Times are in America/Toronto (EST)…" under the email hours: the shared
+// business timezone, read-only here.
+function HoursTimezone({ timezone, timezoneSource }) {
+  const abbr = timezone ? tzAbbrev(timezone) : '';
+  return (
+    <Help style={{ margin: '0 0 8px' }}>
+      {timezone ? (
+        <>
+          Times are in <strong>{timezone}</strong>
+          {abbr && abbr !== timezone ? ` (${abbr})` : ''}
+          {timezoneSource === 'default' ? ', the default zone (none has been chosen yet)' : ''} — the business timezone, shared with Genius Appointments.
+        </>
+      ) : (
+        'Times are in the business timezone, shared with Genius Appointments.'
+      )}{' '}
+      It is changed only in{' '}
+      <GuardedLink module="appointments" level="manager" to="/settings">
+        Genius Appointments settings → Sending schedule
+      </GuardedLink>
+      .
+    </Help>
+  );
 }
 
 const plural = (n, w) => `${n} ${w}${Number(n) === 1 ? '' : 's'}`;
@@ -57,23 +149,88 @@ function NumField({ id, label, help, form, set, k, suffix }) {
   );
 }
 
-export default function RemindersForm({ alarm = {}, onSaved, onDirty }) {
+/**
+ * @param {object} props
+ * @param {object} props.alarm the `alarm` block of GET /api/settings
+ * @param {() => Promise<boolean>|void} [props.onSaved] read the settings again after a save
+ * @param {() => Promise<boolean>|void} [props.onReload] read the settings again (resolves false when that failed)
+ * @param {(dirty: boolean) => void} [props.onDirty]
+ * @param {string} [props.timezone]
+ * @param {string} [props.timezoneSource]
+ */
+export default function RemindersForm({ alarm = {}, onSaved, onReload, onDirty, timezone, timezoneSource }) {
+  const { can } = useAuth();
+  // The page is for monitoring managers; render read-only for anyone else.
+  const readOnly = !can('monitoring', 'manager');
   const [form, setForm] = useState(() => fromAlarm(alarm));
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
-  const justSaved = useRef(false);
+  // Email-hours problems from the server's last 400, by day; a day's clear
+  // when it is edited.
+  const [serverHours, setServerHours] = useState(NO_SERVER_HOURS);
+  // What to take from the next settings answer (the `alarm` prop changes when
+  // the page has read them again):
+  //   { kind: 'saved' }            the whole form (after a save)
+  //   { kind: 'discard', snap }    the whole form, unless it was edited since the discard
+  //   { kind: 'stale', base, sp }  the email hours, after the server refused hours this form found nothing wrong with
+  const resync = useRef(null);
+  const reload = onReload || onSaved;
 
   const baseline = useMemo(() => JSON.stringify(fromAlarm(alarm)), [alarm]);
-  const dirty = JSON.stringify(form) !== baseline;
+  const baseHours = useMemo(() => hoursFrom(alarm.sendWindows), [alarm]);
+  const dirty = !readOnly && JSON.stringify(form) !== baseline;
   useReportDirty(onDirty, dirty);
   useEffect(() => {
-    if (justSaved.current) {
-      justSaved.current = false;
-      setForm(fromAlarm(alarm));
+    const r = resync.current;
+    if (!r) return;
+    resync.current = null;
+    const fresh = fromAlarm(alarm);
+    if (r.kind === 'saved') setForm(fresh);
+    else if (r.kind === 'discard') setForm((f) => (JSON.stringify(f) === r.snap ? fresh : f));
+    else if (r.kind === 'stale') {
+      if (!sameHours(fresh.sendWindows, r.base)) {
+        // Someone saved other hours after this page opened: show them, keep
+        // this screen's other edits.
+        setForm((f) => ({ ...f, sendWindows: fresh.sendWindows }));
+        setServerHours(NO_SERVER_HOURS);
+        setMsg('Error: Nothing was saved. The email hours were changed by someone else after this page opened, so the form now shows the saved hours. Make your change again, then save.');
+      } else {
+        // Same hours as loaded: the server's own verdict, on the rows.
+        setServerHours({ days: r.sp.days, week: r.sp.week });
+        setMsg(hoursRefusedText(r.sp));
+      }
     }
   }, [alarm]);
 
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
+  function setHours(day, patch) {
+    setForm((f) => ({ ...f, sendWindows: { ...f.sendWindows, [day]: { ...f.sendWindows[day], ...patch } } }));
+    setServerHours((s) => (s.days[day] || s.week ? { days: { ...s.days, [day]: undefined }, week: '' } : s));
+  }
+  function discard() {
+    const fresh = fromAlarm(alarm);
+    setForm(fresh);
+    setServerHours(NO_SERVER_HOURS);
+    setMsg('');
+    // Back to the saved values: read them again, since another manager may
+    // have saved newer ones after this page opened (taken only if nothing is
+    // typed meanwhile).
+    resync.current = { kind: 'discard', snap: JSON.stringify(fresh) };
+    if (reload) reload();
+  }
+
+  const hoursCheck = useMemo(() => hoursProblems(form.sendWindows), [form.sendWindows]);
+  // What each row shows: this form's checks, then what the server said.
+  const hoursErrors = useMemo(() => {
+    const out = {};
+    for (const day of new Set([...Object.keys(hoursCheck.days), ...Object.keys(serverHours.days)])) {
+      const c = hoursCheck.days[day] || {};
+      const s = serverHours.days[day] || {};
+      const e = { row: s.row, enabled: s.enabled, start: c.start || s.start, end: c.end || s.end };
+      if (Object.values(e).some(Boolean)) out[day] = e;
+    }
+    return out;
+  }, [hoursCheck, serverHours]);
 
   const problems = useMemo(() => {
     const out = [];
@@ -83,23 +240,45 @@ export default function RemindersForm({ alarm = {}, onSaved, onDirty }) {
     }
     if (form.failedPaymentReminderDays.length === 0 && form.sendFailedPaymentEmails) out.push('Add at least one failed-payment reminder day, or turn failed-payment emails off.');
     if (form.failedPaymentReminderDays.length > 10) out.push('At most 10 failed-payment reminder days.');
+    out.push(...hoursProblemLines(hoursCheck.days, hoursCheck.week));
     if (form.contractsCcEmail && !EMAIL_RE.test(form.contractsCcEmail.trim())) out.push('The internal copy address is not a valid email.');
     return out;
-  }, [form]);
+  }, [form, hoursCheck]);
 
   async function save() {
+    if (readOnly) return;
     if (problems.length) return setMsg(`Error: ${problems[0]}`);
     setBusy(true);
     setMsg('');
     try {
-      const body = { ...form, contractsCcEmail: form.contractsCcEmail.trim().toLowerCase() };
-      for (const k of Object.keys(LIMITS)) body[k] = Number(form[k]);
+      // Only what this screen changed: the fields that differ from the
+      // settings it loaded, and the email hours by day (hoursChanges).
+      const body = changedFields(form, fromAlarm(alarm));
+      const hours = hoursChanges(form.sendWindows, baseHours);
+      if (hours) body.sendWindows = hours;
       await api.patch('/api/settings/alarm', body);
-      justSaved.current = true;
-      setMsg('Saved. The reminder worker picks the new cadence up on its next run.');
+      resync.current = { kind: 'saved' };
+      setServerHours(NO_SERVER_HOURS);
+      setMsg('Saved. The reminder worker picks the new cadence and email hours up on its next run.');
       onSaved && onSaved();
     } catch (e) {
-      setMsg(`Error: ${errText(e)}`);
+      const sp = hoursServerProblems(e);
+      if (sp.any) {
+        // Save is off while this form finds anything wrong with the hours, so
+        // the server merged them over stored hours that differ from the ones
+        // this page loaded (saved since by someone else). Read them again
+        // before saying what to do (the effect above).
+        resync.current = { kind: 'stale', base: baseHours, sp };
+        setMsg('Error: Nothing was saved. Reading the saved email hours again…');
+        const ok = reload ? await reload() : false;
+        if (ok === false && resync.current && resync.current.kind === 'stale') {
+          resync.current = null;
+          setServerHours({ days: sp.days, week: sp.week });
+          setMsg(hoursRefusedText(sp));
+        }
+      } else {
+        setMsg(`Error: ${errText(e)}`);
+      }
     } finally {
       setBusy(false);
     }
@@ -119,27 +298,30 @@ export default function RemindersForm({ alarm = {}, onSaved, onDirty }) {
     return { signed: day(signed), nudges, failed, maxN, maxF };
   }, [form]);
 
-  return (
-    <div className="card">
-      <div className="ct-head">
-        <h2>
-          <ShieldIcon /> Reminders &amp; emails
-        </h2>
-      </div>
-      <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
-        When the monitoring side emails homeowners, and how often. Each contract can also turn its own reminders and receipts off; the switches here
-        apply to all of them. Welcome, password, pay-link and cancellation emails always go out. Wording lives under Email templates.
-      </p>
-
+  const sections = (
+    <>
       <Section title="Global switches">
         <Switch id="rm-reminders" checked={form.paymentRemindersEnabled} onChange={(v) => set('paymentRemindersEnabled', v)} label="Upcoming payment reminders" help="The amount with the tax breakdown, the charge date and the card on file, sent before each monthly charge." />
         <Switch id="rm-invoices" checked={form.autoSendInvoices} onChange={(v) => set('autoSendInvoices', v)} label="Email a receipt after each payment" help="Invoice number, period, subtotal, tax and total, with links to the Stripe invoice and PDF." />
         <Switch id="rm-failed" checked={form.sendFailedPaymentEmails} onChange={(v) => set('sendFailedPaymentEmails', v)} label="Email the homeowner when a payment fails" help="Staff get an internal alert either way; this is the homeowner-facing notice and the follow-ups below." />
       </Section>
 
+      <Section
+        title="Email hours"
+        id="rm-hours"
+        hint="Scheduled reminder emails (upcoming payment, card expiring, payment set-up nudges and failed-payment reminders) only go out on the days and between the times below. The reminder worker checks every hour at :23; an email that falls due outside these hours waits for the first check inside them, and an upcoming-payment reminder whose charge comes first is skipped. Emails a person or an event triggers (portal invites, pay links, receipts, welcome packets, staff alerts) are not held by these hours. Signing requests come from DocuSign, not from here."
+      >
+        <HoursTimezone timezone={timezone} timezoneSource={timezoneSource} />
+        {form.sendWindows ? (
+          <EmailHoursEditor value={form.sendWindows} onChange={setHours} errors={hoursErrors} weekError={hoursCheck.week || serverHours.week} readOnly={readOnly} idPrefix="rm-hours" />
+        ) : (
+          <div className="cts-note warn">This server does not report the Alarm Monitoring email hours yet. Deploy the latest server build to set them here.</div>
+        )}
+      </Section>
+
       <Section title="Upcoming payment reminder">
         <div className="cts-grid">
-          <NumField id="rm-daysBefore" k="reminderDaysBefore" label="Days before the charge" form={form} set={set} suffix="days" help="1 to 14. Stripe charges on the subscription anniversary; the reminder goes out this many days earlier, inside the sending window." />
+          <NumField id="rm-daysBefore" k="reminderDaysBefore" label="Days before the charge" form={form} set={set} suffix="days" help="1 to 14. Stripe charges on the subscription anniversary; the reminder goes out this many days earlier, at the first check inside the email hours above (skipped if the charge comes first)." />
         </div>
       </Section>
 
@@ -191,20 +373,52 @@ export default function RemindersForm({ alarm = {}, onSaved, onDirty }) {
               ))}
             </select>
           </Field>
-          <Field label="Internal copy (BCC on every contract email)" htmlFor="rm-cc" help="Also the DocuSign carbon copy and the inbox for internal alerts. Blank = the owner email in Settings.">
+          <Field label="Internal copy (BCC on every contract email)" htmlFor="rm-cc">
             <input id="rm-cc" type="email" value={form.contractsCcEmail} onChange={(e) => set('contractsCcEmail', e.target.value)} placeholder="contracts@example.com" />
+            <Help>Also the DocuSign carbon copy and the inbox for internal alerts. Blank = alerts go to the Genius Appointments owner email.</Help>
+            <AlertTarget alertEmail={alarm.alertEmail} />
           </Field>
         </div>
       </Section>
+    </>
+  );
 
-      <Problems list={problems} dirty={dirty} />
-      <SaveBar busy={busy} dirty={dirty} msg={msg} onSave={save} saveLabel="Save reminder settings" disabled={problems.length > 0}>
-        {dirty && (
-          <button type="button" className="secondary" onClick={() => setForm(fromAlarm(alarm))} disabled={busy}>
-            Discard changes
-          </button>
-        )}
-      </SaveBar>
+  return (
+    <div className="card">
+      <div className="ct-head">
+        <h2>
+          <ShieldIcon /> Reminders &amp; emails
+        </h2>
+      </div>
+      <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+        When the monitoring side emails homeowners, and how often. Each contract can also turn its own reminders and receipts off; the switches here
+        apply to all of them. Welcome, password, pay-link and cancellation emails always go out. Wording lives under Email templates.
+      </p>
+
+      {readOnly ? (
+        <fieldset className="cts-fieldset" disabled>
+          {sections}
+        </fieldset>
+      ) : (
+        sections
+      )}
+
+      {readOnly ? (
+        <div className="cts-note" role="note">
+          Only Alarm Monitoring managers can change these settings.
+        </div>
+      ) : (
+        <>
+          <Problems list={problems} dirty={dirty} />
+          <SaveBar busy={busy} dirty={dirty} msg={msg} onSave={save} saveLabel="Save reminder settings" disabled={problems.length > 0}>
+            {dirty && (
+              <button type="button" className="secondary" onClick={discard} disabled={busy}>
+                Discard changes
+              </button>
+            )}
+          </SaveBar>
+        </>
+      )}
     </div>
   );
 }

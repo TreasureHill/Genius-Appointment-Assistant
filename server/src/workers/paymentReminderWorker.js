@@ -4,8 +4,22 @@ const { resolveScheduleTimezone } = require('../services/sendWindow');
 const schedule = require('../services/contracts/schedule');
 
 // Monitoring payment emails on a schedule (hourly at minute 23), only inside
-// the send window (sendWindow.isWithinSendWindow, falling back to 9:00–18:00).
-// Every knob lives in Setting.alarm (Monitoring → Settings → Reminders):
+// the Alarm Monitoring email hours: Setting.alarm.sendWindows, a monitoring
+// manager's setting (Monitoring → Settings), per day of the week in the
+// shared schedule timezone (Setting.schedule.timezone, shown to every user);
+// see withinMonitoringHours. The Genius Appointments send windows
+// (Setting.schedule.sendWindows, an appointments manager's setting) never
+// gate these emails: the two modules' settings are separate
+// (docs/users-modules-design.md §1); existing installs started from a copy of
+// them (seedBoot.migrateAlarmSendWindows). With every day off (the app never
+// stores that: PATCH /api/settings/alarm refuses it, and the copy of such a
+// week stores 09:00–18:00 every day instead; only a value written outside
+// the app can be) the hours fall back to 9:00–18:00 every day
+// (schedule.isWithinReminderHours) rather than holding these emails for
+// good. Only the scheduled emails below wait for the hours;
+// emails a person or an event triggers (portal invites, pay links, receipts,
+// welcome packets, admin alerts) are sent at once by their own code.
+// Every knob lives in Setting.alarm (Alarm Monitoring → Settings → Reminders & emails):
 //  - "upcoming payment" reminder reminderDaysBefore days before
 //    billing.currentPeriodEnd for ACTIVE contracts (schedule.isReminderDue),
 //    claimed per period on reminders.lastRemindedPeriodEnd; claim reverted
@@ -101,6 +115,21 @@ function failureAnchor(c, openPayment) {
   }
   const b = (c && c.billing) || {};
   return b.lastFailureAt ? new Date(b.lastFailureAt) : null;
+}
+
+/**
+ * Is it inside the Alarm Monitoring email hours? (pure) alarm.sendWindows in
+ * the schedule timezone, through schedule.isWithinReminderHours: every day
+ * off, or no hours at all (a plain object without them), means 9:00–18:00
+ * every day. Never reads the Genius Appointments send windows
+ * (schedule.sendWindows), whatever they say (see the header).
+ * @param {object} setting Setting doc / lean (alarm.sendWindows and the timezone are read)
+ * @param {Date} [now]
+ * @returns {boolean}
+ */
+function withinMonitoringHours(setting, now = new Date()) {
+  const sendWindows = setting && setting.alarm ? setting.alarm.sendWindows : undefined;
+  return schedule.isWithinReminderHours({ sendWindows, now, tz: resolveScheduleTimezone(setting) });
 }
 
 // Effective nudge count: a pre-cadence contract nudged once has count 0.
@@ -251,14 +280,15 @@ async function latestMissedPayment(contractId) {
  */
 async function runOnce({ now = new Date() } = {}) {
   if (running) return { skipped: 'running' };
-  if (!mailer().isEmailConfigured()) return { skipped: 'email_not_configured' };
+  // Alarm Monitoring email goes through Resend only: without it there is
+  // nothing to send (SMTP never stands in).
+  if (!mailer().isConfiguredFor('monitoring')) return { skipped: 'resend_not_configured' };
   running = true;
   try {
     const { AlarmContract, PortalUser, Setting } = models();
     const setting = await Setting.getSingleton();
     const tz = resolveScheduleTimezone(setting);
-    const sendWindows = setting.schedule && setting.schedule.sendWindows;
-    if (!schedule.isWithinReminderHours({ sendWindows, now, tz })) return { skipped: 'outside_send_window' };
+    if (!withinMonitoringHours(setting, now)) return { skipped: 'outside_send_window' };
 
     const cfg = reminderConfig(setting.alarm || {});
     const opts = { now, tz, ...cfg };
@@ -471,7 +501,7 @@ function start() {
   cron.schedule('23 * * * *', () => {
     runOnce().catch((e) => console.error('[payment-reminders]', e.message));
   });
-  console.log('[payment-reminders] worker started (hourly at :23, inside the send window)');
+  console.log('[payment-reminders] worker started (hourly at :23, inside the Alarm Monitoring email hours)');
 }
 
-module.exports = { start, runOnce, dueActions, reminderConfig, failureAnchor, sendNudge, tokenSafeKind, futureDate };
+module.exports = { start, runOnce, dueActions, reminderConfig, failureAnchor, sendNudge, tokenSafeKind, futureDate, withinMonitoringHours };

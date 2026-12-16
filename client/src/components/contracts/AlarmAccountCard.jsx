@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../api';
+import { useAuth } from '../../auth.jsx';
 import { fmtDateTime } from '../../time';
 import { CONTRACT_STATUS_META } from './bits.jsx';
 import { copyText, errText, fmtBytes, fmtDay, openAfter, plural, toDateInput, todayInput } from './fmt.js';
@@ -563,6 +564,11 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
   const [confirmRegen, setConfirmRegen] = useState(false);
   const [confirmReveal, setConfirmReveal] = useState(false);
   const [sentLinks, setSentLinks] = useState(null); // { urls: [{ email, url }], revealed, sent, count } shown once
+  // A pay link email that did not go out: Email (Resend) is in Alarm
+  // Monitoring settings, a managers' page, so staff are told to ask one.
+  const resendCheck = useAuth().can('monitoring', 'manager')
+    ? 'The email did not go out (Alarm Monitoring emails go through Resend: check Email (Resend) in Alarm Monitoring settings). '
+    : 'The email did not go out (Alarm Monitoring emails go through Resend: ask an Alarm Monitoring manager to check Email (Resend) in Alarm Monitoring settings). ';
 
   const say = (place, text) => setMsgs((m) => (m[place] === text ? m : { ...m, [place]: text }));
   // An edit updates the draft; "Saved." goes away as soon as the section is
@@ -1257,10 +1263,10 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
               {!sentLinks.urls.length
                 ? 'No portal user could be linked (does each purchaser have an email?).'
                 : sentLinks.revealed
-                  ? `${sentLinks.sent > 0 ? 'Emailed. ' : 'The email did not go out (check the email provider in Monitoring settings). '}The magic links are shown here for phone support; this is recorded in the history.`
+                  ? `${sentLinks.sent > 0 ? 'Emailed. ' : resendCheck}The magic links are shown here for phone support; this is recorded in the history.`
                   : sentLinks.sent > 0
                     ? 'Emailed: each person received their own magic link. Below are the password-protected payment pages (no token), safe to read out: the homeowner logs in first.'
-                    : 'The email did not go out (check the email provider in Monitoring settings). Below are the password-protected payment pages; to read a one-click link to a homeowner, use “Send & show magic links”.'}
+                    : `${resendCheck}Below are the password-protected payment pages; to read a one-click link to a homeowner, use “Send & show magic links”.`}
             </div>
             {sentLinks.urls.map((u) => (
               <div key={u.email || u.url} className="ct-acct-link">

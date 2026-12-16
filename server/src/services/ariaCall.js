@@ -25,7 +25,7 @@ const { bumpReminderCount, eligibleRecipients } = require('./enqueue');
 const { resolveDefaultsForProject } = require('./templateResolver');
 const { renderContext, renderTemplate, combinedRecipientView } = require('./templateRender');
 const { newSendGroup } = require('./sendGroups');
-const { sendEmail, isEmailConfigured } = require('./mailer');
+const { sendEmail, isConfiguredFor } = require('./mailer');
 const { splitRecipients } = require('./emailFormat');
 const { sendSms } = require('./sms');
 
@@ -92,7 +92,8 @@ async function triggerProjectOutreach(lot) {
 
     if (emailTpl) {
       const recipients = eligibleRecipients(lot, 'email', []);
-      if (recipients.length && !isEmailConfigured()) {
+      // Genius Appointments email: SMTP only, never Resend.
+      if (recipients.length && !isConfiguredFor('appointments')) {
         skipped.push('smtp_not_configured');
       } else if (recipients.length) {
         const group = newSendGroup();
@@ -104,6 +105,7 @@ async function triggerProjectOutreach(lot) {
           try {
             const r = renderTemplate(emailTpl, renderContext({ project: lot.project, lot, buyer: view, owner }));
             const info = await sendEmail({
+              module: 'appointments',
               to,
               cc,
               subject: r.subject,

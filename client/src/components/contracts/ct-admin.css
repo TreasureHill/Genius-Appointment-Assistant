@@ -222,3 +222,30 @@
 .ct-dialog:focus {
   outline: none;
 }
+
+/* A lot the picker cannot offer until it has closed: a link to its lot page
+   (Mark closed), drawn like the picker's rows (NewContractModal). */
+.ct-lot-pick a.ct-lot-pick-close {
+  display: flex;
+  width: 100%;
+  gap: 10px;
+  align-items: center;
+  background: #fff;
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+  padding: 9px 12px;
+  text-decoration: none;
+}
+.ct-lot-pick a.ct-lot-pick-close:hover {
+  background: var(--primary-softer);
+}
+.ct-lot-pick a.ct-lot-pick-close:focus-visible {
+  outline: none;
+  box-shadow: inset var(--ring);
+}
+.ct-lot-pick-go {
+  color: var(--primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}

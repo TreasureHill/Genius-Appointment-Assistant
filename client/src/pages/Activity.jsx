@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
 import { useTimezone } from '../timezone.jsx';
 import { fmtDateTime, tzAbbrev } from '../time';
 
@@ -251,6 +252,7 @@ export default function Activity() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [loading, setLoading] = useState(false);
+  const [loadErr, setLoadErr] = useState('');
   const [projects, setProjects] = useState([]);
   const [searchParams] = useSearchParams();
   const { timezone } = useTimezone();
@@ -274,6 +276,9 @@ export default function Activity() {
       setItems(l.items || []);
       setTotal(l.total || 0);
       setPages(l.pages || 1);
+      setLoadErr('');
+    } catch (e) {
+      setLoadErr(authErrorText(e, 'The activity log could not be loaded.'));
     } finally {
       setLoading(false);
     }
@@ -302,6 +307,8 @@ export default function Activity() {
           </div>
         </div>
       </div>
+
+      {loadErr && <div className="card alert alert-err">{loadErr}</div>}
 
       <div className="toolbar">
         <select

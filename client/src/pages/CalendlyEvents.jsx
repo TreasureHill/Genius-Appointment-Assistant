@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
+import { useAuth } from '../auth.jsx';
 import SearchableSelect from '../components/SearchableSelect.jsx';
 
 function naturalCmp(a, b) {
@@ -186,6 +188,9 @@ function ResolvedRow({ entry, onUnresolve, onDelete, selected, onToggleSelect })
 }
 
 export default function CalendlyEvents() {
+  // "Sync now" is a Genius Appointments manager action; everyone else gets
+  // the automatic sync (workers/calendlyPoller).
+  const canSync = useAuth().can('appointments', 'manager');
   const [tab, setTab] = useState('unmatched');
   const [rows, setRows] = useState([]);
   const [projects, setProjects] = useState([]);
@@ -194,14 +199,20 @@ export default function CalendlyEvents() {
   const [syncMsg, setSyncMsg] = useState('');
   const [selected, setSelected] = useState(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [loadErr, setLoadErr] = useState('');
 
   async function load() {
     const qs = new URLSearchParams({ status: tab });
     if (q) qs.set('q', q);
-    const [list, projs] = await Promise.all([
-      api.get(`/api/calendly/unmatched?${qs.toString()}`),
-      api.get('/api/projects'),
-    ]);
+    let list;
+    let projs;
+    try {
+      [list, projs] = await Promise.all([api.get(`/api/calendly/unmatched?${qs.toString()}`), api.get('/api/projects')]);
+      setLoadErr('');
+    } catch (e) {
+      setLoadErr(authErrorText(e, 'The Calendly events could not be loaded.'));
+      return;
+    }
     setRows(list);
     // Row set changed — drop any selection so we never act on rows that are no
     // longer visible (different tab, filtered out, or already resolved).
@@ -328,11 +339,14 @@ export default function CalendlyEvents() {
           Search
         </button>
         <div style={{ flex: 1 }} />
-        <button onClick={syncNow} disabled={syncing}>
-          {syncing ? 'Syncing…' : 'Sync Calendly now'}
-        </button>
+        {canSync && (
+          <button onClick={syncNow} disabled={syncing}>
+            {syncing ? 'Syncing…' : 'Sync Calendly now'}
+          </button>
+        )}
       </div>
       {syncMsg && <div className="card">{syncMsg}</div>}
+      {loadErr && <div className="card alert alert-err">{loadErr}</div>}
 
       {selected.size > 0 && (
         <div className="toolbar">

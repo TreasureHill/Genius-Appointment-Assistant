@@ -5,8 +5,13 @@ const MessageLog = require('../models/MessageLog');
 const Outbox = require('../models/Outbox');
 const ImportBatch = require('../models/ImportBatch');
 const CalendlyUnmatch = require('../models/CalendlyUnmatch');
+const { requireAdmin } = require('../middleware/auth');
 
+// System actions, admins only (docs/users-modules-design.md §2): index.js
+// mounts this behind requireAuth + requireAdmin, and the router checks again
+// so it stays admin-only wherever it is mounted.
 const router = express.Router();
+router.use(requireAdmin);
 
 const WIPE_TOKEN = 'WIPE EVERYTHING';
 

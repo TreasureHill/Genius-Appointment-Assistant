@@ -14,6 +14,7 @@ const { contractError, sendError, httpErrorFor } = require('../services/contract
 const { assertCan, ACTION_GUARDS } = require('../services/contracts/status');
 const { logContractEvent } = require('../services/contracts/eventLogger');
 const { resolveScheduleTimezone, DEFAULT_TIMEZONE } = require('../services/sendWindow');
+const { can } = require('../services/access');
 const metrics = require('../services/contracts/metrics');
 const envelopeSync = require('../services/contracts/envelopeSync');
 const agreementPdf = require('../services/contracts/agreementPdf');
@@ -22,6 +23,9 @@ const billing = require('../services/contracts/billing');
 const stripeClient = require('../services/contracts/stripeClient');
 const portalTokens = require('../services/contracts/portalTokens');
 const emails = require('../services/contracts/emails');
+// Alarm Monitoring email goes through Resend only (mailer routes by module);
+// the sentence staff see when it is not configured.
+const RESEND_NOT_CONFIGURED = require('../services/mailer').NOT_CONFIGURED.monitoring;
 const codes = require('../services/contracts/codes');
 const alarmAccount = require('../services/contracts/alarmAccount');
 const contractDocuments = require('../services/contracts/contractDocuments');
@@ -399,7 +403,7 @@ async function detail(id) {
 
 // Map a non-ok email result ({ok:false, skipped|error}) to a thrown error.
 function emailResultError(r) {
-  if (r.skipped === 'smtp_not_configured') return contractError('not_configured', 'No email provider is configured (SMTP or Resend)');
+  if (r.skipped === 'resend_not_configured') return contractError('not_configured', RESEND_NOT_CONFIGURED);
   if (r.skipped === 'not_implemented') return contractError('not_implemented', 'Contract emails are not available yet');
   if (r.skipped === 'no_recipient') return contractError('no_signer_email', 'The primary purchaser has no email address');
   if (r.skipped === 'disabled') return contractError('invalid_state', 'This email is turned off');
@@ -571,8 +575,14 @@ router.post(
       createdBy: who(req),
     }).save(); // E11000 on the one-current-per-lot index → 409 contract_exists
 
+    // "Save to the lot" rewrites the lot's buyers and model, which are Genius
+    // Appointments data (its reminders, texts and calls go to those buyers):
+    // like every lot write but closing, it needs Genius Appointments access
+    // (docs/users-modules-design.md §2). Without it the flag is ignored; the
+    // contract keeps its own purchasers and property either way.
+    const saveToLot = Boolean(body.saveToLot) && can(req.user, 'appointments');
     const lotSet = { alarmContract: contract._id };
-    if (body.saveToLot) {
+    if (saveToLot) {
       lotSet.buyers = purchasersToBuyers(purchasers, lot.buyers || []);
       if (property.model) lotSet.model = property.model;
     }
@@ -582,7 +592,7 @@ router.post(
       type: 'created',
       actor: 'user',
       actorName: who(req),
-      message: `Agreement ${number} prepared (${signingMode.replace('_', ' ')} signing)${body.saveToLot ? '; purchasers saved to the lot' : ''}`,
+      message: `Agreement ${number} prepared (${signingMode.replace('_', ' ')} signing)${saveToLot ? '; purchasers saved to the lot' : ''}`,
       toStatus: 'draft',
     });
 
@@ -1320,14 +1330,14 @@ router.post(
     if (r && r.skipped === 'not_awaiting_payment') throw contractError('invalid_state', 'This contract is not awaiting its first payment');
     if (r && r.skipped === 'package_missing') throw contractError('package_missing', 'Choose a package before sending the payment link');
     if (r && r.skipped) throw contractError('invalid_state', `The payment link could not be sent (${String(r.skipped).replace(/_/g, ' ')})`);
-    // Links are minted even when the email cannot go out (no provider yet, SMTP
-    // down): the staff member can still copy them, so answer 200 with a warning
-    // instead of hiding the links behind a 502.
+    // Links are minted even when the email cannot go out (Resend not set up
+    // yet, or down): the staff member can still copy them, so answer 200 with
+    // a warning instead of hiding the links behind a 502.
     const failed = (r && Array.isArray(r.results) ? r.results : []).filter((x) => x && x.error);
     const warning =
       r && r.sent === 0 && failed.length
         ? /not_configured/.test(failed[0].error)
-          ? 'No email provider is configured (SMTP or Resend): the link was created but not emailed'
+          ? `${RESEND_NOT_CONFIGURED}. The link was created but not emailed.`
           : `The payment link email failed: ${failed[0].error}`
         : failed.length
           ? `${failed.length} of ${r.results.length} emails failed: ${failed[0].error}`
@@ -1434,8 +1444,8 @@ router.post(
     assertCan('resend_invite', c);
     const invite = await portalTokens.inviteContractUsers(c, { actor: 'user', user: who(req), force: true });
     if (!invite.sent && invite.results && invite.results.length && invite.results.every((r) => !r.ok)) {
-      if (invite.results.every((r) => r.error === 'smtp_not_configured')) {
-        throw contractError('not_configured', 'SMTP is not configured, so the invite could not be sent');
+      if (invite.results.every((r) => r.error === 'resend_not_configured')) {
+        throw contractError('not_configured', `${RESEND_NOT_CONFIGURED}. The invite could not be sent.`);
       }
       throw contractError('email_failed', `Invite email failed: ${invite.results.map((r) => `${r.email}: ${r.error || 'failed'}`).join('; ')}`);
     }

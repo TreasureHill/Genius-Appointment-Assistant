@@ -657,6 +657,29 @@ t('already sent → skipped already_sent and no email; force re-sends and refres
     assert.strictEqual(contract.alarm.documents.welcomePacketSentAt.toISOString(), '2026-12-14T15:00:00.000Z');
   });
 });
+t('Resend not configured: the claim is released and the attempt given back, so the cap is kept for real failures; it goes out once Resend is set up', async () => {
+  const rec = makeRec();
+  const contract = sampleContract();
+  const deps = renderDeps(rec, { contract });
+  let configured = false;
+  deps.emails = emailsStub(rec, () => (configured ? { ok: true, messageId: 'm-late' } : { ok: false, skipped: 'resend_not_configured' }));
+  await withDeps(contractDocuments, deps, async () => {
+    for (let i = 0; i < contractDocuments.MAX_WELCOME_PACKET_ATTEMPTS + 2; i += 1) {
+      assert.deepStrictEqual(await contractDocuments.sendWelcomePacket('c1', {}), { ok: false, skipped: 'resend_not_configured', attempts: 0 });
+      assert.strictEqual(contract.alarm.documents.welcomePacketAttempts, 0, `run ${i + 1}: not counted`);
+      assert.strictEqual(contract.alarm.documents.welcomePacketClaimedAt, null, 'claim released');
+      assert.strictEqual(contract.alarm.documents.welcomePacketSentAt, null);
+      assert.strictEqual(contract.alarm.documents.welcomePacketLastError, 'resend_not_configured');
+    }
+    // A staff resend (force) holds no claim and counts nothing either.
+    assert.deepStrictEqual(await contractDocuments.sendWelcomePacket('c1', { force: true }), { ok: false, skipped: 'resend_not_configured' });
+    assert.strictEqual(contract.alarm.documents.welcomePacketAttempts, 0);
+    configured = true;
+    assert.deepStrictEqual(await contractDocuments.sendWelcomePacket('c1', {}), { ok: true, messageId: 'm-late' });
+    assert.strictEqual(contract.alarm.documents.welcomePacketAttempts, 1);
+    assert.ok(contract.alarm.documents.welcomePacketSentAt instanceof Date);
+  });
+});
 t('uses the stored packet when there is one (no re-render)', async () => {
   const rec = makeRec();
   const contract = sampleContract();
@@ -734,13 +757,46 @@ t('welcomePacketRetryFilter: current, billing live, activated in the last 7 days
   assert.deepStrictEqual(f.$or, [{ [`${D}.welcomePacketClaimedAt`]: null }, { [`${D}.welcomePacketClaimedAt`]: { $lt: new Date('2026-12-14T14:50:00Z') } }]);
   assert.strictEqual(w.WELCOME_PACKET_RETRY_WINDOW_MS, 7 * 24 * 60 * 60 * 1000);
 });
+t('a packet held while Resend was not configured follows the same 7-day window (as documented): activated 6 days ago it is retried, 8 days ago it is left for "Send to homeowner"', () => {
+  const w = require('../../workers/contractTailWorker');
+  const now = new Date('2026-12-14T15:00:00Z');
+  const f = w.welcomePacketRetryFilter(now);
+  // Nothing else in the filter could let an older contract through.
+  assert.deepStrictEqual(Object.keys(f).sort(), ['$or', `${D}.welcomePacketAttempts`, `${D}.welcomePacketSentAt`, 'billing.startedAt', 'isCurrent', 'status'].sort());
+  // Just enough of Mongo's matching for this filter.
+  const get = (doc, p) => p.split('.').reduce((o, k) => (o == null ? undefined : o[k]), doc);
+  const cond = (v, c) => {
+    if (c === null) return v == null;
+    if (c instanceof Date || typeof c !== 'object') return v instanceof Date ? v.getTime() === c.getTime() : v === c;
+    return Object.entries(c).every(([op, arg]) => {
+      if (op === '$in') return arg.includes(v);
+      if (op === '$gte') return v != null && v >= arg;
+      if (op === '$lt') return v != null && v < arg;
+      if (op === '$not') return !cond(v, arg);
+      throw new Error(`unsupported ${op}`);
+    });
+  };
+  const matches = (doc) => Object.entries(f).every(([k, c]) => (k === '$or' ? c.some((alt) => Object.entries(alt).every(([k2, c2]) => cond(get(doc, k2), c2))) : cond(get(doc, k), c)));
+  const held = (daysAgo) => ({
+    isCurrent: true,
+    status: 'active',
+    billing: { startedAt: new Date(now.getTime() - daysAgo * 24 * 60 * 60 * 1000) },
+    alarm: { documents: { welcomePacketSentAt: null, welcomePacketClaimedAt: null, welcomePacketAttempts: 0, welcomePacketLastError: 'resend_not_configured' } },
+  });
+  assert.strictEqual(matches(held(6)), true, 'activated 6 days ago: retried');
+  assert.strictEqual(matches(held(8)), false, 'activated 8 days ago: not retried');
+  assert.strictEqual(matches({ ...held(6), status: 'canceled' }), false);
+});
 
 t('runOnce step 3: resends unsent packets of recently activated contracts, honours the Settings switch, logs one alert when the cap is hit', async () => {
   const w = require('../../workers/contractTailWorker');
   const AlarmContract = require('../../models/AlarmContract');
   const Setting = require('../../models/Setting');
   const eventLogger = require('../contracts/eventLogger');
-  const saved = { find: AlarmContract.find, getSingleton: Setting.getSingleton, send: contractDocuments.sendWelcomePacket, log: eventLogger.logContractEvent };
+  const mailer = require('../mailer');
+  const saved = { find: AlarmContract.find, getSingleton: Setting.getSingleton, send: contractDocuments.sendWelcomePacket, log: eventLogger.logContractEvent, isConfiguredFor: mailer.isConfiguredFor };
+  // Resend configured (the worker's email gate is tested on its own below).
+  mailer.isConfiguredFor = (m) => m === 'monitoring' || saved.isConfiguredFor(m);
   const sends = [];
   const events = [];
   const queries = [];
@@ -816,6 +872,38 @@ t('runOnce step 3: resends unsent packets of recently activated contracts, honou
     Setting.getSingleton = saved.getSingleton;
     contractDocuments.sendWelcomePacket = saved.send;
     eventLogger.logContractEvent = saved.log;
+    mailer.isConfiguredFor = saved.isConfiguredFor;
+  }
+});
+t('runOnce without Resend: no welcome email or packet pass at all (nothing claimed, counted or logged); paper tails still run', async () => {
+  const w = require('../../workers/contractTailWorker');
+  const AlarmContract = require('../../models/AlarmContract');
+  const Setting = require('../../models/Setting');
+  const mailer = require('../mailer');
+  const portalTokens = require('../contracts/portalTokens');
+  const saved = { find: AlarmContract.find, getSingleton: Setting.getSingleton, send: contractDocuments.sendWelcomePacket, invite: portalTokens.inviteContractUsers, isConfiguredFor: mailer.isConfiguredFor };
+  const queries = [];
+  const calls = [];
+  AlarmContract.find = (filter) => {
+    queries.push(filter);
+    return { select: () => ({ limit: () => ({ lean: async () => [] }) }) };
+  };
+  Setting.getSingleton = async () => ({ alarm: {} });
+  contractDocuments.sendWelcomePacket = async (id) => calls.push(['packet', id]);
+  portalTokens.inviteContractUsers = async (c) => calls.push(['invite', c._id]);
+  mailer.isConfiguredFor = (m) => (m === 'monitoring' ? false : saved.isConfiguredFor(m));
+  try {
+    const s = await w.runOnce({ now: new Date('2026-12-14T15:00:00Z') });
+    assert.deepStrictEqual(s, { invited: 0, inviteFailed: 0, tailsRetried: 0, packetsSent: 0, packetsFailed: 0, failed: 0, emailSkipped: 'resend_not_configured' });
+    assert.strictEqual(calls.length, 0);
+    assert.strictEqual(queries.length, 1, 'only the paper-tail query (step 2)');
+    assert.deepStrictEqual(queries[0]['envelope.completionDoneAt'], null);
+  } finally {
+    AlarmContract.find = saved.find;
+    Setting.getSingleton = saved.getSingleton;
+    contractDocuments.sendWelcomePacket = saved.send;
+    portalTokens.inviteContractUsers = saved.invite;
+    mailer.isConfiguredFor = saved.isConfiguredFor;
   }
 });
 

@@ -1,11 +1,37 @@
-// Settings API (admin, behind requireAuth): owner, sending schedule, provider
-// health checks, Aria, and the alarm monitoring group — reminders, branding
-// (+ logo upload), configurable packages / tax (+ Stripe sync) and the email
-// provider switch. Every validation failure answers
-// { error, message, field?, problems? } with a 4xx; service errors go through
-// sendError (services/contracts/errors). Secrets from .env are reported as
-// booleans only, never echoed. Pure validators (validateAlarmInput) are
-// exported for tests, like routes/contracts.js exports cleanPurchasers.
+// Settings API, behind requireAuth, split by module
+// (docs/users-modules-design.md §2, §4.4):
+//   Genius Appointments  owner, sending schedule + controls, email importance
+//                        and sender name, SMTP / Twilio / Calendly tests, Aria
+//   Alarm Monitoring     the alarm group — reminders and their email hours,
+//                        branding (+ logo upload), configurable packages / tax
+//                        (+ Stripe sync) — and the Resend / Stripe / DocuSign
+//                        tests
+// Every validation failure answers { error, message, field?, problems? } with
+// a 4xx; service errors go through sendError (services/contracts/errors).
+// Secrets from .env are reported as booleans only, never echoed. Pure
+// validators (validateAlarmInput) are exported for tests, like
+// routes/contracts.js exports cleanPurchasers.
+//
+// Access (invariants, tested in contractSettingsModules.test.js):
+//  - GET / is open to every signed-in user and filtered by module access
+//    (staff or manager): appointments sections only with Genius Appointments
+//    access, monitoring sections (alarm, stripe, docusign, resend) only with
+//    Alarm Monitoring access. The schedule timezone is always there (the
+//    client formats every date with it). `email` carries one entry per
+//    visible module: { provider, configured, from, fromName, health }.
+//  - every other endpoint is a module manager's (MANAGER_PATHS, mounted with
+//    router.use before the routes so an unauthorised upload is refused before
+//    it is read), through middleware/auth.requireModule.
+//  - access comes from services/access.accessFor(req.user). Only while that
+//    module is not installed is every caller treated as an admin (the whole
+//    API was admin-only before modules existed); a module that is there but
+//    fails to load is an error, never "everyone is an admin".
+//  - email routing is fixed per module (services/mailer.js): the SMTP test
+//    sends through SMTP only, the Resend test through Resend only. The old
+//    provider switch (PATCH /email-provider) is gone. The monitoring sections
+//    never carry Genius Appointments data: the Resend sender is RESEND_FROM
+//    only (never SMTP_FROM, see services/resend.js), and alarm.alertEmail
+//    names the owner-email fallback for alerts but shows that address masked.
 //
 // Guards worth knowing: the account numbering (prefix / digits / counter) is
 // locked once a number has been assigned; a package list is refused when the
@@ -23,7 +49,7 @@ const ariaCall = require('../services/ariaCall');
 const elevenlabs = require('../services/elevenlabs');
 const Lot = require('../models/Lot');
 const env = require('../config/env');
-const { isValidTimezone, resolveScheduleTimezone } = require('../services/sendWindow');
+const { isValidTimezone, resolveScheduleTimezone, parseHM } = require('../services/sendWindow');
 const { replanPendingOutbox, scheduleStatus } = require('../services/outboxPlanner');
 const { buildFrom, formatFrom } = require('../services/emailFormat');
 const stripeClient = require('../services/contracts/stripeClient');
@@ -31,6 +57,8 @@ const { verifyDocusign, connectWebhookUrl } = require('../services/contracts/doc
 const pricing = require('../services/contracts/pricing');
 const branding = require('../services/contracts/branding');
 const { sendError } = require('../services/contracts/errors');
+const { adminAlertRecipient } = require('../services/contracts/emails');
+const { maskEmail } = require('../services/contracts/portalTokens');
 
 const router = express.Router();
 
@@ -59,17 +87,112 @@ function validationResponse(res, problems) {
 // Resend / SMTP error text shown in Settings: never a key.
 const scrubSecrets = (m) => String(m || '').replace(/\b(re|sk|rk|whsec)_[A-Za-z0-9_*-]+/g, '[redacted]');
 
-router.get('/', async (req, res) => {
-  const s = await Setting.getSingleton();
-  const sched = (s.schedule && s.schedule.toObject ? s.schedule.toObject() : s.schedule) || {};
-  const timezone = resolveScheduleTimezone(s);
-  res.json({
+// ---- Who may see / change what ---------------------------------------------------
+
+// Everything, on both modules: what a caller gets while services/access is
+// not installed yet (see the header).
+const FULL_ACCESS = Object.freeze({ admin: true, modules: Object.freeze({ appointments: 'manager', monitoring: 'manager' }) });
+const SEES = ['staff', 'manager'];
+
+// True only for "this very module is not there" — not for a module that is
+// there and fails on one of its own requires.
+function isMissingModule(err, request) {
+  if (!err || err.code !== 'MODULE_NOT_FOUND') return false;
+  return String(err.message || '').split('\n')[0].includes(`'${request}'`);
+}
+
+const passThrough = (req, res, next) => next();
+let warnedNoGuard = false;
+
+/**
+ * The caller's module access: services/access.accessFor(user) (§4.1), or
+ * FULL_ACCESS while that module is not installed.
+ * @returns {{admin: boolean, modules: {appointments: string, monitoring: string}}}
+ */
+function accessFor(user) {
+  let access;
+  try {
+    access = require('../services/access');
+  } catch (err) {
+    if (isMissingModule(err, '../services/access')) return FULL_ACCESS;
+    throw err;
+  }
+  return access.accessFor(user);
+}
+
+/**
+ * middleware/auth.requireModule(module, level) (§4.2), looked up when a
+ * request comes in so this router loads whatever order the modules land in.
+ * A build without it lets the request through (one warning): the router is
+ * behind requireAuth either way.
+ */
+function requireModule(module, level) {
+  const auth = require('../middleware/auth');
+  if (typeof auth.requireModule === 'function') return auth.requireModule(module, level);
+  if (!warnedNoGuard) {
+    warnedNoGuard = true;
+    console.warn('[settings] middleware/auth.requireModule is missing: settings changes are guarded by requireAuth only');
+  }
+  return passThrough;
+}
+
+/** Can this access see a module (staff or manager)? */
+const canSee = (access, module) => SEES.includes(access && access.modules && access.modules[module]);
+
+// Collaborators replaceable in tests.
+const deps = { signableKeys, accessFor, requireModule };
+
+// A module manager's guard (deps.requireModule resolved per request).
+const managerOf = (module) => (req, res, next) => deps.requireModule(module, 'manager')(req, res, next);
+
+// §2: write / test endpoints per module, as path prefixes ('/alarm' covers
+// /alarm/brand, /alarm/packages/sync-stripe …; '/aria' every Aria endpoint,
+// reads included). Mounted before any route.
+const MANAGER_PATHS = Object.freeze({
+  appointments: Object.freeze([
+    '/email-importance',
+    '/email-from',
+    '/owner',
+    '/schedule',
+    '/pause',
+    '/reminders/pause',
+    '/test/smtp',
+    '/test/twilio',
+    '/test/calendly',
+    '/calendly/sync',
+    '/aria',
+  ]),
+  monitoring: Object.freeze(['/alarm', '/test/resend', '/test/stripe', '/test/docusign']),
+});
+for (const [module, paths] of Object.entries(MANAGER_PATHS)) router.use([...paths], managerOf(module));
+
+// ---- GET / --------------------------------------------------------------------------
+
+// The email block (§4.4): one entry per module the caller can see.
+const EMAIL_FIELDS = ['provider', 'configured', 'from', 'fromName', 'health'];
+function emailView(s, { appointments = false, monitoring = false } = {}) {
+  const pick = (status) => Object.fromEntries(EMAIL_FIELDS.map((k) => [k, status[k]]));
+  const out = {};
+  if (appointments) out.appointments = pick(mailer.statusFor('appointments', s));
+  if (monitoring) out.monitoring = pick(mailer.statusFor('monitoring', s));
+  return out;
+}
+
+// Alarm Monitoring's Resend card: configured, sender and the last check.
+function resendInfo(s) {
+  const status = mailer.statusFor('monitoring', s);
+  const fromDisplay = formatFrom(mailer.fromFor('monitoring', s));
+  return { configured: status.configured, from: status.from, fromName: status.fromName, fromDisplay, health: status.health };
+}
+
+async function appointmentsSections(s, sched, timezone, timezoneSource) {
+  return {
     owner: s.owner || {},
     schedule: {
       // The zone send windows are written in. `timezoneSource` says whether it
       // was set explicitly or is still inherited (Aria's zone / Eastern).
       timezone,
-      timezoneSource: isValidTimezone(sched.timezone) ? 'schedule' : isValidTimezone(s.aria?.timezone) ? 'aria' : 'default',
+      timezoneSource,
       window: await scheduleStatus(s),
       emailPerLot: sched.emailPerLot !== false,
       reminderIntervalDays: sched.reminderIntervalDays ?? env.defaults.reminderDays,
@@ -79,6 +202,7 @@ router.get('/', async (req, res) => {
       defaultEmailTemplate: sched.defaultEmailTemplate || null,
       defaultSmsTemplate: sched.defaultSmsTemplate || null,
     },
+    // Every Genius Appointments email goes out through this SMTP mailbox.
     smtp: {
       configured: env.smtp.configured,
       from: env.smtp.from,
@@ -88,10 +212,6 @@ router.get('/', async (req, res) => {
       fromName: s.emailFromName || '',
       fromDisplay: formatFrom(buildFrom(env.smtp.from, s.emailFromName)),
     },
-    // Which provider carries outgoing email (Settings → Email provider) and
-    // Resend's own status. Keys are .env-only; only booleans are reported.
-    email: emailInfo(s),
-    resend: resendInfo(s),
     twilio: { configured: env.twilio.configured, from: env.twilio.from, health: s.twilioHealth },
     calendly: { configured: env.calendly.configured, health: s.calendlyHealth, lastSync: s.lastCalendlySync },
     aria: {
@@ -112,8 +232,19 @@ router.get('/', async (req, res) => {
       // Names the first message / prompt can use as {{placeholder}}.
       placeholders: elevenlabs.placeholderNames(),
     },
-    // Alarm monitoring billing + signing. Keys / secrets are .env-only and
-    // reported as booleans; ids that aren't secret (account id, mode) are shown.
+    senderPaused: s.senderPaused,
+    remindersPaused: !!s.remindersPaused,
+    emailHighImportance: !!s.emailHighImportance,
+    defaults: env.defaults,
+  };
+}
+
+async function monitoringSections(s) {
+  return {
+    // Every Alarm Monitoring email goes out through Resend. Keys / secrets
+    // are .env-only and reported as booleans; ids that aren't secret
+    // (account id, mode) are shown.
+    resend: resendInfo(s),
     stripe: {
       configured: env.stripe.configured,
       billable: env.stripe.billable,
@@ -145,12 +276,38 @@ router.get('/', async (req, res) => {
       health: s.docusignHealth,
     },
     alarm: await alarmViewWithLogo(s),
-    senderPaused: s.senderPaused,
-    remindersPaused: !!s.remindersPaused,
-    emailHighImportance: !!s.emailHighImportance,
-    defaults: env.defaults,
-  });
+  };
+}
+
+/**
+ * GET /api/settings for one caller (see the header). Sections the caller
+ * cannot see are not computed at all.
+ * @param {object} s Setting doc
+ * @param {{modules: {appointments?: string, monitoring?: string}}} access accessFor(req.user)
+ */
+async function settingsView(s, access) {
+  const appointments = canSee(access, 'appointments');
+  const monitoring = canSee(access, 'monitoring');
+  const sched = plain(s.schedule) || {};
+  const timezone = resolveScheduleTimezone(s);
+  const timezoneSource = isValidTimezone(sched.timezone) ? 'schedule' : isValidTimezone(s.aria?.timezone) ? 'aria' : 'default';
+  return {
+    timezone,
+    // Without Genius Appointments access only the zone (timezone.jsx reads schedule.timezone).
+    schedule: { timezone, timezoneSource },
+    ...(appointments ? await appointmentsSections(s, sched, timezone, timezoneSource) : {}),
+    ...(monitoring ? await monitoringSections(s) : {}),
+    email: emailView(s, { appointments, monitoring }),
+  };
+}
+
+router.get('/', async (req, res) => {
+  const access = deps.accessFor(req.user);
+  const s = await Setting.getSingleton();
+  res.json(await settingsView(s, access));
 });
+
+// ---- Genius Appointments ------------------------------------------------------------
 
 router.post('/email-importance', async (req, res) => {
   const { enabled } = req.body || {};
@@ -246,137 +403,43 @@ router.post('/reminders/pause', async (req, res) => {
   res.json({ remindersPaused: s.remindersPaused });
 });
 
-// ---- Email provider (SMTP / Resend) -----------------------------------------
+// ---- Alarm Monitoring email (Resend only) ----------------------------------------
 
-const EMAIL_PROVIDERS = ['auto', 'smtp', 'resend'];
+const RESEND_TEST_TEXT = 'This is a test from Alarm Monitoring (Genius Appointment Assistant), sent through Resend.';
 
-// Which provider is selected, which one actually carries mail, and whether it
-// is configured. mailer.providerInfo() decides when present (S3); until then
-// the same rule is applied here: 'auto' = Resend when its key is set, else SMTP.
-function emailInfo(s) {
-  const setting = plain(s && s.email) || {};
-  const provider = EMAIL_PROVIDERS.includes(setting.provider) ? setting.provider : 'auto';
-  let info = null;
-  if (typeof mailer.providerInfo === 'function') {
-    try {
-      info = mailer.providerInfo(s);
-    } catch (err) {
-      console.warn('[settings] mailer.providerInfo failed:', err.message);
-    }
-  }
-  if (!info || !info.provider) {
-    const effective = provider === 'resend' || (provider === 'auto' && env.resend.configured) ? 'resend' : 'smtp';
-    info = {
-      provider: effective,
-      configured: effective === 'resend' ? env.resend.configured : env.smtp.configured,
-      from: effective === 'resend' ? env.resend.from : env.smtp.from,
-    };
-  }
-  return {
-    provider,
-    effectiveProvider: info.provider,
-    configured: Boolean(info.configured),
-    from: info.from || '',
-    options: EMAIL_PROVIDERS,
-    smtpConfigured: env.smtp.configured,
-    resendConfigured: env.resend.configured,
-  };
-}
-
-function resendInfo(s) {
-  return { configured: env.resend.configured, from: env.resend.from, health: (s && s.resendHealth) || null };
-}
-
-router.patch('/email-provider', handle(async (req, res) => {
-  const provider = str((req.body || {}).provider, 20).toLowerCase();
-  if (!EMAIL_PROVIDERS.includes(provider)) {
-    return validationResponse(res, [{ field: 'provider', message: 'Provider must be auto, smtp or resend.' }]);
-  }
-  if (provider === 'resend' && !env.resend.configured) {
-    return validationResponse(res, [{ field: 'provider', message: 'Resend is not configured: set RESEND_API_KEY and RESEND_FROM in .env and restart, or choose Auto.' }]);
-  }
-  if (provider === 'smtp' && !env.smtp.configured) {
-    return validationResponse(res, [{ field: 'provider', message: 'SMTP is not configured: set SMTP_HOST and SMTP_FROM in .env and restart, or choose Auto.' }]);
-  }
-  const s = await Setting.getSingleton();
-  s.email = s.email || {};
-  s.email.provider = provider;
-  await s.save();
-  console.log(`[settings] email provider set to ${provider} by ${who(req) || 'admin'}`);
-  res.json({ email: emailInfo(s), resend: resendInfo(s) });
-}));
-
-// Resend's own check (services/resend.verifyResend, S3). Falls back to
-// mailer.verifyEmailProvider() when that module is missing — but only trusts
-// it when Resend is the provider it verified.
-async function verifyResendProvider() {
-  try {
-    const resend = require('../services/resend');
-    if (typeof resend.verifyResend === 'function') {
-      const r = await resend.verifyResend();
-      return { ok: Boolean(r && r.ok), message: scrubSecrets((r && r.message) || (r && r.ok ? 'Resend OK' : 'Resend check failed')) };
-    }
-  } catch (err) {
-    if (!/Cannot find module '.*services\/resend'/.test(err.message || '')) return { ok: false, message: scrubSecrets(err.message) };
-  }
-  if (typeof mailer.verifyEmailProvider === 'function') {
-    try {
-      const r = await mailer.verifyEmailProvider();
-      if (r && r.provider && r.provider !== 'resend') {
-        return { ok: false, message: `Resend is not the active email provider (currently ${r.provider}); choose Resend or Auto first.` };
-      }
-      return { ok: Boolean(r && r.ok), message: scrubSecrets((r && r.message) || '') };
-    } catch (err) {
-      return { ok: false, message: scrubSecrets(err.message) };
-    }
-  }
-  return { ok: false, message: 'Resend support is not installed on this server yet.' };
-}
-
-// Send the test email through Resend itself when the module is there, else
-// through the mailer (which routes by the selected provider).
-async function sendResendTest(to, s) {
-  const subject = 'Test email (Resend)';
-  const html = '<p>This is a test from the Genius Appointment Assistant, sent through Resend.</p>';
-  const text = 'This is a test from the Genius Appointment Assistant, sent through Resend.';
-  try {
-    const resend = require('../services/resend');
-    if (typeof resend.sendViaResend === 'function') {
-      const r = await resend.sendViaResend({ from: formatFrom(buildFrom(env.resend.from, s.emailFromName)), to, subject, html, text });
-      return { messageId: (r && r.messageId) || '', via: 'resend' };
-    }
-  } catch (err) {
-    if (!/Cannot find module '.*services\/resend'/.test(err.message || '')) throw err;
-  }
-  const r = await mailer.sendEmail({ to, subject, html, text });
-  return { messageId: (r && r.messageId) || '', via: emailInfo(s).effectiveProvider };
-}
-
+// Resend's own check, plus an optional test email through Resend itself
+// (never SMTP). The result is kept on Setting.resendHealth.
 router.post('/test/resend', handle(async (req, res) => {
   const to = str((req.body || {}).to, 254).toLowerCase();
   if (to && !EMAIL_RE.test(to)) return validationResponse(res, [{ field: 'to', message: `"${to}" is not a valid email.` }]);
+  const verify = await mailer.verifyFor('monitoring'); // never throws
+  const message = scrubSecrets(verify.message);
   const s = await Setting.getSingleton();
-  const verify = env.resend.configured
-    ? await verifyResendProvider()
-    : { ok: false, message: 'Resend is not configured: set RESEND_API_KEY and RESEND_FROM in .env and restart.' };
-  s.resendHealth = { ok: verify.ok, checkedAt: new Date(), message: verify.message };
+  s.resendHealth = { ok: verify.ok, checkedAt: new Date(), message };
   await s.save();
   // not_configured is a 503 everywhere (errors.js, sync-stripe); a failed check of a configured provider is a 400.
   if (!verify.ok) {
-    return res.status(env.resend.configured ? 400 : 503).json({ ...verify, error: env.resend.configured ? 'provider_check_failed' : 'not_configured' });
+    const configured = mailer.isConfiguredFor('monitoring');
+    return res.status(configured ? 400 : 503).json({ ok: false, message, provider: 'resend', error: configured ? 'provider_check_failed' : 'not_configured' });
   }
   if (to) {
     try {
-      const { messageId, via } = await sendResendTest(to, s);
-      return res.json({ ok: true, message: verify.message, messageId, via });
+      const r = await mailer.sendEmail({
+        module: 'monitoring',
+        to,
+        subject: 'Test email (Alarm Monitoring, Resend)',
+        html: `<p>${RESEND_TEST_TEXT}</p>`,
+        text: RESEND_TEST_TEXT,
+      });
+      return res.json({ ok: true, message, provider: 'resend', via: 'resend', messageId: (r && r.messageId) || '' });
     } catch (err) {
-      return res.status(400).json({ ok: false, error: 'email_failed', message: scrubSecrets(err.message) });
+      return res.status(400).json({ ok: false, provider: 'resend', error: 'email_failed', message: scrubSecrets(err.message) });
     }
   }
-  res.json(verify);
+  res.json({ ok: true, message, provider: 'resend' });
 }));
 
-// ---- Alarm monitoring -------------------------------------------------------
+// ---- Alarm Monitoring (everything under /alarm is a monitoring manager's) ---------
 
 const SIGNING_MODES = ['remote', 'in_person', 'paper'];
 // Mirrors the Setting.alarm.install schema defaults.
@@ -428,9 +491,6 @@ const fitsDigits = (seq, digits) => Number(seq) + 1 < 10 ** Number(digits);
 const reminderDaysView = (days) =>
   Array.isArray(days) ? [...new Set(days.map(Number).filter((n) => Number.isInteger(n) && n >= REMINDER_DAYS_MIN))].sort((a, b) => a - b) : [1, 3, 7];
 
-// Collaborators replaceable in tests.
-const deps = { signableKeys };
-
 /**
  * Which package keys the agreement's signing form can offer today, or null
  * for "any configured key". The DocuSign radio group and the PDF anchors come
@@ -463,12 +523,92 @@ function signingInfo(packages = pricing.getPackages()) {
   return { customPackages: keys == null, signableKeys: keys || [], problems: pricing.packageSigningProblems(packages, keys) };
 }
 
+// Alarm Monitoring email hours (alarm.sendWindows, see models/Setting.js): a
+// PATCH may send any days and any of their fields; they are merged over the
+// stored hours and the whole week is checked. 24-hour 'HH:MM', 00:00–23:59.
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const dayLabel = (day) => day.charAt(0).toUpperCase() + day.slice(1);
+const timeProblem = (day, field) => ({ field: `sendWindows.${day}.${field}`, message: `${dayLabel(day)} ${field} must be a 24-hour time from 00:00 to 23:59 (HH:MM)` });
+
+/**
+ * Clean + validate the email hours of a PATCH /settings/alarm body and merge
+ * them over `stored` (pure). Problems in the validateAlarmInput format: an
+ * unknown day → 'sendWindows'; a day that is not an object →
+ * 'sendWindows.<day>'; `enabled` not a boolean → 'sendWindows.<day>.enabled';
+ * a start / end that is not 'HH:MM' → 'sendWindows.<day>.start' / '.end'.
+ * Only a well-formed input is merged and then checked as a week, sent and
+ * stored days alike: an enabled day whose start / end is not 'HH:MM' (stored
+ * before this check, e.g. a blank time copied from the appointment send
+ * windows) → 'sendWindows.<day>.start' / '.end' with the same message as a
+ * time sent; an enabled day whose start is not before its end →
+ * 'sendWindows.<day>.end' ('End must be after start'); no day enabled →
+ * 'sendWindows'.
+ * @param {*} input body.sendWindows
+ * @param {*} stored the stored alarm.sendWindows (missing days / fields = the defaults)
+ * @returns {{ value: object|null, problems: Array<{field: string, message: string}> }}
+ *   value = all seven days after the merge, null when there are problems
+ */
+function sendWindowsInput(input, stored) {
+  const problems = [];
+  const sw = plain(input);
+  if (!sw || typeof sw !== 'object' || Array.isArray(sw)) {
+    return { value: null, problems: [{ field: 'sendWindows', message: 'Send the email hours as an object of days (monday to sunday)' }] };
+  }
+  const merged = Setting.fullSendWindows(stored);
+  for (const [day, raw] of Object.entries(sw)) {
+    if (!Setting.SEND_WINDOW_DAYS.includes(day)) {
+      problems.push({ field: 'sendWindows', message: `"${day}" is not a day of the week (monday to sunday)` });
+      continue;
+    }
+    if (raw === undefined) continue;
+    const w = plain(raw);
+    if (!w || typeof w !== 'object' || Array.isArray(w)) {
+      problems.push({ field: `sendWindows.${day}`, message: `${dayLabel(day)} must be an object with enabled, start and end` });
+      continue;
+    }
+    if (w.enabled !== undefined) {
+      if (typeof w.enabled !== 'boolean') problems.push({ field: `sendWindows.${day}.enabled`, message: `${dayLabel(day)} on / off must be true or false` });
+      else merged[day].enabled = w.enabled;
+    }
+    for (const field of ['start', 'end']) {
+      if (w[field] === undefined) continue;
+      if (typeof w[field] !== 'string' || !HHMM_RE.test(w[field])) {
+        problems.push(timeProblem(day, field));
+      } else {
+        merged[day][field] = w[field];
+      }
+    }
+  }
+  if (problems.length) return { value: null, problems };
+  // The week as it would be stored. An enabled day needs two valid times,
+  // whether they were sent or stored: the worker would treat an enabled day
+  // whose time does not parse as open all day (sendWindow.isWithinSendWindow).
+  // A day that stays off may keep any times; they are checked when it is
+  // switched on.
+  for (const day of Setting.SEND_WINDOW_DAYS) {
+    const w = merged[day]; // fullSendWindows: start / end are strings
+    if (!w.enabled) continue;
+    const bad = ['start', 'end'].filter((field) => !HHMM_RE.test(w[field]));
+    for (const field of bad) problems.push(timeProblem(day, field));
+    if (!bad.length && parseHM(w.start) >= parseHM(w.end)) problems.push({ field: `sendWindows.${day}.end`, message: 'End must be after start' });
+  }
+  if (!Setting.SEND_WINDOW_DAYS.some((day) => merged[day].enabled)) {
+    problems.push({ field: 'sendWindows', message: 'Turn on at least one day for Alarm Monitoring emails' });
+  }
+  return problems.length ? { value: null, problems } : { value: merged, problems };
+}
+
 /**
  * Clean + validate a PATCH /settings/alarm body (pure). Unknown fields are
- * ignored; `patch` holds only the fields present and valid.
+ * ignored; `patch` holds only the fields present and valid. The email hours
+ * (`sendWindows`, sendWindowsInput) are merged over `opts.sendWindows`, the
+ * stored hours (the defaults when absent): `patch.sendWindows` is the whole
+ * week to store.
+ * @param {object} body
+ * @param {{sendWindows?: object}} [opts]
  * @returns {{ patch: object, problems: Array<{field: string, message: string}> }}
  */
-function validateAlarmInput(body) {
+function validateAlarmInput(body, { sendWindows: storedSendWindows } = {}) {
   const problems = [];
   const patch = {};
   const b = plain(body);
@@ -551,6 +691,11 @@ function validateAlarmInput(body) {
       if (Object.keys(out).length) patch.install = out;
     }
   }
+  if (b.sendWindows != null) {
+    const hours = sendWindowsInput(b.sendWindows, storedSendWindows);
+    if (hours.problems.length) problems.push(...hours.problems);
+    else patch.sendWindows = hours.value;
+  }
   if (patch.accountSeq != null && patch.accountDigits != null && !fitsDigits(patch.accountSeq, patch.accountDigits)) {
     problems.push({ field: 'accountDigits', message: `The next account number (${patch.accountSeq + 1}) does not fit in ${patch.accountDigits} digits.` });
     delete patch.accountDigits;
@@ -584,6 +729,20 @@ function packageRows() {
   });
 }
 
+/**
+ * Where Alarm Monitoring's internal alerts go (emails.adminAlertRecipient):
+ * the contracts inbox, else the business owner's email from the Genius
+ * Appointments settings. That fallback belongs to the other module, which
+ * monitoring users cannot open: it is named and shown masked ("g***@x.com"),
+ * enough to recognise the mailbox and to know that setting contractsCcEmail
+ * takes the alerts back into this module, without handing the address over.
+ * @returns {{source: 'contracts_inbox'|'owner'|'none', address: string}}
+ */
+function alertEmailView(s) {
+  const r = adminAlertRecipient(s);
+  return { source: r.source, address: r.source === 'owner' ? maskEmail(r.address) : r.address };
+}
+
 // The editable alarm settings + branding + the configured price table.
 // `logoVersion` (sha prefix of the uploaded logo) busts the browser cache.
 function alarmView(s, { logoVersion = '' } = {}) {
@@ -602,6 +761,8 @@ function alarmView(s, { logoVersion = '' } = {}) {
     autoSendInvoices: a.autoSendInvoices !== false,
     sendFailedPaymentEmails: a.sendFailedPaymentEmails !== false,
     contractsCcEmail: a.contractsCcEmail || '',
+    // Read-only: where internal alerts go right now (alertEmailView).
+    alertEmail: alertEmailView(s),
     defaultSigningMode: a.defaultSigningMode || 'remote',
     termsVersion: a.termsVersion || '',
     lastDocusignPollAt: a.lastDocusignPollAt || null,
@@ -614,6 +775,9 @@ function alarmView(s, { logoVersion = '' } = {}) {
     paymentSetupNudgeDays: a.paymentSetupNudgeDays ?? 3,
     paymentSetupNudgeRepeatDays: a.paymentSetupNudgeRepeatDays ?? 4,
     maxPaymentSetupNudges: a.maxPaymentSetupNudges ?? 3,
+    // The email hours of the scheduled payment emails (payment reminder
+    // worker): seven days, a missing day or field shown with its default.
+    sendWindows: Setting.fullSendWindows(a.sendWindows),
     payLinkOnSign: a.payLinkOnSign !== false,
     payLinkTtlDays: a.payLinkTtlDays ?? 14,
     sendWelcomePacketOnActivation: a.sendWelcomePacketOnActivation !== false,
@@ -684,9 +848,10 @@ async function accountNumbersAssigned() {
 }
 
 router.patch('/alarm', handle(async (req, res) => {
-  const { patch, problems } = validateAlarmInput(req.body || {});
-  if (problems.length) return validationResponse(res, problems);
   const s = await Setting.getSingleton();
+  // Email hours sent for some days / fields are merged over the stored ones.
+  const { patch, problems } = validateAlarmInput(req.body || {}, { sendWindows: s.alarm && s.alarm.sendWindows });
+  if (problems.length) return validationResponse(res, problems);
   s.alarm = s.alarm || {};
   // Prefix, digits and counter are frozen once the first number exists:
   // AK84501 followed by AP0084502 would break the sequence the monitoring
@@ -924,7 +1089,8 @@ router.post('/alarm/packages/sync-stripe', handle(async (req, res) => {
   });
 }));
 
-// ---- Provider health checks -------------------------------------------------------
+// ---- Provider health checks (Stripe, DocuSign: Alarm Monitoring; SMTP, Twilio,
+// Calendly: Genius Appointments; guarded by MANAGER_PATHS above) -------------------
 
 router.post('/test/stripe', async (req, res) => {
   const verify = await stripeClient.verifyStripe(); // never throws, never echoes the key
@@ -942,9 +1108,11 @@ router.post('/test/docusign', async (req, res) => {
   res.json(verify);
 });
 
+// Genius Appointments' SMTP check, plus an optional test email through SMTP
+// itself (never Resend). The result is kept on Setting.smtpHealth.
 router.post('/test/smtp', async (req, res) => {
   const { to } = req.body || {};
-  const verify = await mailer.verifySmtp();
+  const verify = await mailer.verifyFor('appointments'); // never throws
   const s = await Setting.getSingleton();
   s.smtpHealth = { ok: verify.ok, checkedAt: new Date(), message: verify.message };
   await s.save();
@@ -952,6 +1120,7 @@ router.post('/test/smtp', async (req, res) => {
   if (to) {
     try {
       const { messageId } = await mailer.sendEmail({
+        module: 'appointments',
         to,
         subject: 'Genius test email',
         html: '<p>This is a test from the Genius Appointment Assistant.</p>',
@@ -1106,8 +1275,13 @@ router.post('/aria/availability-preview', async (req, res) => {
 module.exports = router;
 // Pure helpers for tests (contractBranding.test.js), like routes/contracts.js.
 module.exports.validateAlarmInput = validateAlarmInput;
+module.exports.sendWindowsInput = sendWindowsInput;
 module.exports.alarmView = alarmView;
-module.exports.emailInfo = emailInfo;
+module.exports.emailView = emailView;
+module.exports.settingsView = settingsView;
+module.exports.MANAGER_PATHS = MANAGER_PATHS;
+module.exports.FULL_ACCESS = FULL_ACCESS;
+module.exports.isMissingModule = isMissingModule;
 module.exports.sniffImage = sniffImage;
 module.exports.svgProblems = svgProblems;
 module.exports.packageRows = packageRows;

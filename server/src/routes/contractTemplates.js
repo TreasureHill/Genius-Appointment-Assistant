@@ -5,6 +5,7 @@ const templates = require('../services/contracts/templates');
 const templateDefaults = require('../services/contracts/templateDefaults');
 const emails = require('../services/contracts/emails');
 const agreementPdf = require('../services/contracts/agreementPdf');
+const { requireModule } = require('../middleware/auth');
 
 // Admin API for the document + email templates (design §4.7), mounted at
 // /api/contracts/templates AFTER the requireAuth wall and BEFORE
@@ -33,6 +34,13 @@ const agreementPdf = require('../services/contracts/agreementPdf');
 // does not compile or render answers 400 template_invalid with the Handlebars
 // message. Dormant-safe: without a database the defaults are served and
 // contractId lookups answer 503 not_configured instead of hanging.
+//
+// Access (docs/users-modules-design.md §2): reading templates and rendering
+// previews is daily monitoring work (staff); saving, resetting and test sends
+// are a monitoring manager's. index.js mounts the monitoring-staff guard and
+// router.requireTemplateEditor IN FRONT of this router — the router itself
+// stays mountable on its own (the tests mount it bare). Test sends go out
+// through Resend only: no Resend → 503 not_configured.
 
 const router = express.Router();
 
@@ -41,6 +49,11 @@ const dbReady = () => Boolean(mongoose.connection && mongoose.connection.readySt
 const { DEFAULTS, isTemplateKey, emailKindOf, defaultTemplate } = templateDefaults;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_TEST_RECIPIENTS = 3;
+// sendContractEmail's "no route" answers: resend_not_configured (Alarm
+// Monitoring mail is Resend only), smtp_not_configured (its older name).
+const NOT_CONFIGURED_SKIPS = new Set(['resend_not_configured', 'smtp_not_configured']);
+// One sentence for every route (services/mailer.js NOT_CONFIGURED).
+const RESEND_NOT_CONFIGURED = require('../services/mailer').NOT_CONFIGURED.monitoring;
 
 const who = (req) => (req.user && req.user.username) || '';
 
@@ -279,12 +292,37 @@ router.post(
       actorName: who(req),
     });
     if (!r.ok) {
-      if (r.skipped === 'smtp_not_configured') throw contractError('not_configured', 'Email is not configured (SMTP / Resend)');
+      if (NOT_CONFIGURED_SKIPS.has(r.skipped)) throw contractError('not_configured', RESEND_NOT_CONFIGURED);
       if (r.skipped) throw contractError('invalid_state', `Email skipped: ${r.skipped}`);
       throw contractError('email_failed', r.error || 'Send failed');
     }
     res.json({ ok: true, to: list, messageId: r.messageId || '', sample: !real, test: true, attachments: (attachments || []).map((a) => a.filename) });
   })
 );
+
+// ---------------------------------------------------------------------------
+// Access guard (see the header): mounted by index.js in front of the router.
+
+// POST /:key/preview, as the router would match it (case-insensitive, an
+// optional trailing slash).
+const PREVIEW_PATH = /^\/[^/]+\/preview\/?$/i;
+
+/** Is this a staff-level request (read or preview)? Pure. */
+function isStaffTemplateRequest(method, path) {
+  if (method === 'GET' || method === 'HEAD') return true;
+  return method === 'POST' && PREVIEW_PATH.test(String(path || ''));
+}
+
+const requireMonitoringManager = requireModule('monitoring', 'manager');
+
+// Staff requests pass; every other one (PUT, reset, test sends) needs a
+// monitoring manager.
+function requireTemplateEditor(req, res, next) {
+  if (isStaffTemplateRequest(req.method, req.path)) return next();
+  return requireMonitoringManager(req, res, next);
+}
+
+router.requireTemplateEditor = requireTemplateEditor;
+router.helpers = { isStaffTemplateRequest };
 
 module.exports = router;

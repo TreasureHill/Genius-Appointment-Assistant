@@ -620,7 +620,10 @@ function welcomePacketClaimFilter(now, { maxAttempts = MAX_WELCOME_PACKET_ATTEMP
  * once SentAt is set, while a fresh claim is held, or after
  * MAX_WELCOME_PACKET_ATTEMPTS); welcomePacketSentAt is written only after the
  * email went out; a failure releases the claim (and records LastError) so the
- * tail worker can try again. Never throws.
+ * tail worker can try again. 'resend_not_configured' (Alarm Monitoring email
+ * goes through Resend only) is not a failed try: the attempt is given back
+ * before the claim is released, so the cap is kept for real failures and the
+ * packet goes out once Resend is set up. Never throws.
  * @param {string|object} contract id or lean contract
  * @returns {Promise<{ok: boolean, skipped?: 'already_sent'|'claimed'|'too_many_attempts'|'not_available'|string,
  *   error?: string, messageId?: string, attempts?: number}>}
@@ -685,6 +688,14 @@ async function sendWelcomePacket(contract, { actor = 'system', actorName = '', f
     if (r && r.skipped) out.skipped = r.skipped;
     if (r && r.error) out.error = r.error;
     if (!out.skipped && !out.error) out.error = 'send_failed';
+    if (!force && out.skipped === 'resend_not_configured') {
+      // Still ours (compare-and-set on the claim time): un-count this try.
+      const back = await AlarmContract.updateOne(
+        { _id: c._id, [`${DOCS}.welcomePacketClaimedAt`]: now },
+        { $inc: { [`${DOCS}.welcomePacketAttempts`]: -1 } }
+      ).catch(() => null);
+      if (back && back.modifiedCount) attempts = Math.max(0, attempts - 1);
+    }
     return failed(out, out.error || out.skipped);
   } catch (err) {
     if (err && err.code === 'not_available') return failed({ ok: false, skipped: 'not_available', error: err.message }, err.message);

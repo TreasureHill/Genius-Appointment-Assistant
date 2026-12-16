@@ -1,8 +1,38 @@
-# Deployment runbook: alarm monitoring v2
+# Deployment runbook: alarm monitoring v2, users and modules
 
 **Your production box is a Windows server.** The app is started by `deploy.ps1` (PowerShell, run as Administrator): it hard-resets the repo to a branch on GitHub, runs `npm install` and `npm run build`, kills whatever listens on port 4000, starts `npm start` as a detached, hidden `node` process (logs in `<repo>\logs\server.log` and `server.err.log`), and makes sure Caddy (Windows service or `caddy.exe`) is up on 80/443 proxying to `:4000`. There is no Windows service or scheduled task for the app unless you add one (§4 shows how). `.env` lives in the repo root and is git-ignored, so the hard reset never touches it. The Linux equivalent is in the appendix at the end.
 
 Everything below is PowerShell **as Administrator** on the server. Replace `C:\apps\Genius-Appointment-Assistant` with your repo path from §0.
+
+## Upgrading to users and modules (Windows)
+
+For a server already running the alarm monitoring v2 code. After this update every person signs in with their own account (admins create them on the Users page), the app is split into **Genius Appointments** and **Alarm Monitoring**, and Alarm Monitoring email goes through **Resend only** (Genius Appointments keeps SMTP). Take the §1 backup first.
+
+1. On GitHub, merge the pull request into `main`.
+2. Get the code: GitHub Desktop → *Current branch* `main` → *Fetch origin* → *Pull origin* (or `git pull` in the repo folder).
+3. In an Administrator PowerShell, in the repo folder (for example `C:\Users\<you>\Desktop\BOT\Genius-Appointment-Assistant`):
+
+   ```powershell
+   npm install --include=dev
+   npm run build
+   ```
+
+4. `notepad .env` and make sure both Resend values are set (§2, Email):
+
+   ```
+   RESEND_API_KEY=re_...
+   RESEND_FROM="Apex Surveillance <noreply@your-verified-domain>"
+   ```
+
+   Until now a missing key sent contract emails through SMTP and a blank `RESEND_FROM` borrowed `SMTP_FROM`. Not any more: while either value is blank no Alarm Monitoring email goes out (welcome emails, welcome packets, receipts and failed-payment emails wait and go out once both are set; welcome packets only for contracts activated in the last 7 days, an older one is sent with *Send to homeowner* on its contract page). Leave the `SMTP_*` lines as they are: Genius Appointments still sends through them.
+5. Restart: `powershell -ExecutionPolicy Bypass -File .\start-server.ps1` in the Administrator PowerShell (add `-ListenHost 127.0.0.1` when Caddy on this machine proxies to `localhost:4000`; once the "Genius server" task from §4 exists, the restart goes through the task and the task's own `-ListenHost` applies). If you run the server in a VS Code terminal instead: Ctrl+C there, then `npm start`. (`deploy.ps1`, §3, does steps 2, 3 and 5 in one go.)
+6. `Get-Content .\logs\server.log -Tail 40` (or the VS Code terminal) shows `[migration] users: filled defaults (…)` once: the existing accounts were kept as admins. Before it, `[migration] alarm email hours: copied from the appointment send windows` (step 10) when send windows had been saved.
+7. Sign in as before, same username and password. Nobody was logged out.
+8. Sidebar footer → **Users** → **New user** for each person: role, access per module (Staff or Manager), *Generate* a temporary password, *Copy* it and hand it over yourself (nothing is emailed). They choose their own password at the first sign-in.
+9. Check both email routes: Alarm Monitoring → Settings → **Email (Resend)** shows the status and your sender; type your own address and click **Test Resend**. Genius Appointments → Settings → **Email (SMTP)** → *Send test email to* your address → **Send test**.
+10. Optional: Alarm Monitoring → Settings → Reminders & emails → **Email hours** (when the scheduled reminder emails may go out). They start as a copy of the Genius Appointments send windows (a week with no day on becomes 09:00–18:00 every day, the hours those emails used then) and are independent from then on.
+
+What each role can do: README → *Users, roles and modules*.
 
 ## 0. Find out how the box is set up (3 minutes)
 
@@ -39,7 +69,7 @@ Get-ScheduledTask | Where-Object { ($_.Actions | ForEach-Object { "$($_.Execute)
 `.env` keys that matter (values hidden):
 
 ```powershell
-Get-Content .env | Select-String '^(NODE_ENV|APP_URL|PORT|HOST|JWT_SECRET|COOKIE_SECURE|MONGO_URL|APP_ENCRYPTION_KEY|RESEND_API_KEY|STRIPE_SECRET_KEY|DOCUSIGN_INTEGRATION_KEY)=' | ForEach-Object { ($_ -split '=',2)[0] + '=<set>' }
+Get-Content .env | Select-String '^(NODE_ENV|APP_URL|PORT|HOST|JWT_SECRET|COOKIE_SECURE|MONGO_URL|APP_ENCRYPTION_KEY|RESEND_API_KEY|RESEND_FROM|SMTP_HOST|SMTP_FROM|STRIPE_SECRET_KEY|DOCUSIGN_INTEGRATION_KEY)=' | ForEach-Object { ($_ -split '=',2)[0] + '=<set>' }
 ```
 
 Write down: the repo path, the current commit, the Caddyfile's `reverse_proxy` target (`localhost:4000` or `127.0.0.1:4000` means Caddy is on this box), the public URL, and whether Caddy is a service (`Get-Service caddy`) or a bare `caddy.exe`. Node must be 20 or newer. `MONGO_URL` blank means `mongodb://127.0.0.1:27017/genius` (the app default).
@@ -85,17 +115,17 @@ PORTAL_JWT_SECRET=                            # leave blank (derived) or set a d
 
 (`PORT` and `HOST` are set by `deploy.ps1` / `start-server.ps1` for the process; leave them out of `.env` or keep them matching: `PORT=4000`.)
 
-Email (pick one provider; both can be set; SMTP is off whenever `SMTP_HOST` or `SMTP_FROM` is blank):
+Email: **both providers are required, one per module, with no fallback.** Alarm Monitoring sends through Resend only (off while `RESEND_API_KEY` or `RESEND_FROM` is blank; `RESEND_FROM` never falls back to `SMTP_FROM`). Genius Appointments sends through SMTP only (off whenever `SMTP_HOST` or `SMTP_FROM` is blank):
 
 ```
 RESEND_API_KEY=re_...                         # from resend.com → API Keys (domain must be verified: SPF + DKIM records)
-RESEND_FROM="Apex Surveillance <noreply@your-verified-domain>"
-SMTP_HOST=
+RESEND_FROM="Apex Surveillance <noreply@your-verified-domain>"   # a verified sender on that domain
+SMTP_HOST=smtp.office365.com
 SMTP_PORT=587
 SMTP_SECURE=false
-SMTP_USER=
-SMTP_PASS=
-SMTP_FROM="Genius Appointments <no-reply@example.com>"
+SMTP_USER=<the appointments mailbox>
+SMTP_PASS=<the mailbox password>
+SMTP_FROM="Mariyam Amir - Treasure Hill <the appointments mailbox>"
 ```
 
 Stripe (fill after §6):
@@ -153,9 +183,11 @@ Get-Content .\logs\server.err.log -Tail 20
 
 Expect `{"ok":true,...}`, `image/png`, and the Apex brand JSON. In `server.log` look for:
 
-- `[server] listening on 127.0.0.1:4000 (production)` (or `*:4000`).
-- `[templates] seeded 14 document template(s)` — first boot only.
+- `[migration] alarm email hours: copied from the appointment send windows` — first boot after the users and modules update only, when send windows had been saved: the Alarm Monitoring email hours start as a copy of them.
+- `[migration] users: filled defaults (…)` — first boot after the users and modules update only; the existing accounts are kept as admins.
 - `[migration] armed the monitoring account counter at 84500 (next number AK84501)` — first boot only; it stores the account-number counter so the first monitoring account is `AK84501` even before you open Settings (§5.5 to change it).
+- `[templates] seeded 14 document template(s)` — first boot only.
+- `[server] listening on 127.0.0.1:4000 (production)` (or `*:4000`).
 - Nothing like `[env] JWT_SECRET ...` or `refusing to start` in `server.err.log`. If the server did not come up, the reason is in `server.err.log`; fix `.env` and run `start-server.ps1` (below).
 
 Restart after an `.env` change (no pull, no build; ~20 s):
@@ -215,22 +247,23 @@ Get-ScheduledTaskInfo -TaskName "Genius server" | Select-Object LastRunTime, Las
 
 ## 5. First-time configuration in the browser
 
-1. Log in as admin → **Contracts** tab → **Settings** (sub-tab).
+1. Sign in as an admin → **Alarm Monitoring** (module switcher at the top of the sidebar) → **Settings**.
 2. **Branding**: confirm company name, phone, email, website, colours; upload your logo if it differs from the bundled Apex one.
 3. **Packages & pricing**: check the two packages and the tax rate; edit if needed. Save.
-4. **Reminders & emails**: days before charge, failed-payment reminder days, nudges, pay link on signing, welcome packet on activation, code sheet in portal, require closed lot.
+4. **Reminders & emails**: days before charge, failed-payment reminder days, nudges, email hours, pay link on signing, welcome packet on activation, code sheet in portal, require closed lot, internal copy address.
 5. **Installation defaults**: installer name, panel model, keypads, connection, app name, and the account number prefix + counter. **Do this BEFORE any agreement is signed or uploaded** (DocuSign completion, the poller and a paper upload all assign the next number). The first boot already armed the counter at `84500` (boot log: `[migration] armed the monitoring account counter…`), so the first account will be `AK84501`, never `AK00001`, even if you postpone this step; it is still the only moment to pick a different starting point. If your monitoring centre has already issued numbers, set the counter to the last one issued (e.g. `84501` makes the next account `AK84502`) and click Save. Prefix, number of digits and counter lock once the first number is assigned — the form then answers "Account numbers have already been assigned; the account counter can no longer be changed" and only a database edit can move them.
-6. **Email provider**: choose Resend or SMTP, click Test connection, send yourself a test.
+6. **Email (Resend)**: the status and your `RESEND_FROM` sender; type your own address and click **Test Resend**. Genius Appointments → Settings → **Email (SMTP)** has its own test (*Send test*).
 7. **Document templates**: open the agreement template and have the billing terms approved by your legal contact before any real homeowner signs; review the welcome packet and code sheet; use Preview.
 8. **Email templates**: review wording; use Send test.
+9. **Users** (sidebar footer): create an account for each person (see *Upgrading to users and modules* above).
 
 ## 6. Stripe (one time per mode: test, then live)
 
 1. Stripe Dashboard → Developers → API keys: copy the secret key into `STRIPE_SECRET_KEY`, run `start-server.ps1` (§4).
-2. In the app: Contracts → Settings → Packages & pricing → **Sync prices to Stripe**. It creates the products, the monthly prices and the HST tax rate and shows the ids. Put the tax rate id in `STRIPE_TAX_RATE_ID`, restart. (CLI alternative from the repo folder: `npm run stripe:bootstrap -w server`.)
-3. Stripe Dashboard → Developers → Webhooks → Add endpoint `https://your-domain.example/api/webhooks/stripe` with the 13 events listed in Settings → Integrations → Stripe. Copy the signing secret into `STRIPE_WEBHOOK_SECRET`, restart.
+2. In the app: Alarm Monitoring → Settings → Packages & pricing → **Sync prices to Stripe**. It creates the products, the monthly prices and the HST tax rate and shows the ids. Put the tax rate id in `STRIPE_TAX_RATE_ID`, restart. (CLI alternative from the repo folder: `npm run stripe:bootstrap -w server`.)
+3. Stripe Dashboard → Developers → Webhooks → Add endpoint `https://your-domain.example/api/webhooks/stripe` with the 13 events listed in Alarm Monitoring → Settings → Integrations → Payments (Stripe). Copy the signing secret into `STRIPE_WEBHOOK_SECRET`, restart.
 4. Stripe Dashboard → Settings → Emails: turn **off** Stripe's own receipts and upcoming-renewal emails (the app sends branded ones). Settings → Subscriptions and emails → Smart Retries: end in "mark the subscription unpaid".
-5. Settings → Integrations → Stripe → **Test connection** must say "catalog matches".
+5. Alarm Monitoring → Settings → Integrations → Payments (Stripe) → **Test connection** must say "catalog matches".
 
 ## 7. DocuSign (one time)
 
@@ -244,7 +277,7 @@ Get-ScheduledTaskInfo -TaskName "Genius server" | Select-Object LastRunTime, Las
 
    (the §4 task runs as SYSTEM, which the grant above covers; if the server runs under another account, add it to the `icacls` grant). If `logs\server.err.log` (not `server.log`: it is a warning, and both scripts send stderr there) prints `[env] DOCUSIGN_PRIVATE_KEY_PATH could not be read (ENOENT|EACCES) — DocuSign disabled`, the path or the permissions are wrong for the account that runs node: fix them and restart.
 2. Note your User ID (API Username) and Account ID. Fill `DOCUSIGN_*` in `.env`, restart.
-3. Settings → Integrations → DocuSign → **Grant consent** (log in as the sending user, Accept), then **Test connection**.
+3. Alarm Monitoring → Settings → Integrations → Agreements (DocuSign) → **Grant consent** (log in as the sending user, Accept), then **Test connection**.
 4. Instant status updates: DocuSign Admin → Connect → enable HMAC, add a key, put it in `DOCUSIGN_CONNECT_HMAC_KEYS`, allow envelope-level Connect. Without it the app polls every 20 minutes.
 5. Go live: once DocuSign approves your production account, set `DOCUSIGN_ENV=prod` with the production key/user/account and repeat consent + test.
 
@@ -263,7 +296,7 @@ Get-ScheduledTaskInfo -TaskName "Genius server" | Select-Object LastRunTime, Las
 - "Send pay link" shows staff the password-protected page URL only. "Send & show magic links…" returns the magic links for phone support and records that in the contract history.
 - Panel codes are stored encrypted with `APP_ENCRYPTION_KEY` (the stored code-sheet PDF too). Every reveal, preview or download of a code sheet (staff or homeowner) is recorded in the history. Regenerating the codes withdraws the stored code sheet until a new one is generated.
 - Checkout always charges the price printed on the signed agreement; if you change a package price afterwards, contracts signed earlier keep theirs. If you change the **tax rate**, contracts signed at the old rate cannot start payment until the agreement or the rate is corrected (the contract page says so).
-- Without an email provider the pay link and welcome packet are still created; the contract page says the email could not be sent and offers the link to copy.
+- Without Resend configured (`RESEND_API_KEY` and `RESEND_FROM`) the pay link and welcome packet are still created; the contract page says the email could not be sent (Resend is not configured) and offers the link to copy. The automatic emails go out once Resend is set and the server restarted (welcome packets only for contracts activated in the last 7 days; send an older one with *Send to homeowner* on its contract page).
 
 ## 9. Rollback
 
@@ -390,18 +423,18 @@ APP_ENCRYPTION_KEY=<64 random hex chars>      # encrypts homeowner panel codes; 
 PORTAL_JWT_SECRET=                            # leave blank (derived) or set a different random value
 ```
 
-Email (pick one provider; both can be set). One variable per line — `.env` has no "several on one line" syntax, dotenv would read everything after `SMTP_HOST=` as the host name:
+Email: both providers are required, one per module, with no fallback (Resend for Alarm Monitoring, SMTP for Genius Appointments). One variable per line — `.env` has no "several on one line" syntax, dotenv would read everything after `SMTP_HOST=` as the host name:
 
 ```
 RESEND_API_KEY=re_...                         # from resend.com → API Keys (domain must be verified: SPF + DKIM records)
-RESEND_FROM="Apex Surveillance <noreply@your-verified-domain>"
-# SMTP: fill in to keep it as the alternative / fallback provider; SMTP is off whenever SMTP_HOST or SMTP_FROM is blank
-SMTP_HOST=
+RESEND_FROM="Apex Surveillance <noreply@your-verified-domain>"   # required with the key; never falls back to SMTP_FROM
+# SMTP: Genius Appointments email only (outbox, template tests, Aria); never used for Alarm Monitoring. Off whenever SMTP_HOST or SMTP_FROM is blank
+SMTP_HOST=smtp.office365.com
 SMTP_PORT=587
 SMTP_SECURE=false
-SMTP_USER=
-SMTP_PASS=
-SMTP_FROM="Genius Appointments <no-reply@example.com>"
+SMTP_USER=<the appointments mailbox>
+SMTP_PASS=<the mailbox password>
+SMTP_FROM="Mariyam Amir - Treasure Hill <the appointments mailbox>"
 ```
 
 Stripe (fill after step 6):
@@ -451,8 +484,10 @@ You should see `{"ok":true,...}`, `200 image/png`, and the Apex brand JSON. The 
 
 Also read the first 40 log lines for these:
 
+- `[migration] alarm email hours: copied from the appointment send windows` — printed once, on the first boot after the users and modules update, when send windows had been saved: the Alarm Monitoring email hours start as a copy of them.
+- `[migration] users: filled defaults (…)` — printed once, on that same boot; the existing accounts are kept as admins.
 - `[migration] armed the monitoring account counter at 84500 (next number AK84501)` — printed once, on the first boot after this upgrade. It stores the account-number counter in the database, so the first monitoring account is `AK84501` even before anyone opens Settings (see step 5.5 to change it). Not printed again on later boots.
-- `[env] DOCUSIGN_PRIVATE_KEY_PATH could not be read (EACCES|ENOENT) — DocuSign disabled` — the key file is missing or not readable by the user that runs the app; the server still boots, with DocuSign off (Settings → Integrations → DocuSign says not configured and Grant consent / Test connection stay disabled). Fix the path or the permissions as in step 7.1 and restart.
+- `[env] DOCUSIGN_PRIVATE_KEY_PATH could not be read (EACCES|ENOENT) — DocuSign disabled` — the key file is missing or not readable by the user that runs the app; the server still boots, with DocuSign off (Alarm Monitoring → Settings → Integrations → Agreements (DocuSign) says not configured and Grant consent / Test connection stay disabled). Fix the path or the permissions as in step 7.1 and restart.
 ### 9. Rollback
 
 **Code.** Which commands depends on how you got the code in step 2:

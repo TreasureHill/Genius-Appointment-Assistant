@@ -1,12 +1,14 @@
 const axios = require('axios');
 const env = require('../config/env');
 
-// Resend (https://resend.com) as an outgoing email provider — the API twin of
-// the nodemailer transport in mailer.js. mailer.sendEmail decides which one a
-// message goes through (Settings → Email provider); this module only knows how
-// to talk to the Resend REST API:
+// Resend (https://resend.com): the provider for Alarm Monitoring email, and
+// only that. mailer.sendEmail({ module: 'monitoring' }) shapes the message and
+// sends it here; Genius Appointments email never comes this way (SMTP only),
+// and nothing here falls back to SMTP. This module only knows how to talk to
+// the Resend REST API:
 //   POST /emails   one message; attachments travel as base64 `content`
-//   GET  /domains  the health check behind "Test Resend" in Settings
+//   GET  /domains  the health check behind "Test Resend" in Alarm Monitoring
+//                  settings (mailer.verifyFor('monitoring'))
 //
 // Invariants: the API key is read from env at call time and appears ONLY in
 // the Authorization header — never in a log line, an error message or a
@@ -14,6 +16,16 @@ const env = require('../config/env');
 // (401/403 → "check RESEND_API_KEY", unverified domain → say which domain).
 // 30 s timeout. HTTP goes through _deps.request so tests inject a fake
 // transport (no network).
+//
+// The sender is RESEND_FROM and nothing else (senderAddress / isConfigured,
+// which mailer.js routes on): config/env.js reads env.resend.from from
+// RESEND_FROM only (before the modules were split it filled a blank
+// RESEND_FROM with SMTP_FROM, the Genius Appointments mailbox). A blank
+// RESEND_FROM means Resend is not configured, whatever SMTP_FROM holds, and
+// Alarm Monitoring never sends as (or shows) the appointments mailbox; as a
+// second line of defence, isSmtpFallback also ignores an env.resend.from that
+// equals SMTP_FROM while RESEND_FROM itself is blank (an env object built the
+// old way).
 //
 // Owner: S3 (tests: contractResend.test.js).
 
@@ -147,13 +159,13 @@ function mapResendError(status, data) {
 /**
  * What the domains list says about our sender (pure).
  * @param {Array<{name: string, status: string}>} domains  GET /domains → data.data
- * @param {string} from  env.resend.from
+ * @param {string} from  RESEND_FROM (senderAddress())
  * @returns {{ok: boolean, message: string}}
  */
 function summarizeDomains(domains, from) {
   const list = Array.isArray(domains) ? domains : [];
   const domain = domainOf(from);
-  if (!domain) return { ok: false, message: 'RESEND_FROM (or SMTP_FROM) is not a valid sender address' };
+  if (!domain) return { ok: false, message: 'RESEND_FROM is not a valid sender address' };
   if (domain === 'resend.dev') return { ok: true, message: 'Resend connection OK (resend.dev test sender: only your own inbox can receive)' };
   const row = list.find((d) => String(d && d.name || '').toLowerCase() === domain);
   if (!row) {
@@ -162,6 +174,30 @@ function summarizeDomains(domains, from) {
   const status = String(row.status || '').toLowerCase();
   if (status === 'verified') return { ok: true, message: `Resend connection OK — ${domain} verified` };
   return { ok: false, message: `Resend connection OK, but ${domain} is ${status || 'not verified'} in Resend; emails will be refused until it is verified` };
+}
+
+// ---------------------------------------------------------------------------
+// Configuration: RESEND_API_KEY + RESEND_FROM (read at call time)
+// ---------------------------------------------------------------------------
+
+// Is env.resend.from SMTP_FROM standing in for a blank RESEND_FROM, the way
+// config/env.js used to build it? config/env.js no longer does, so this only
+// guards an env object built the old way (see the header). An explicit
+// RESEND_FROM always counts, even when it names the same mailbox as SMTP_FROM.
+function isSmtpFallback() {
+  if (String(process.env.RESEND_FROM || '').trim()) return false;
+  const smtpFrom = String(process.env.SMTP_FROM || '').trim();
+  return Boolean(smtpFrom) && String(env.resend.from || '').trim() === smtpFrom;
+}
+
+/** Alarm Monitoring's sender: RESEND_FROM as configured, '' when it is not set. */
+function senderAddress() {
+  return isSmtpFallback() ? '' : String(env.resend.from || '');
+}
+
+/** Can we send through Resend? RESEND_API_KEY and RESEND_FROM set; SMTP_FROM never counts. */
+function isConfigured() {
+  return Boolean(env.resend.configured) && !isSmtpFallback();
 }
 
 // ---------------------------------------------------------------------------
@@ -196,9 +232,9 @@ function transportError(err) {
  * @throws Error with a clear message (code 'not_configured' | 'email_failed')
  */
 async function sendViaResend(message) {
-  if (!env.resend.configured) throw notConfigured();
+  if (!isConfigured()) throw notConfigured();
   const payload = buildPayload(message);
-  if (!payload.from) throw new Error('Resend: no sender address (RESEND_FROM / SMTP_FROM)');
+  if (!payload.from) throw new Error('Resend: no sender address (RESEND_FROM)');
   if (!payload.to.length) throw new Error('Resend: no recipient');
   let r;
   try {
@@ -221,7 +257,7 @@ async function sendViaResend(message) {
  * @returns {Promise<{ok: boolean, message: string}>}
  */
 async function verifyResend() {
-  if (!env.resend.configured) return { ok: false, message: 'Resend is not configured (RESEND_API_KEY and RESEND_FROM)' };
+  if (!isConfigured()) return { ok: false, message: 'Resend is not configured (RESEND_API_KEY and RESEND_FROM)' };
   let r;
   try {
     r = await deps.request({ method: 'GET', url: `${API_BASE}/domains`, headers: authHeaders(), timeout: TIMEOUT_MS });
@@ -230,7 +266,7 @@ async function verifyResend() {
   }
   if (r.status < 200 || r.status >= 300) return { ok: false, message: mapResendError(r.status, r.data) };
   const domains = r.data && Array.isArray(r.data.data) ? r.data.data : [];
-  return summarizeDomains(domains, env.resend.from);
+  return summarizeDomains(domains, senderAddress());
 }
 
 module.exports = {
@@ -239,6 +275,8 @@ module.exports = {
   MAX_RECIPIENTS,
   sendViaResend,
   verifyResend,
+  senderAddress,
+  isConfigured,
   // pure helpers (tests, mailer)
   toAddressList,
   formatAddress,

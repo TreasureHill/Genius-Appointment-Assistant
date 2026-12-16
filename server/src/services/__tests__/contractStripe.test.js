@@ -357,6 +357,7 @@ function matchCond(val, cond) {
 function matches(doc, filter) {
   return Object.entries(filter).every(([k, cond]) => {
     if (k === '$or') return cond.some((f) => matches(doc, f));
+    if (k === '$and') return cond.every((f) => matches(doc, f));
     return matchCond(getPath(doc, k), cond);
   });
 }
@@ -954,6 +955,159 @@ t('closing a signed contract that never set up payment: open Checkout expired, c
   );
   await billing.applyStripeEvent({ id: 'evt_close', type: 'checkout.session.expired', data: { object: { id: 'cs_close' } } });
   assert.strictEqual(contractNow(c).status, 'canceled');
+});
+
+t('Resend not configured: a receipt is skipped without using up its attempts, waits, and goes out on the first reconcile after Resend is set up', async () => {
+  const mailer = require('../mailer');
+  const stubbed = emails.sendContractEmail;
+  const savedIs = mailer.isConfiguredFor;
+  let configured = false;
+  const c = makeContract({ billing: { status: 'active', subscriptionId: 'sub_rnc', customerId: 'cus_rnc' } });
+  const pay = {
+    _id: new mongoose.Types.ObjectId(),
+    contract: c._id,
+    stripeInvoiceId: 'in_rnc',
+    status: 'paid',
+    receiptEmail: { claimedAt: null, sentAt: null, error: '', attempts: 0 },
+    failureEmail: { claimedAt: null, sentAt: null, error: '', attempts: 0 },
+  };
+  db.payments.push(pay);
+  const late = [];
+  mailer.isConfiguredFor = (m) => (m === 'monitoring' ? configured : savedIs(m));
+  emails.sendContractEmail = async (a) => {
+    if (!configured) return { ok: false, skipped: 'resend_not_configured' };
+    late.push(String(a.contract._id));
+    return { ok: true, messageId: 'm-late' };
+  };
+  try {
+    for (let i = 0; i < 5; i += 1) {
+      assert.deepStrictEqual(await billing.sendReceiptForPayment(pay._id), { ok: false, skipped: 'resend_not_configured' });
+      assert.deepStrictEqual(
+        [pay.receiptEmail.attempts, pay.receiptEmail.claimedAt, pay.receiptEmail.sentAt, pay.receiptEmail.error],
+        [0, null, null, 'resend_not_configured'],
+        `try ${i + 1}: never counted, claim released`
+      );
+    }
+    assert.strictEqual(await billing.retryPendingEmails(), 0, 'the reconciler waits while Resend is not configured');
+    configured = true;
+    assert.ok((await billing.retryPendingEmails()) >= 1);
+    assert.ok(pay.receiptEmail.sentAt instanceof Date, 'sent once Resend is set up');
+    assert.strictEqual(pay.receiptEmail.attempts, 1, 'the one real try');
+    assert.ok(late.includes(String(c._id)));
+  } finally {
+    mailer.isConfiguredFor = savedIs;
+    emails.sendContractEmail = stubbed;
+  }
+});
+
+// A paid (receipt) or open (failure email) ContractPayment row with fresh claims.
+function claimRow(contract, invoice, status = 'paid') {
+  const row = {
+    _id: new mongoose.Types.ObjectId(),
+    contract: contract._id,
+    stripeInvoiceId: invoice,
+    status,
+    receiptEmail: { claimedAt: null, sentAt: null, error: '', attempts: 0 },
+    failureEmail: { claimedAt: null, sentAt: null, error: '', attempts: 0 },
+  };
+  db.payments.push(row);
+  return row;
+}
+// Runs fn with Resend switched by `resend.configured` and every contract email
+// answered by `answer(args)` once it is (held as resend_not_configured before).
+async function withResendSwitch(answer, fn) {
+  const mailer = require('../mailer');
+  const saved = { send: emails.sendContractEmail, isConfiguredFor: mailer.isConfiguredFor };
+  const resend = { configured: false };
+  mailer.isConfiguredFor = (m) => (m === 'monitoring' ? resend.configured : saved.isConfiguredFor(m));
+  emails.sendContractEmail = async (a) => (resend.configured ? answer(a) : { ok: false, skipped: 'resend_not_configured' });
+  try {
+    return await fn(resend);
+  } finally {
+    mailer.isConfiguredFor = saved.isConfiguredFor;
+    emails.sendContractEmail = saved.send;
+  }
+}
+
+t('a receipt held while Resend was not configured keeps its whole retry budget: 3 real tries once Resend is set up, as many as one that never waited', async () => {
+  const tries = {};
+  await withResendSwitch(
+    async (a) => {
+      const id = String(a.contract._id);
+      tries[id] = (tries[id] || 0) + 1;
+      return { ok: false, error: 'Resend 503: service unavailable' };
+    },
+    async (resend) => {
+      const sweep = async (n) => {
+        for (let i = 0; i < n; i += 1) await billing.retryPendingEmails();
+      };
+      // Resend set up all along: the webhook's send, then the reconciler.
+      resend.configured = true;
+      const always = makeContract({ billing: { status: 'active', subscriptionId: 'sub_budget_a', customerId: 'cus_budget_a' } });
+      const payA = claimRow(always, 'in_budget_a');
+      await billing.sendReceiptForPayment(payA._id);
+      await sweep(5);
+      // Held first: the webhook's send and a second delivery while Resend is
+      // not configured (the reconciler waits meanwhile), then Resend is set up.
+      resend.configured = false;
+      const held = makeContract({ billing: { status: 'active', subscriptionId: 'sub_budget_b', customerId: 'cus_budget_b' } });
+      const payB = claimRow(held, 'in_budget_b');
+      await billing.sendReceiptForPayment(payB._id);
+      await billing.sendReceiptForPayment(payB._id);
+      await sweep(2);
+      assert.deepStrictEqual([payB.receiptEmail.attempts, payB.receiptEmail.error, payB.receiptEmail.claimedAt], [0, 'resend_not_configured', null], 'held, nothing counted');
+      resend.configured = true;
+      await sweep(5);
+      assert.strictEqual(tries[String(always._id)], 3, 'Resend all along: three real tries');
+      assert.strictEqual(tries[String(held._id)], 3, 'held first: three real tries too');
+      for (const p of [payA, payB]) {
+        assert.deepStrictEqual([p.receiptEmail.attempts, p.receiptEmail.sentAt, p.receiptEmail.claimedAt], [3, null, null], p.stripeInvoiceId);
+        assert.match(p.receiptEmail.error, /Resend 503/);
+      }
+    }
+  );
+});
+
+t('the reconciler never picks up a row no send was tried for (attempts 0, no error: an older invoice it brought in), only failed or held ones', async () => {
+  const sentTo = [];
+  await withResendSwitch(
+    async (a) => {
+      sentTo.push(String(a.contract._id));
+      return { ok: true, messageId: 'm-sweep' };
+    },
+    async (resend) => {
+      resend.configured = true;
+      const c = makeContract({ billing: { status: 'active', subscriptionId: 'sub_never', customerId: 'cus_never' } });
+      const never = claimRow(c, 'in_never_tried');
+      const neverFailure = claimRow(c, 'in_never_tried_open', 'open');
+      await billing.retryPendingEmails();
+      assert.ok(!sentTo.includes(String(c._id)), 'no email for rows nobody tried to send');
+      assert.deepStrictEqual(never.receiptEmail, { claimedAt: null, sentAt: null, error: '', attempts: 0 });
+      assert.deepStrictEqual(neverFailure.failureEmail, { claimedAt: null, sentAt: null, error: '', attempts: 0 });
+    }
+  );
+});
+
+t('a failed-payment email is held and released the same way; a staff resend of an exhausted receipt while Resend is off leaves it exhausted', async () => {
+  await withResendSwitch(
+    async () => ({ ok: true, messageId: 'm-held' }),
+    async (resend) => {
+      const c = makeContract({ billing: { status: 'past_due', subscriptionId: 'sub_heldfail', customerId: 'cus_heldfail' } });
+      const open = claimRow(c, 'in_heldfail', 'open');
+      assert.deepStrictEqual(await billing.sendFailureForPayment(open._id), { ok: false, skipped: 'resend_not_configured' });
+      assert.deepStrictEqual([open.failureEmail.attempts, open.failureEmail.error, open.failureEmail.claimedAt], [0, 'resend_not_configured', null]);
+      // Three real failures used the budget up; staff press "Email receipt" while Resend is off.
+      const exhausted = claimRow(c, 'in_exhausted');
+      exhausted.receiptEmail = { claimedAt: null, sentAt: null, error: 'Resend 503: service unavailable', attempts: 3 };
+      assert.deepStrictEqual(await billing.sendReceiptForPayment(exhausted._id, { force: true, actor: 'user', user: 'mariyam' }), { ok: false, skipped: 'resend_not_configured' });
+      assert.deepStrictEqual([exhausted.receiptEmail.attempts, exhausted.receiptEmail.error], [3, 'resend_not_configured'], 'the count it had');
+      resend.configured = true;
+      await billing.retryPendingEmails();
+      assert.ok(open.failureEmail.sentAt instanceof Date, 'the held failure email went out');
+      assert.strictEqual(open.failureEmail.attempts, 1);
+      assert.deepStrictEqual([exhausted.receiptEmail.attempts, exhausted.receiptEmail.sentAt], [3, null], 'still exhausted: left to staff');
+    }
+  );
 });
 
 t('teardown', () => {

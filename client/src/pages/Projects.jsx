@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api';
+import { authErrorText } from '../access.js';
 
 export default function Projects() {
   const [projects, setProjects] = useState([]);
@@ -9,8 +10,12 @@ export default function Projects() {
   const [err, setErr] = useState('');
 
   async function load() {
-    const list = await api.get('/api/projects');
-    setProjects(list);
+    try {
+      const list = await api.get('/api/projects');
+      setProjects(Array.isArray(list) ? list : []);
+    } catch (ex) {
+      setErr(authErrorText(ex, 'The projects could not be loaded.'));
+    }
   }
   useEffect(() => {
     load();
