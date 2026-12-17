@@ -252,9 +252,26 @@ async function sendViaResend(message) {
 }
 
 /**
+ * True when Resend refused GET /domains only because the key is a "Sending
+ * access" key: Resend answers 401 with name `restricted_api_key` (pure). Such
+ * a key can still send (POST /emails), which is all Alarm Monitoring needs,
+ * so it must not fail the Settings check the way a wrong key does.
+ * @param {number} status
+ * @param {object} data  Resend error body ({name, message, statusCode})
+ * @returns {boolean}
+ */
+function isRestrictedKey(status, data) {
+  if (status !== 401 || !data || typeof data !== 'object') return false;
+  return String(data.name || data.code || '').trim().toLowerCase() === 'restricted_api_key';
+}
+
+/**
  * Health check for Settings: can we authenticate, and is the sender domain
- * verified? Never throws.
- * @returns {Promise<{ok: boolean, message: string}>}
+ * verified? Never throws. A sending-only key cannot list domains, so it gets
+ * `{ok: true, restricted: true}` and a message saying the domain check was
+ * skipped (the test email still goes; Resend itself refuses an unverified
+ * domain at send time with a clear error).
+ * @returns {Promise<{ok: boolean, message: string, restricted?: boolean}>}
  */
 async function verifyResend() {
   if (!isConfigured()) return { ok: false, message: 'Resend is not configured (RESEND_API_KEY and RESEND_FROM)' };
@@ -263,6 +280,15 @@ async function verifyResend() {
     r = await deps.request({ method: 'GET', url: `${API_BASE}/domains`, headers: authHeaders(), timeout: TIMEOUT_MS });
   } catch (err) {
     return { ok: false, message: transportError(err).message };
+  }
+  if (isRestrictedKey(r.status, r.data)) {
+    const domain = domainOf(senderAddress());
+    if (!domain) return { ok: false, message: 'RESEND_FROM is not a valid sender address' };
+    return {
+      ok: true,
+      restricted: true,
+      message: `Resend key accepted (sending access only), so the domain check was skipped. Make sure ${domain} is verified in the Resend dashboard.`,
+    };
   }
   if (r.status < 200 || r.status >= 300) return { ok: false, message: mapResendError(r.status, r.data) };
   const domains = r.data && Array.isArray(r.data.data) ? r.data.data : [];
@@ -285,5 +311,6 @@ module.exports = {
   buildPayload,
   mapResendError,
   summarizeDomains,
+  isRestrictedKey,
   _deps: deps,
 };

@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { contractError } = require('./errors');
-const { isValidPackage } = require('./pricing');
+const { hasSignedPackage } = require('./offer');
 
 // Homeowner portal accounts and their single-use links.
 //  - tokens: randomBytes(32) base64url; only sha256 hex is stored
@@ -14,7 +14,11 @@ const { isValidPackage } = require('./pricing');
 //    so it never reaches server or proxy logs (emails.setPasswordUrl)
 //
 // Owner: emails/portal-accounts track (tests: contractPortalTokens.test.js). The pure
-// helpers were shipped by the foundation.
+// helpers were shipped by the foundation. Monitoring v3 (S4): the welcome
+// waits for a signed plan of any kind (offer.hasSignedPackage: catalog,
+// frozen price table or a custom c_ plan), a restart links existing accounts
+// to the new agreement (linkExistingUsers) and inviteUrlFor hands out a fresh
+// set-password link that continues to a portal page (setup reminders).
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const RESET_TTL_MS = 60 * 60 * 1000;
@@ -248,6 +252,45 @@ async function upsertPortalUsersForContract(contract) {
   return users;
 }
 
+/**
+ * Start again (§3.6): when a new agreement goes out to the same household,
+ * every EXISTING portal account whose email is a signer's gets the contract
+ * added, so the portal shows "New agreement to sign". Nobody gets a new
+ * account here (upsertPortalUsersForContract does that at completion), so a
+ * changed signer email never opens a stranger's account early.
+ * @param {object|string} contract lean contract with purchasers, or its id
+ * @returns {Promise<{emails: string[], matched: number, modified: number}>}
+ */
+async function linkExistingUsers(contract) {
+  let c = contract && typeof contract === 'object' && Array.isArray(contract.purchasers) ? contract : null;
+  if (!c) c = await deps.AlarmContract().findById(idStr(contract)).select('purchasers').lean();
+  if (!c || !c._id) return { emails: [], matched: 0, modified: 0 };
+  const emails = portalAccountsFor(c).map((a) => a.email);
+  if (!emails.length) return { emails, matched: 0, modified: 0 };
+  const r = await deps.PortalUser().updateMany({ email: { $in: emails } }, { $addToSet: { contracts: c._id } });
+  return {
+    emails,
+    matched: Number((r && (r.matchedCount != null ? r.matchedCount : r.n)) || 0),
+    modified: Number((r && (r.modifiedCount != null ? r.modifiedCount : r.nModified)) || 0),
+  };
+}
+
+/**
+ * A fresh set-password link for a portal user who has no password yet (setup
+ * reminders, the pay page's "email me a link to my account"): issues an
+ * invite token (replacing any earlier one, 7 days) and returns the fragment
+ * URL. `next` is the portal path to open once the password is set
+ * ('/setup?contract=<id>'); anything that is not a portal path is dropped by
+ * emails.setPasswordUrl.
+ * @param {object} user PortalUser doc
+ * @param {{next?: string}} [opts]
+ * @returns {Promise<string>}
+ */
+async function inviteUrlFor(user, { next = '' } = {}) {
+  const raw = await issueToken(user, 'invite');
+  return deps.emails().setPasswordUrl(raw, 'invite', { next });
+}
+
 // The signed agreement as an email attachment (null when not stored yet).
 async function signedAttachment(c) {
   const ContractDocument = deps.ContractDocument();
@@ -282,13 +325,19 @@ async function signedAttachment(c) {
  * @param {object} contract
  * @param {{actor?: string, user?: string, force?: boolean}} [opts]
  *        force:true = admin "Resend invite" (ignores the invitedAt claim, new tokens)
- * @returns {Promise<{sent: number, skipped?: 'already_invited'|'package_missing', results: Array<{email: string, ok: boolean, error?: string}>}>}
+ * A stored signed PDF that cannot be loaded holds every welcome (error
+ * 'no_signed_pdf' per user, counted as a failed run): the welcome never goes
+ * without the copy (§7.5).
+ * @returns {Promise<{sent: number, skipped?: 'already_invited'|'package_missing',
+ *   results: Array<{email: string, ok: boolean, messageId?: string, attached?: boolean, error?: string}>}>}
  */
 async function inviteContractUsers(contract, { actor = 'system', user = '', force = false } = {}) {
   const AlarmContract = deps.AlarmContract();
   const c = await AlarmContract.findById(idStr(contract)).lean();
   if (!c) throw contractError('not_found', 'Contract not found');
-  if (!isValidPackage(c.package) || c.needsAttention) return { sent: 0, skipped: 'package_missing', results: [] };
+  // Any signed plan counts (a custom c_ plan or a catalog plan removed from
+  // Settings since): the catalog alone would hold their welcome forever.
+  if (!hasSignedPackage(c) || c.needsAttention) return { sent: 0, skipped: 'package_missing', results: [] };
 
   let alarm = {};
   try {
@@ -324,10 +373,20 @@ async function inviteContractUsers(contract, { actor = 'system', user = '', forc
     } catch (err) {
       console.warn('[contracts] signed agreement not attached', String(c._id), err.message);
     }
+    // §7.5: the welcome never goes without the signed copy. A stored PDF that
+    // cannot be loaded right now fails this run for every user (the claim is
+    // given back below and the tail worker retries with its back-off); an
+    // agreement with no stored PDF at all (older ones) still gets its welcome.
+    const copyMissing = Boolean(c.documents && c.documents.signed) && !attachment;
+    if (copyMissing) console.warn('[contracts] welcome email held: the signed agreement could not be loaded', String(c._id));
     const emails = deps.emails();
     for (const u of users) {
       if (!u || u.disabled) {
         if (u) results.push({ email: u.email, ok: false, error: 'disabled' });
+        continue;
+      }
+      if (copyMissing) {
+        results.push({ email: u.email, ok: false, error: 'no_signed_pdf' });
         continue;
       }
       try {
@@ -353,7 +412,12 @@ async function inviteContractUsers(contract, { actor = 'system', user = '', forc
           actorName: user,
         });
         if (r.ok && data.payLinkUrl) payLinkSentTo.push(u.email);
-        results.push(r.ok ? { email: u.email, ok: true } : { email: u.email, ok: false, error: r.error || r.skipped || 'send_failed' });
+        // messageId and attached feed documents.copies (envelopeSync.recordCopies).
+        results.push(
+          r.ok
+            ? { email: u.email, ok: true, messageId: String(r.messageId || ''), attached: Boolean(attachment) }
+            : { email: u.email, ok: false, error: r.error || r.skipped || 'send_failed' }
+        );
       } catch (err) {
         results.push({ email: u.email, ok: false, error: err.message });
       }
@@ -430,6 +494,8 @@ module.exports = {
   hashPassword,
   verifyPassword,
   upsertPortalUsersForContract,
+  linkExistingUsers,
+  inviteUrlFor,
   inviteContractUsers,
   // helpers (pure) + test seam
   assertPasswordOk,

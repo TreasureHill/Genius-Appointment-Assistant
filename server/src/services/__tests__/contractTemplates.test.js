@@ -96,7 +96,20 @@ t('sample contract: names, address, account, pricing, billing, links, call list'
   assert.strictEqual(ctx.payment.periodStart, 'December 13, 2026');
   assert.strictEqual(ctx.links.pay, `${env.appUrl}/portal/pay?contract=${contract._id}`);
   assert.strictEqual(ctx.links.contractAdmin, `${env.appUrl}/contracts/${contract._id}`);
-  assert.deepStrictEqual(ctx.callList[1], { n: '2', name: 'Casey Example', relationship: 'Spouse', phone: '416-555-0102' });
+  assert.strictEqual(ctx.links.setup, `${env.appUrl}/portal/setup?contract=${contract._id}`);
+  assert.deepStrictEqual(ctx.callList[1], { n: '2', name: 'Casey Example', relationship: 'Spouse', phone: '416-555-0102', email: 'casey@example.com', hasKeys: 'yes', keys: 'Yes' });
+  assert.deepStrictEqual(ctx.callList[2], { n: '3', name: 'Robin Example', relationship: 'Neighbour', phone: '905-555-0103', email: '', hasKeys: '', keys: '' });
+  // §8.3 fields the agreement prints: the split address, the client label, signing and the plan
+  assert.deepStrictEqual(
+    [ctx.property.street, ctx.property.city, ctx.property.province, ctx.property.postalCode, ctx.property.label],
+    ['1 Example Lane', 'Anytown', 'ON', 'A1A 1A1', 'Lot 0042, Example Heights']
+  );
+  assert.deepStrictEqual([ctx.client.type, ctx.client.isLot, ctx.client.isCustom], ['lot', 'yes', '']);
+  assert.deepStrictEqual([ctx.signing.mode, ctx.signing.isDirect, ctx.signing.isInternet], ['remote', '', 'yes']);
+  assert.deepStrictEqual([ctx.plan.count, ctx.plan.isChoice, ctx.plan.key, ctx.plan.total], ['2', 'yes', 'smart', '$37.28']);
+  assert.strictEqual(ctx.pricing.taxHeading, 'HST (13%)');
+  assert.strictEqual(ctx.billing.cardText, 'Visa ending in 4242');
+  assert.strictEqual(ctx.payment.period, 'December 13, 2026 to January 13, 2027');
   assert.deepStrictEqual(ctx.dates, { today: 'December 14, 2026', year: '2026', timezone: 'America/Toronto' });
   assert.strictEqual(ctx.codes.passcode, 'Blue Kettle');
   assert.deepStrictEqual(ctx.codes.pins[0], { name: 'Jordan Example', pin: '2580', type: 'main', typeLabel: 'Main user' });
@@ -131,21 +144,44 @@ t('data drives links, flags and reminder overrides; email context never gets cod
   assert.strictEqual(failed.payment.failureReason, 'Your card was declined.');
   assert.strictEqual(failed.payment.nextAttempt, 'December 16, 2026');
   const alert = templates.buildContext({ contract, setting, data: { title: 'T', alertKind: 'declined', lines: ['a', '', 'b'] } });
-  assert.deepStrictEqual(alert.alert, { title: 'T', kind: 'declined', lines: ['a', 'b'] });
+  assert.deepStrictEqual(alert.alert, { title: 'T', kind: 'declined', minimal: '', lines: ['a', 'b'] });
+  // §6.2 minimal alerts: title, account number and link only, whatever the template asks for
+  const minimal = templates.buildContext({ contract, setting, data: { title: 'Setup received', minimal: true, lines: ['Casey Example, 416-555-0102'] } });
+  assert.strictEqual(minimal.alert.minimal, 'yes');
+  assert.deepStrictEqual(minimal.alert.lines, []);
+  assert.deepStrictEqual([minimal.homeowner.name, minimal.recipient.name, minimal.property.address, minimal.client.address], ['', '', '', '']);
+  assert.deepStrictEqual(minimal.purchasers, []);
+  assert.strictEqual(minimal.account.number, 'AK00042', 'the account number stays');
+  // §6.2: an email context never has the call list or the setup values
+  const forEmail = templates.buildContext({ contract, setting, codes, forEmail: true });
+  assert.strictEqual(forEmail.callList, undefined);
+  assert.strictEqual(forEmail.setup, undefined);
+  assert.strictEqual(forEmail.codes, undefined, 'codes are never in an email context, even when passed');
   const canceled = templates.buildContext({ contract, setting, data: { atPeriodEnd: true, endsAt: new Date('2027-01-13T15:00:00Z') } });
   assert.strictEqual(canceled.flags.atPeriodEnd, 'yes');
   assert.strictEqual(canceled.billing.endsAt, 'January 13, 2027');
 });
 
-t('brand from Setting.alarm.brand with schema defaults for blanks; install defaults fill blank system fields', () => {
-  const s = { alarm: { brand: { companyName: 'Acme', phone: '', primaryColor: '#abc' }, install: { panelModel: 'IQ4', sensors: '12 sensors' } } };
-  const ctx = templates.buildContext({ contract: { alarm: { system: { panelModel: '', sensors: '' } } }, setting: s });
+t('brand from Setting.alarm.brand with schema defaults for blanks; install defaults fill blank system fields of lot clients only', () => {
+  const s = {
+    alarm: { brand: { companyName: 'Acme', phone: '', primaryColor: '#abc' }, install: { panelModel: 'IQ4', sensors: '12 sensors', installerName: 'Taylor Tech' } },
+  };
+  const lotClient = { lot: 'l1', alarm: { system: { panelModel: '', sensors: '' }, installationStatus: 'installed' } };
+  const ctx = templates.buildContext({ contract: lotClient, setting: s });
   assert.strictEqual(ctx.brand.companyName, 'Acme');
   assert.strictEqual(ctx.brand.phone, '1-844-420-APEX (2739)');
   assert.strictEqual(ctx.brand.primaryColor, '#AABBCC');
+  assert.strictEqual(ctx.brand.operatingAs, 'Acme', 'a trade name different from the legal name');
   assert.strictEqual(ctx.system.panelModel, 'IQ4');
   assert.strictEqual(ctx.system.sensors, '12 sensors');
+  assert.strictEqual(ctx.account.installedBy, 'Taylor Tech');
   assert.strictEqual(ctx.account.monitoredBy, 'Apex Monitoring');
+  // A pending install names no installer (alarmAccount's rule).
+  const pending = templates.buildContext({ contract: { ...lotClient, alarm: { ...lotClient.alarm, installationStatus: 'pending' } }, setting: s });
+  assert.strictEqual(pending.account.installedBy, '');
+  // A custom client brings its own system: the builder package never fills it.
+  const custom = templates.buildContext({ contract: { clientType: 'custom', alarm: { system: {}, installationStatus: 'installed' } }, setting: s });
+  assert.deepStrictEqual([custom.system.panelModel, custom.system.sensors, custom.account.installedBy, custom.client.isCustom], ['', '', '', 'yes']);
 });
 
 t('familyNames joins a shared surname once (multi-word surnames whole, repeats dropped); otherwise like joinNames', () => {
@@ -191,7 +227,7 @@ t('placeholders, escaping and helper output', () => {
 t('unknown placeholders render empty, never throw', () => {
   assert.strictEqual(templates.renderText('[{{nope}}][{{brand.nope}}][{{nope.deeper.still}}]', ctx), '[][][]');
   assert.strictEqual(templates.renderHtml('{{#each nothing}}x{{/each}}{{#if nothing.at.all}}y{{/if}}', ctx), '');
-  assert.strictEqual(templates.renderHtml('{{#each callList}}{{n}}:{{name}};{{/each}}', ctx), '1:Jordan Example;2:Casey Example;');
+  assert.strictEqual(templates.renderHtml('{{#each callList}}{{n}}:{{name}};{{/each}}', ctx), '1:Jordan Example;2:Casey Example;3:Robin Example;');
   assert.strictEqual(templates.renderText('', ctx), '');
   assert.strictEqual(templates.renderText(null, ctx), '');
 });
@@ -210,7 +246,60 @@ t('a template that compiles but fails at render time (unknown helper) is refused
   // precompile accepts {{foo bar}} (a helper call); only rendering finds the helper missing
   assert.throws(() => templates.validateTemplate('pdf', { body: '# Codes\n{{foo bar}}' }), (e) => e.code === 'template_invalid' && /^Body: .*Missing helper: "foo"/.test(e.message));
   assert.throws(() => templates.validateTemplate('email', { body: '<p>ok</p>', title: '{{nope.x y}}' }), (e) => e.code === 'template_invalid' && /^Title:/.test(e.message));
-  assert.doesNotThrow(() => templates.validateTemplate('email', { body: '{{#each callList}}{{name}}{{/each}}', subject: '{{money pricing.unitCents}}' }));
+  assert.doesNotThrow(() => templates.validateTemplate('email', { body: '{{#each purchasers}}{{name}}{{/each}}', subject: '{{money pricing.unitCents}}' }));
+  assert.doesNotThrow(() => templates.validateTemplate('pdf', { body: '{{#each callList}}{{name}}{{/each}} {{codes.passcode}}' }), 'documents may use them');
+});
+
+t('§6.2: an email naming the call list, codes, setup values or panel users is refused (not_allowed_in_email, 400)', () => {
+  const cases = [
+    ['{{#each callList}}{{name}}{{/each}}', 'callList'],
+    ['<p>{{codes.passcode}}</p>', 'codes.passcode'],
+    ['{{#if setup.notes}}x{{/if}}', 'setup.notes'],
+    ['{{alarm.users}}', 'alarm.users'],
+    ['{{#with codes}}{{duressPin}}{{/with}}', 'codes'],
+    ['{{@root.callList.length}}', 'callList'],
+  ];
+  for (const [body, path] of cases) {
+    assert.throws(
+      () => templates.validateTemplate('email', { body, subject: 'S' }),
+      (e) => e.code === 'not_allowed_in_email' && e.status === 400 && e.field === 'body' && e.message.includes(path),
+      body
+    );
+  }
+  assert.throws(() => templates.validateTemplate('email', { body: '<p>ok</p>', subject: 'Code {{codes.duressPin}}' }), (e) => e.code === 'not_allowed_in_email' && e.field === 'subject');
+  // the editor hides those groups for emails
+  const emailCatalog = templates.placeholderCatalog({ kind: 'email' });
+  for (const hidden of ['callList', 'codes', 'setup']) assert.ok(!emailCatalog.groups.some((g) => g.key === hidden), hidden);
+  assert.ok(templates.placeholderCatalog().groups.find((g) => g.key === 'codes').emailAllowed === false);
+});
+
+t('§8.2: the agreement keeps every locked block exactly once (missing_required_block), and only the agreement may use them', () => {
+  const def = defaults.defaultTemplate('agreement');
+  assert.doesNotThrow(() => templates.validateTemplate('pdf', def, { key: 'agreement' }));
+  const names = defaults.REQUIRED_AGREEMENT_BLOCKS;
+  assert.ok(names.includes('statutoryStatement') && names.includes('cancellationRights') && names.includes('planAtAGlance'), names.join());
+  // missing
+  const without = def.body.replace('{{> statutoryStatement}}', '');
+  assert.throws(
+    () => templates.validateTemplate('pdf', { ...def, body: without }, { key: 'agreement' }),
+    (e) => e.code === 'missing_required_block' && e.status === 400 && e.field === 'body' && e.missing.includes('statutoryStatement') && /statutoryStatement/.test(e.message)
+  );
+  // repeated
+  const twice = `${def.body}\n{{> feesDisclosure}}`;
+  assert.throws(() => templates.validateTemplate('pdf', { ...def, body: twice }, { key: 'agreement' }), (e) => e.code === 'missing_required_block' && e.repeated.includes('feesDisclosure'));
+  // hidden behind a condition
+  const nested = def.body.replace('{{> cancellationRights}}', '{{#if flags.active}}\n{{> cancellationRights}}\n{{/if}}');
+  assert.throws(() => templates.validateTemplate('pdf', { ...def, body: nested }, { key: 'agreement' }), (e) => e.code === 'missing_required_block' && e.nested.includes('cancellationRights'));
+  // an unknown partial is a template error, not a silent blank
+  assert.throws(() => templates.validateTemplate('pdf', { ...def, body: `${def.body}\n{{> madeUp}}` }, { key: 'agreement' }), (e) => e.code === 'template_invalid' && /madeUp/.test(e.message));
+  // locked blocks belong to the agreement body only
+  assert.throws(() => templates.validateTemplate('pdf', { body: '{{> statutoryStatement}}' }, { key: 'welcome_packet' }), (e) => e.code === 'template_invalid' && e.field === 'body');
+  assert.throws(() => templates.validateTemplate('email', { body: '{{> feesDisclosure}}', subject: 'S' }, { key: 'email_welcome' }), (e) => e.code === 'template_invalid');
+  assert.throws(() => templates.validateTemplate('pdf', { ...def, title: '{{> planAtAGlance}}' }, { key: 'agreement' }), (e) => e.code === 'template_invalid' && e.field === 'title');
+  // the editor's locked chips
+  const chips = templates.lockedBlocks();
+  assert.deepStrictEqual(chips.map((c) => c.name), names);
+  assert.ok(chips.every((c) => c.chip === `{{> ${c.name}}}` && c.label && c.description));
 });
 
 // ---------------------------------------------------------------------------
@@ -271,19 +360,39 @@ t('every line type, title splits, grouping and page breaks', () => {
   assert.deepStrictEqual(documentPdf.parseMarkup('\r\nA\r\nB\r\n'), [{ type: 'paragraph', text: 'A B', bold: false }]);
 });
 
-t('the default documents parse into the expected blocks', () => {
-  const cs = documentPdf.parseMarkup(DEFAULTS.code_sheet.body);
-  assert.deepStrictEqual(cs.filter((i) => i.type === 'block').map((i) => i.tag), ['account', 'codewords', 'usercodes', 'calllist', 'emergencybar']);
-  assert.strictEqual(cs.filter((i) => i.type === 'heading').length, 4);
-  const wp = documentPdf.parseMarkup(DEFAULTS.welcome_packet.body);
+t('the default documents parse into the expected blocks (icons on the headings)', () => {
+  const sample = templates.sampleContext({ codes: true });
+  const parse = (key) => documentPdf.parseMarkup(templates.renderText(DEFAULTS[key].body, sample));
+  const cs = parse('code_sheet');
+  assert.deepStrictEqual(cs.filter((i) => i.type === 'block').map((i) => i.tag), ['confidential', 'account', 'codewords', 'usercodes', 'calllist', 'emergencybar']);
+  assert.deepStrictEqual(
+    cs.filter((i) => i.type === 'subheading').map((i) => i.icon),
+    ['key', 'lock', 'people', 'info']
+  );
+  assert.strictEqual(cs.find((i) => i.type === 'bullets').items.length, 4);
+  // without a passcode the spoken-words section goes (verbal=0 code sheet)
+  const noWords = documentPdf.parseMarkup(templates.renderText(DEFAULTS.code_sheet.body, { ...sample, codes: { ...sample.codes, passcode: '' } }));
+  assert.ok(!noWords.some((i) => i.type === 'block' && i.tag === 'codewords'));
+  const wp = parse('welcome_packet');
   assert.strictEqual(wp[0].tag, 'cover');
-  assert.deepStrictEqual(wp.filter((i) => i.type === 'block').map((i) => i.tag), ['cover', 'kv', 'signoff', 'system', 'whotocall']);
-  assert.strictEqual(wp.filter((i) => i.type === 'pagebreak').length, 3);
-  assert.strictEqual(wp.find((i) => i.type === 'steps').items.length, 5);
-  assert.strictEqual(wp.find((i) => i.type === 'callout').title, 'If someone forces you to disarm');
-  assert.strictEqual(wp.filter((i) => i.type === 'definitions').length, 2);
-  assert.strictEqual(wp.find((i) => i.type === 'bullets').items.length, 5);
+  assert.deepStrictEqual(wp.filter((i) => i.type === 'block').map((i) => i.tag), ['cover', 'signoff', 'contactcard']);
+  assert.strictEqual(wp.filter((i) => i.type === 'pagebreak').length, 1);
+  assert.deepStrictEqual(
+    wp.filter((i) => i.type === 'heading').map((i) => i.icon),
+    ['check', 'bell', 'alert', 'shield', 'calendar', 'flame', 'house', 'key', 'user', 'cancel', 'lock', 'phone']
+  );
+  assert.deepStrictEqual(wp.filter((i) => i.type === 'steps').map((i) => i.items.length), [4, 5]);
+  assert.strictEqual(wp.find((i) => i.type === 'bullets').items.length, 4);
+  assert.deepStrictEqual(wp.find((i) => i.type === 'definitions').rows.map((r) => r.term), ['Panic button', 'Duress']);
   assert.ok(wp[wp.length - 1].bold);
+  assert.ok(wp[wp.length - 1].text.includes('AK00042'));
+  const proof = parse('proof_of_monitoring');
+  assert.deepStrictEqual(proof.filter((i) => i.type === 'block').map((i) => i.tag), ['letterhead', 'proof']);
+  assert.strictEqual(proof.find((i) => i.type === 'callout').text, 'This letter is not a ULC certificate.');
+  // every icon a default names exists
+  for (const key of PDF_TEMPLATE_KEYS.filter((k) => k !== 'agreement')) {
+    for (const i of parse(key)) if (i.icon) assert.ok(documentPdf.ICON_NAMES.includes(i.icon), `${key}: ${i.icon}`);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -300,17 +409,60 @@ t('theme and colour helpers', () => {
   assert.strictEqual(documentPdf.clean('A→B \u{1F600} café — ok'), 'A->B  café — ok');
 });
 
-t('code sheet: one page, placeholders filled, blocks positioned, logo drawn', async () => {
+t('code sheet: one compact page, placeholders filled, blocks positioned, logo drawn, print date in the header', async () => {
   const tpl = defaults.defaultTemplate('code_sheet');
-  const buf = await templates.renderDocumentTemplate(tpl, { contract, setting, codes, logo: PNG, meta: { compress: false } });
+  const buf = await templates.renderDocumentTemplate(tpl, { contract, setting, codes, logo: PNG, meta: { compress: false }, extra: { now: NOW } });
   assert.strictEqual(buf.subarray(0, 4).toString(), '%PDF');
   assert.strictEqual(pageCount(buf), 1);
   const text = pdfText(buf);
-  for (const s of ['Customer code sheet', 'Confidential. Keep this page private.', 'Account', 'Jordan and Casey Example', 'AK00042', '1 Example Lane', 'Blue Kettle', 'Paper Lantern', '2580', '1593', '7391', 'Main user', 'Emergency call list', 'Casey Example', 'Emergency 911', 'Apex 1-844-420-APEX (2739)', 'Page 1 of 1', 'Info@apexsurveillance.com']) {
+  for (const s of [
+    'Code sheet',
+    'Printed December 14, 2026',
+    'CONFIDENTIAL — keep in a safe place',
+    'Account holder',
+    'Jordan and Casey Example',
+    'AK00042',
+    '1 Example Lane',
+    'Monitoring centre phone',
+    'Spoken words for the monitoring centre',
+    'Blue Kettle',
+    'Paper Lantern',
+    '2580',
+    '1593',
+    'Main user',
+    'Duress PIN',
+    '7391',
+    'Emergency contacts, in call order',
+    'Has a key',
+    'Robin Example',
+    'Neighbour',
+    'We never ask for your codes by email or text.',
+    'Emergency 911',
+    'Apex Surveillance 1-844-420-APEX (2739)',
+    'Page 1 of 1',
+    'Info@apexsurveillance.com',
+  ]) {
     assert.ok(text.includes(s), `missing "${s}"`);
   }
   assert.ok(!/undefined|\[object/.test(text));
   assert.ok(buf.toString('latin1').includes('/Subtype /Image'), 'logo embedded');
+});
+
+t('code sheet variants: without the spoken words (verbal=0) and with a monitoring centre phone, still one page', async () => {
+  const tpl = defaults.defaultTemplate('code_sheet');
+  const noWords = { ...codes, passcode: '', duressPhrase: '' };
+  const quiet = pdfText(await templates.renderDocumentTemplate(tpl, { contract, setting, codes: noWords, logo: PNG, meta: { compress: false } }));
+  for (const s of ['Blue Kettle', 'Paper Lantern', 'Spoken words']) assert.ok(!quiet.includes(s), `"${s}" printed without verbal codes`);
+  for (const s of ['2580', '7391', 'Duress PIN', 'Robin Example']) assert.ok(quiet.includes(s), `missing "${s}"`);
+  const centre = {
+    ...setting,
+    alarm: { ...setting.alarm, brand: { monitoringCentreName: 'Example Monitoring Centre', monitoringCentrePhone: '1-800-555-0123', officeHours: 'Mon-Fri 9 a.m. to 5 p.m.' } },
+  };
+  const buf = await templates.renderDocumentTemplate(tpl, { contract, setting: centre, codes, logo: PNG, meta: { compress: false } });
+  assert.strictEqual(pageCount(buf), 1);
+  const text = pdfText(buf);
+  assert.ok(text.includes('Emergency 911 | Example Monitoring Centre 1-800-555-0123 | Apex Surveillance 1-844-420-APEX (2739)'), text);
+  assert.ok(/Monitoring centre phone 1-800-555-0123/.test(text));
 });
 
 t('welcome packet: cover + 3 more pages, header note, every section', async () => {
@@ -318,10 +470,84 @@ t('welcome packet: cover + 3 more pages, header note, every section', async () =
   const buf = await templates.renderDocumentTemplate(tpl, { contract, setting, logo: PNG, meta: { compress: false } });
   assert.strictEqual(pageCount(buf), 4);
   const text = pdfText(buf);
-  for (const s of ['Welcome to Apex Surveillance', 'Prepared for Jordan and Casey Example', 'Dear Jordan and Casey Example,', 'Apex Monitoring', 'Welcome aboard,', 'The Apex Surveillance team', 'Welcome packet for Jordan and Casey Example', 'Your system', 'Qolsys IQ Panel 4', 'Everyday use', 'Arm Stay', 'When an alarm goes off', 'The siren sounds', 'If someone forces you to disarm', 'Avoid false alarms', 'Taking care of your system', 'Who to call', '911', 'AK00042', 'Page 4 of 4']) {
+  for (const s of [
+    'Welcome to Apex Surveillance',
+    'Prepared for Jordan and Casey Example',
+    'MONITORING ACCOUNT',
+    'Smart Monitoring, $37.28 a month including HST',
+    'Dear Jordan and Casey Example,',
+    'Apex Monitoring',
+    'Welcome aboard,',
+    'The Apex Surveillance team',
+    'Welcome packet · Jordan and Casey Example',
+    'Your next steps',
+    'add up to 8 emergency contacts',
+    'Save our numbers',
+    'When your alarm goes off',
+    'The siren sounds',
+    'Give your disarm phrase',
+    'False alarms',
+    '$130 to $240 plus HST',
+    'Panic and duress',
+    'A duress alarm cannot be cancelled.',
+    'Test your system every month',
+    'Ontario Fire Code',
+    'Keep your house number visible',
+    'Keyholders',
+    'Keep your details current',
+    'How to cancel the service',
+    'There is no cancellation fee.',
+    'Your privacy',
+    'Who to call',
+    'EMERGENCY',
+    '911',
+    'Your monitoring account number is AK00042.',
+    'Page 4 of 4',
+  ]) {
     assert.ok(text.includes(s), `missing "${s}"`);
   }
   assert.ok(!text.includes('Page 1 of 1'));
+  // no centre phone on file: one company number, printed once per card
+  assert.ok(text.includes('Add Apex Surveillance at 1-844-420-APEX (2739) to your phone contacts, so you recognise our calls.'));
+  assert.ok(!/undefined|\[object/.test(text));
+});
+
+t('welcome packet with a monitoring centre phone: both numbers to save, a centre card, office hours', async () => {
+  const tpl = defaults.defaultTemplate('welcome_packet');
+  const centre = {
+    ...setting,
+    alarm: { ...setting.alarm, brand: { monitoringCentreName: 'Example Monitoring Centre', monitoringCentrePhone: '1-800-555-0123', officeHours: 'Mon-Fri 9 a.m. to 5 p.m.' } },
+  };
+  const text = pdfText(await templates.renderDocumentTemplate(tpl, { contract, setting: centre, logo: PNG, meta: { compress: false } }));
+  assert.ok(text.includes('Add Example Monitoring Centre at 1-800-555-0123 and Apex Surveillance at 1-844-420-APEX (2739) to your phone contacts'), text);
+  assert.ok(text.includes('EXAMPLE MONITORING CENTRE'));
+  assert.ok(text.includes('Service, billing and changes to your account.'));
+  assert.ok(text.includes('Office hours: Mon-Fri 9 a.m. to 5 p.m.'));
+});
+
+t('proof of monitoring: one-page letter for insurers, never states billing', async () => {
+  const tpl = defaults.defaultTemplate('proof_of_monitoring');
+  const buf = await templates.renderDocumentTemplate(tpl, { contract, setting, logo: PNG, meta: { compress: false }, extra: { now: NOW } });
+  assert.strictEqual(pageCount(buf), 1);
+  const text = pdfText(buf);
+  for (const s of [
+    'To whom it may concern,',
+    'Proof of alarm monitoring',
+    'monitoring account AK00042',
+    'Property monitored 1 Example Lane, Anytown, ON A1A 1A1',
+    'Status today Active: monitored 24 hours a day, 7 days a week',
+    'Monitoring centre Apex Monitoring',
+    'This letter is not a ULC certificate.',
+    'December 14, 2026',
+    'Sincerely,',
+  ]) {
+    assert.ok(text.includes(s), `missing "${s}"`);
+  }
+  for (const s of ['$', 'past due', 'Past due', 'payment']) assert.ok(!text.includes(s), `billing detail "${s}" in the letter`);
+  // a late payment is between us and the homeowner, not the insurer
+  const late = pdfText(await templates.renderDocumentTemplate(tpl, { contract: { ...contract, status: 'past_due' }, setting, logo: PNG, meta: { compress: false } }));
+  assert.ok(late.includes('Status today Active: monitored 24 hours a day, 7 days a week'));
+  assert.ok(!/past due/i.test(late));
 });
 
 t('unknown blocks, missing data, no logo and an empty body never throw', async () => {
@@ -432,16 +658,27 @@ group('defaults');
 
 t('every key has the right shape; nothing personal in the defaults', () => {
   assert.deepStrictEqual(TEMPLATE_KEYS, [
-    'agreement', 'code_sheet', 'welcome_packet',
+    'agreement', 'code_sheet', 'welcome_packet', 'proof_of_monitoring',
     'email_welcome', 'email_pay_link', 'email_welcome_packet', 'email_payment_nudge', 'email_upcoming_payment', 'email_receipt',
     'email_payment_failed', 'email_card_expiring', 'email_password_reset', 'email_canceled', 'email_admin_alert',
+    // §6.3 kinds
+    'email_sign_request', 'email_sign_reminder', 'email_agreement_copy', 'email_setup_reminder', 'email_setup_received',
+    'email_request_received', 'email_cancel_requested', 'email_monitoring_started', 'email_payment_action', 'email_security_notice',
   ]);
+  assert.deepStrictEqual(PDF_TEMPLATE_KEYS, ['agreement', 'code_sheet', 'welcome_packet', 'proof_of_monitoring']);
+  assert.strictEqual(EMAIL_TEMPLATE_KEYS.length, 21);
   // Names, addresses, account numbers and codes only ever come from the
   // context: the sample household must not leak into a default, nothing may
   // point at the appointment side, and no price or package name is literal
   // (Settings → Packages & pricing owns them).
-  const personal = /Example Lane|Jordan|Casey|AK0{2}\d{3}|Blue Kettle|Paper Lantern|\b(2580|1593|7391)\b|Zaidi|treasurehill\.com|example\.com/;
+  // No literal email address either, except the regulator's public one that
+  // the agreement prints (Consumer Protection Ontario).
+  const personal = /Example Lane|Jordan|Casey|AK0{2}\d{3}|Blue Kettle|Paper Lantern|\b(2580|1593|7391)\b|example\.com|@(?!ontario\.ca\b)[a-z0-9-]+\.(com|ca|net|org)\b/;
   const literalPricing = /\$\s?\d+\.\d{2}\s*\/\s*month|24\.99|32\.99|Basic Monitoring|Smart Monitoring/;
+  for (const [name, text] of Object.entries(defaults.AGREEMENT_PARTIALS)) {
+    assert.ok(!personal.test(text), `locked block ${name} contains sample data`);
+    assert.ok(!literalPricing.test(text), `locked block ${name} hard-codes a price or package name`);
+  }
   for (const key of TEMPLATE_KEYS) {
     const d = DEFAULTS[key];
     assert.ok(['pdf', 'email'].includes(d.kind), key);
@@ -452,9 +689,11 @@ t('every key has the right shape; nothing personal in the defaults', () => {
     }
     if (d.kind === 'email') assert.ok(d.subject, `${key} subject`);
   }
-  assert.ok(DEFAULTS.agreement.body.includes('{{pricing.packagesLine}}') && DEFAULTS.agreement.body.includes('{{#each packages}}'), 'agreement prices come from the configured packages');
+  // prices come from the offer's plan rows, inside the locked blocks
+  for (const name of ['planAtAGlance', 'feesDisclosure']) assert.ok(DEFAULTS.agreement.body.includes(`{{> ${name}}}`), name);
+  assert.ok(defaults.AGREEMENT_PARTIALS.planAtAGlance.includes('{{#each plan.rows}}') && defaults.AGREEMENT_PARTIALS.feesDisclosure.includes('{{plan.total}}'));
   assert.ok(DEFAULTS.agreement.body.includes('$980.00'), 'the addendum one-time price note stays verbatim');
-  assert.ok(DEFAULTS.welcome_packet.cover === true && DEFAULTS.code_sheet.cover === false);
+  assert.ok(DEFAULTS.welcome_packet.cover === true && DEFAULTS.code_sheet.cover === false && DEFAULTS.proof_of_monitoring.cover === false);
   assert.ok(DEFAULTS.code_sheet.body.includes('[[usercodes]]') && DEFAULTS.welcome_packet.body.startsWith('[[cover]]'));
   assert.ok(DEFAULTS.email_welcome.body.includes('{{#if links.payNow}}'));
   assert.ok(DEFAULTS.email_welcome.body.indexOf('links.payNow') < DEFAULTS.email_welcome.body.indexOf('links.action'), 'pay button first');
@@ -472,7 +711,8 @@ t('the sample household is visibly fictional: example.com, 555 numbers, Example 
   }
   for (const r of c.alarm.callList) assert.match(r.phone, /-555-/);
   for (const u of c.alarm.users) assert.match(u.name, / Example$/);
-  assert.match(c.property.address, /^1 Example Lane, Anytown/);
+  assert.deepStrictEqual([c.property.address, c.property.city, c.property.province, c.property.postalCode], ['1 Example Lane', 'Anytown', 'ON', 'A1A 1A1']);
+  for (const r of c.alarm.callList) if (r.email) assert.match(r.email, /@example\.com$/);
   assert.match(c.property.projectName, /Example/);
   assert.strictEqual(c.alarm.accountNumber, templates.SAMPLE_ACCOUNT);
   assert.match(templates.SAMPLE_ACCOUNT, /^AK000\d\d$/, 'far below the live account sequence');
@@ -507,30 +747,53 @@ t('the sample household is visibly fictional: example.com, 555 numbers, Example 
   );
 });
 
-t('every default email renders with sample data through the brand layout', () => {
-  for (const key of EMAIL_TEMPLATE_KEYS) {
-    const kind = defaults.emailKindOf(key);
-    const data = templates.sampleData(kind, { contract });
-    const r = templates.renderEmailTemplate(defaults.defaultTemplate(key), { contract, setting, data, payment: data.payment || null });
-    assert.ok(r.subject && r.html.startsWith('<div'), key);
-    assert.ok(!/undefined|\[object|{{|}}/.test(r.subject + r.html), `${key} leaks`);
-    const txt = textOf(r.html);
-    assert.ok(txt.includes('Apex Surveillance'), key);
-    if (kind !== 'admin_alert') {
-      assert.ok(txt.includes('Dear Jordan and Casey Example,'), `${key} greeting`);
-      assert.ok(txt.includes('Regards, Apex Surveillance'), `${key} regards`);
-    } else {
-      assert.ok(!txt.includes('Regards'), 'alerts are minimal');
-      assert.ok(txt.includes('Sample alert'));
+t('every default email renders with sample data through the brand layout (https/mailto/tel links, text part, locked footer)', () => {
+  // §6.3: these go to one person (the signer, the portal user), by name
+  const PERSONAL = new Set(['sign_request', 'sign_reminder', 'agreement_copy', 'setup_reminder', 'security_notice']);
+  const savedAppUrl = env.appUrl;
+  env.appUrl = 'https://portal.example.com'; // production runs on https (§6.1)
+  try {
+    for (const key of EMAIL_TEMPLATE_KEYS) {
+      const kind = defaults.emailKindOf(key);
+      const data = templates.sampleData(kind, { contract });
+      const r = templates.renderEmailTemplate(defaults.defaultTemplate(key), { contract, setting, data, payment: data.payment || null });
+      assert.ok(r.subject && r.html.startsWith('<div'), key);
+      assert.ok(!/undefined|\[object|{{|}}/.test(r.subject + r.html + r.text), `${key} leaks`);
+      const hrefs = [...r.html.matchAll(/href="([^"]*)"/g)].map((m) => m[1]);
+      assert.ok(hrefs.length > 0, `${key} has links`);
+      for (const h of hrefs) assert.match(h, /^(https:\/\/|mailto:|tel:)/, `${key}: ${h}`);
+      assert.ok(Buffer.byteLength(r.html) < 100 * 1024, `${key} under 100 KB`);
+      assert.ok(r.text && !/<[a-z][^>]*>/i.test(r.text), `${key} plain text part`);
+      const txt = textOf(r.html);
+      assert.ok(txt.includes('Apex Surveillance'), key);
+      if (kind !== 'admin_alert') {
+        const greeting = PERSONAL.has(kind) ? 'Dear Jordan Example,' : 'Dear Jordan and Casey Example,';
+        assert.ok(txt.includes(greeting), `${key} greeting`);
+        assert.ok(txt.includes('Regards, Apex Surveillance'), `${key} regards`);
+        assert.ok(txt.includes('You are receiving this email about your alarm monitoring agreement with Apex Surveillance.'), `${key} locked footer`);
+        assert.ok(r.text.includes('You are receiving this email about your alarm monitoring agreement with Apex Surveillance.'), `${key} text footer`);
+      } else {
+        assert.ok(!txt.includes('Regards'), 'alerts are minimal');
+        assert.ok(!txt.includes('You are receiving this email about your alarm monitoring agreement'), 'staff alerts are not about the reader\'s agreement');
+        assert.ok(txt.includes('Sample alert'));
+      }
     }
+  } finally {
+    env.appUrl = savedAppUrl;
   }
   const welcome = templates.renderEmailTemplate(defaults.defaultTemplate('email_welcome'), { contract, setting, data: templates.sampleData('welcome', { contract }) });
   assert.ok(welcome.html.indexOf('Set up your monthly payment') < welcome.html.indexOf('Create your password'));
   const noLink = templates.renderEmailTemplate(defaults.defaultTemplate('email_welcome'), { contract: { ...contract, status: 'awaiting_payment' }, setting, data: { actionUrl: 'https://x/l', hasPassword: true } });
   assert.ok(textOf(noLink.html).includes('Log in and set up payment'));
+  assert.ok(textOf(noLink.html).includes('After you log in you will be taken to our secure payment page.'));
+  assert.ok(!textOf(noLink.html).includes('Once your password is set'), 'no password talk for a homeowner who has one');
   const receipt = templates.renderEmailTemplate(defaults.defaultTemplate('email_receipt'), { contract, setting, data: { payment: templates.samplePayment(), hstRegistrationNumber: '123456789 RT0001' } });
   assert.ok(textOf(receipt.html).includes('HST registration number: 123456789 RT0001'));
   assert.ok(receipt.subject.includes('(APEX-0001)'));
+  // §6.3: the welcome packet email's codes copy points to the portal, once
+  const packet = textOf(templates.renderEmailTemplate(defaults.defaultTemplate('email_welcome_packet'), { contract, setting, data: templates.sampleData('welcome_packet', { contract }) }).html);
+  assert.strictEqual((packet.match(/Questions\?/g) || []).length, 1, 'one "Questions?" paragraph');
+  assert.ok(!/code sheet at (your )?installation/i.test(packet));
 });
 
 t('placeholderCatalog lists groups, samples, blocks, helpers and markup', () => {
@@ -718,8 +981,8 @@ t('renderEmail: null without a stored enabled template, otherwise the stored tem
   assert.strictEqual(await templates.renderEmail('canceled', { contract, setting, data: {} }), null, 'no row → builder');
   await templates.seedDocumentTemplates();
   const r = await templates.renderEmail('canceled', { contract, setting, data: { atPeriodEnd: true, endsAt: new Date('2027-01-13T15:00:00Z') } });
-  assert.ok(r && r.subject.includes('cancelled'));
-  assert.ok(textOf(r.html).includes('will end on January 13, 2027'));
+  assert.ok(r && r.subject.includes('will end on January 13, 2027'), r && r.subject);
+  assert.ok(textOf(r.html).includes('January 13, 2027'));
   assert.ok(textOf(r.html).includes('Regards, Apex Surveillance'));
   assert.deepStrictEqual(r.template, { key: 'email_canceled', version: 1 });
   await templates.saveTemplate('email_canceled', { enabled: false });
@@ -738,10 +1001,10 @@ t('renderDocument: stored template, disabled → default, injected logo, agreeme
   const buf = await templates.renderDocument('code_sheet', { contract, setting, codes, logo: PNG, meta: { compress: false } });
   const text = pdfText(buf);
   assert.ok(text.includes('Codes for Jordan and Casey') && text.includes('Only codes') && text.includes('2580'));
-  assert.ok(!text.includes('Emergency call list'));
+  assert.ok(!text.includes('Emergency contacts, in call order'));
   await templates.saveTemplate('code_sheet', { enabled: false });
   const dflt = pdfText(await templates.renderDocument('code_sheet', { contract, setting, codes, logo: PNG, meta: { compress: false } }));
-  assert.ok(dflt.includes('Emergency call list'), 'disabled stored template → default document');
+  assert.ok(dflt.includes('Emergency contacts, in call order'), 'disabled stored template → default document');
   // a stored template that breaks at render time never stops the document:
   // the save path refuses it, and a row that got in anyway falls back to the default
   await assert.rejects(templates.saveTemplate('code_sheet', { enabled: true, body: '# Broken\n{{foo bar}}' }), (e) => e.code === 'template_invalid' && /Missing helper/.test(e.message));
@@ -751,7 +1014,7 @@ t('renderDocument: stored template, disabled → default, injected logo, agreeme
   );
   await assert.rejects(templates.renderDocumentTemplate(await templates.getTemplate('code_sheet'), { contract, setting, codes, logo: PNG }), (e) => e.code === 'template_invalid', 'the raw renderer still reports it (previews)');
   const fallback = pdfText(await templates.renderDocument('code_sheet', { contract, setting, codes, logo: PNG, meta: { compress: false } }));
-  assert.ok(fallback.includes('Emergency call list') && fallback.includes('2580') && !fallback.includes('Broken'), 'broken stored template → default document');
+  assert.ok(fallback.includes('Emergency contacts, in call order') && fallback.includes('2580') && !fallback.includes('Broken'), 'broken stored template → default document');
   const packet = await templates.renderDocument('welcome_packet', { contract, setting, logo: PNG, meta: { compress: false } });
   assert.ok(pdfText(packet).includes('Welcome aboard,'));
   await templates.resetTemplate('code_sheet');
@@ -907,7 +1170,7 @@ t('preview: email JSON, PDF bytes for ?pdf=1 (the version field is ignored), con
   assert.ok(Date.now() - started < 2000);
 });
 
-t('test sends are marked as tests, carry the sample welcome packet, and answer 503 without a provider', async () => {
+t('test sends are marked as tests, carry the sample welcome packet / agreement, and answer 503 without a provider', async () => {
   restoreDeps();
   stubEmails({ configured: false });
   const none = await call('POST', '/email_welcome_packet/test', { to: 'me@example.com' });
@@ -922,7 +1185,7 @@ t('test sends are marked as tests, carry the sample welcome packet, and answer 5
   assert.strictEqual((await call('POST', '/code_sheet/test', { to: 'me@example.com' })).status, 400, 'PDF kinds cannot be test-sent');
   const r = await call('POST', '/email_welcome_packet/test', { to: 'Me@Example.com' });
   assert.strictEqual(r.status, 200, JSON.stringify(r.json));
-  assert.deepStrictEqual(r.json, { ok: true, to: ['me@example.com'], messageId: '<t1@x>', sample: true, test: true, attachments: ['welcome-packet-sample.pdf'] });
+  assert.deepStrictEqual(r.json, { ok: true, to: ['me@example.com'], messageId: '<t1@x>', sample: true, test: true, draft: false, attachments: ['welcome-packet-sample.pdf'] });
   const sent = emailCalls.sent[0];
   assert.strictEqual(sent.to, 'me@example.com');
   assert.ok(sent.subject.startsWith('[Test] Your Apex Surveillance welcome packet'), sent.subject);
@@ -932,12 +1195,159 @@ t('test sends are marked as tests, carry the sample welcome packet, and answer 5
   assert.ok(sent.html.includes('AK00042'));
   assert.strictEqual(emailCalls.logs[0].sendGroup, 'contract:none:welcome_packet:test');
   assert.strictEqual(emailCalls.events.length, 0, 'no contract event for a sample send');
+  // the copy says the signed agreement is attached: a test carries a sample one
   const welcome = await call('POST', '/email_welcome/test', { to: 'me@example.com' });
   assert.strictEqual(welcome.status, 200);
-  assert.deepStrictEqual(welcome.json.attachments, []);
+  assert.deepStrictEqual(welcome.json.attachments, ['agreement-sample.pdf']);
+  assert.strictEqual(emailCalls.sent[1].attachments[0].content.subarray(0, 4).toString(), '%PDF');
   assert.ok(emailCalls.sent[1].subject.startsWith('[Test] '));
+  const copy = await call('POST', '/email_agreement_copy/test', { to: 'me@example.com' });
+  assert.strictEqual(copy.status, 200, JSON.stringify(copy.json));
+  assert.deepStrictEqual(copy.json.attachments, ['agreement-sample.pdf']);
+  const plain = await call('POST', '/email_receipt/test', { to: 'me@example.com' });
+  assert.deepStrictEqual(plain.json.attachments, []);
+});
+
+t('§6.5 Send test of the unsaved draft: checked like a save first, only the sent fields replace the stored ones', async () => {
+  restoreDeps();
+  stubEmails({ configured: true });
+  const r = await call('POST', '/email_payment_nudge/test', { to: 'me@example.com', subject: 'Draft for {{homeowner.firstName}}', body: '<p>Draft body {{account.number}}</p>' });
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  assert.strictEqual(r.json.draft, true);
+  assert.strictEqual(emailCalls.sent[0].subject, '[Test] Draft for Jordan and Casey');
+  assert.ok(textOf(emailCalls.sent[0].html).includes('Draft body AK00042'));
+  assert.ok(textOf(emailCalls.sent[0].html).includes('You are receiving this email about your alarm monitoring agreement'), 'the draft goes out in the brand shell');
+  // body only: the stored (default) subject stays
+  const bodyOnly = await call('POST', '/email_payment_nudge/test', { to: 'me@example.com', body: '<p>Only the body changed</p>' });
+  assert.strictEqual(bodyOnly.status, 200);
+  assert.strictEqual(emailCalls.sent[1].subject, '[Test] One last step: set up your Apex Surveillance monitoring payment');
+  assert.ok(textOf(emailCalls.sent[1].html).includes('Only the body changed'));
+  // a draft that could not be saved is never sent
+  const before = emailCalls.sent.length;
+  const leak = await call('POST', '/email_payment_nudge/test', { to: 'me@example.com', body: '<p>{{#each callList}}{{name}} {{phone}}{{/each}}</p>' });
+  assert.strictEqual(leak.status, 400);
+  assert.strictEqual(leak.json.error, 'not_allowed_in_email');
+  assert.strictEqual(leak.json.field, 'body');
+  const broken = await call('POST', '/email_payment_nudge/test', { to: 'me@example.com', subject: '{{#if}}' });
+  assert.strictEqual(broken.status, 400);
+  assert.strictEqual(broken.json.error, 'template_invalid');
+  assert.strictEqual(broken.json.field, 'subject');
+  assert.strictEqual(emailCalls.sent.length, before, 'nothing sent for a refused draft');
+});
+
+t('GET /:key carries the default (Compare with default) and the upgrade flag; the agreement lists its locked blocks', async () => {
+  restoreDeps();
+  const email = await call('GET', '/email_welcome');
+  assert.strictEqual(email.status, 200);
+  assert.strictEqual(email.json.upgradeAvailable, false);
+  assert.strictEqual(email.json.default.subject, DEFAULTS.email_welcome.subject);
+  assert.strictEqual(email.json.default.body, DEFAULTS.email_welcome.body);
+  assert.strictEqual(email.json.lockedBlocks, undefined);
+  const agreement = await call('GET', '/agreement');
+  assert.deepStrictEqual(agreement.json.lockedBlocks.map((b) => b.name), defaults.REQUIRED_AGREEMENT_BLOCKS);
+  assert.ok(agreement.json.lockedBlocks.every((b) => b.chip.startsWith('{{> ')));
+  const model = useStore([]);
+  await templates.seedDocumentTemplates();
+  Object.assign(model.store.find((x) => x.key === 'email_receipt'), { body: '<p>My own receipt</p>', upgradeAvailable: true, version: 4 });
+  const flagged = await call('GET', '/email_receipt');
+  assert.strictEqual(flagged.json.upgradeAvailable, true);
+  assert.strictEqual(flagged.json.body, '<p>My own receipt</p>');
+  assert.strictEqual(flagged.json.default.body, DEFAULTS.email_receipt.body);
+  const list = await call('GET', '/');
+  assert.strictEqual(list.json.items.find((i) => i.key === 'email_receipt').upgradeAvailable, true);
+  restoreDeps();
+});
+
+t('placeholders: ?kind=email (or an email ?key) leaves out the call list, codes and setup groups', async () => {
+  restoreDeps();
+  for (const q of ['?kind=email', '?key=email_welcome']) {
+    const r = await call('GET', `/placeholders${q}`);
+    assert.strictEqual(r.status, 200);
+    const keys = r.json.groups.map((g) => g.key);
+    for (const hidden of ['callList', 'codes', 'setup']) assert.ok(!keys.includes(hidden), `${q}: ${hidden}`);
+    assert.ok(keys.includes('links') && keys.includes('brand'));
+    assert.ok(!JSON.stringify(r.json.groups).includes(templates.sampleCodes().passcode), 'no sample codes for emails');
+    assert.deepStrictEqual(r.json.emailHiddenGroups.sort(), ['callList', 'codes', 'setup']);
+  }
+  const pdf = await call('GET', '/placeholders?key=code_sheet');
+  assert.ok(pdf.json.groups.some((g) => g.key === 'codes' && g.emailAllowed === false));
+  assert.strictEqual(pdf.json.lockedBlocks.length, defaults.REQUIRED_AGREEMENT_BLOCKS.length);
+  const all = await call('GET', '/placeholders?kind=nope');
+  assert.ok(all.json.groups.some((g) => g.key === 'callList'), 'an unknown kind lists everything');
+});
+
+t('PUT answers the editor codes: not_allowed_in_email 400, missing_required_block 400 with the block lists', async () => {
+  const model = useStore([]);
+  const leak = await call('PUT', '/email_welcome', { body: '<p>{{codes.passcode}}</p>' });
+  assert.strictEqual(leak.status, 400);
+  assert.deepStrictEqual(leak.json, { error: 'not_allowed_in_email', message: leak.json.message, field: 'body' });
+  assert.match(leak.json.message, /codes\.passcode/);
+  const body = DEFAULTS.agreement.body.replace('{{> refundsUnderLaw}}', '');
+  const missing = await call('PUT', '/agreement', { body });
+  assert.strictEqual(missing.status, 400);
+  assert.strictEqual(missing.json.error, 'missing_required_block');
+  assert.deepStrictEqual([missing.json.missing, missing.json.repeated, missing.json.nested], [['refundsUnderLaw'], [], []]);
+  assert.strictEqual(missing.json.field, 'body');
+  const outside = await call('PUT', '/welcome_packet', { body: '# Hi\n{{> feesDisclosure}}' });
+  assert.strictEqual(outside.status, 400);
+  assert.strictEqual(outside.json.error, 'template_invalid');
+  assert.strictEqual(model.store.length, 0, 'nothing saved');
+  // the shared table does not know these codes: the router maps them itself
+  const router = require('../../routes/contractTemplates');
+  assert.deepStrictEqual(router.helpers.LOCAL_ERROR_HTTP, { template_invalid: 400, not_allowed_in_email: 400, missing_required_block: 400, statement_overflow: 409 });
+  restoreDeps();
+});
+
+t('§6.5 upgrade banner: use-default saves the new default as a version, dismiss-upgrade keeps the text and hides the banner', async () => {
+  const model = useStore([]);
+  await templates.seedDocumentTemplates();
+  const row = model.store.find((x) => x.key === 'email_receipt');
+  Object.assign(row, { body: '<p>My own receipt</p>', upgradeAvailable: true, defaultFingerprint: 'old', version: 4 });
+  const stale = await call('POST', '/email_receipt/use-default', { version: 3 });
+  assert.strictEqual(stale.status, 409);
+  const used = await call('POST', '/email_receipt/use-default', { version: 4 });
+  assert.strictEqual(used.status, 200, JSON.stringify(used.json));
+  assert.strictEqual(used.json.version, 5);
+  assert.strictEqual(used.json.isDefault, true);
+  assert.strictEqual(used.json.upgradeAvailable, false);
+  assert.strictEqual(used.json.body, DEFAULTS.email_receipt.body);
+  assert.ok(row.history.some((h) => h.body === '<p>My own receipt</p>'), 'the edited text is kept in history');
+
+  const nudge = model.store.find((x) => x.key === 'email_payment_nudge');
+  Object.assign(nudge, { body: '<p>Pay please</p>', upgradeAvailable: true, defaultFingerprint: 'old', version: 2 });
+  const dismissed = await call('POST', '/email_payment_nudge/dismiss-upgrade', { version: 2 });
+  assert.strictEqual(dismissed.status, 200, JSON.stringify(dismissed.json));
+  assert.strictEqual(dismissed.json.upgradeAvailable, false);
+  assert.strictEqual(dismissed.json.version, 2, 'no new version');
+  assert.strictEqual(dismissed.json.body, '<p>Pay please</p>', 'the text is unchanged');
+  assert.strictEqual(nudge.defaultFingerprint, defaults.templateFingerprint(DEFAULTS.email_payment_nudge), 'stays dismissed until the next default');
+  assert.strictEqual((await call('POST', '/nope/use-default', {})).status, 404);
+  restoreDeps();
+  assert.strictEqual((await call('POST', '/email_receipt/use-default', {})).status, 503, 'no store without a database');
+});
+
+t('preview: the sample household as a direct (in person) agreement or a custom client', async () => {
+  restoreDeps();
+  const direct = await call('POST', '/agreement/preview', { signingMode: 'in_person' });
+  assert.strictEqual(direct.status, 200);
+  assert.ok(direct.json.text.includes('Your Rights under the Consumer Protection Act, 2002'), 'the statutory statement for a direct agreement');
+  const remote = await call('POST', '/agreement/preview', {});
+  assert.ok(!remote.json.text.includes('Your Rights under the Consumer Protection Act, 2002'));
+  assert.ok(remote.json.text.includes('Signing online'));
+  const pdf = await call('POST', '/agreement/preview?pdf=1', { signingMode: 'paper', clientType: 'custom' });
+  assert.strictEqual(pdf.status, 200);
+  assert.strictEqual(pdf.buf.subarray(0, 4).toString(), '%PDF');
+  const odd = await call('POST', '/agreement/preview', { signingMode: 'carrier pigeon', clientType: 42 });
+  assert.strictEqual(odd.status, 200, 'unknown sample options fall back to the defaults');
+  const statement = await call('POST', '/agreement/preview?pdf=1', { signingMode: 'in_person', body: DEFAULTS.agreement.body.replace('{{> planAtAGlance}}', `${'Long paragraph. '.repeat(400)}\n\n{{> planAtAGlance}}`) });
+  assert.strictEqual(statement.status, 409, 'a first page that pushes the statement off page 2');
+  assert.strictEqual(statement.json.error, 'statement_overflow');
+});
+
+t('close the test server and restore the email seams', async () => {
   Object.assign(emailsMod._deps, savedEmailDeps);
-  await new Promise((r) => server.close(r));
+  restoreDeps();
+  if (server) await new Promise((r) => server.close(r));
 });
 
 module.exports = done();

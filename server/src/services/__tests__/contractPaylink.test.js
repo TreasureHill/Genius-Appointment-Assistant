@@ -6,9 +6,10 @@ const paylink = require('../contracts/paylink');
 const { signPortalToken, verifyPortalToken } = require('../../middleware/portalAuth');
 
 // The magic "set up your payment" link: signing, verification (expiry,
-// tampering, audience, tokenVersion revocation) and issuing links for a
-// contract. No database: the PortalUser lookup, the contract model, the
-// portal-user upsert and the email sender are injected through paylink._deps.
+// tampering, audience, tokenVersion revocation, the contract still awaiting
+// payment) and issuing links for a contract. No database: the PortalUser
+// lookup, the contract status lookup, the contract model, the portal-user
+// upsert and the email sender are injected through paylink._deps.
 // Every file of the suite shares one process (runContracts.js), so the real
 // deps are snapshotted here and put back by the last test of this file.
 const savedDeps = { ...paylink._deps };
@@ -22,12 +23,20 @@ const CONTRACT_ID = '64b000000000000000000001';
 const OTHER_CONTRACT = '64b000000000000000000002';
 let users = {};
 paylink._deps.loadPortalUser = async (id) => users[String(id)] || null;
+// A pay link is only accepted while its contract awaits payment (§5.4).
+const freshContracts = () => ({
+  [CONTRACT_ID]: { _id: CONTRACT_ID, status: 'awaiting_payment' },
+  [OTHER_CONTRACT]: { _id: OTHER_CONTRACT, status: 'awaiting_payment' },
+});
+let contracts = freshContracts();
+paylink._deps.loadContract = async (id) => contracts[String(id)] || null;
 
 function reset() {
   clock = new Date('2026-12-01T15:00:00Z');
   users = {
     [USER_ID]: { _id: USER_ID, email: 'jane@example.com', name: 'Jane', tokenVersion: 0, passwordHash: '', passwordSetAt: null, disabled: false, contracts: [CONTRACT_ID] },
   };
+  contracts = freshContracts();
 }
 const user = () => users[USER_ID];
 const decode = (token) => jwt.decode(token);
@@ -154,6 +163,39 @@ t('a database error is rethrown (5xx), only a malformed id reads as an invalid l
     await assert.rejects(() => paylink.verifyPayLink(token), (e) => e.code === 'invalid_token');
   } finally {
     paylink._deps.loadPortalUser = realLoad;
+  }
+});
+t('a contract that no longer awaits payment answers link_not_needed (409), after every other check', async () => {
+  reset();
+  const token = paylink.signPayLink({ userId: USER_ID, contractId: CONTRACT_ID });
+  assert.strictEqual((await paylink.verifyPayLink(token)).contractStatus, 'awaiting_payment');
+  for (const status of ['active', 'past_due', 'canceled', 'voided', 'sent']) {
+    contracts[CONTRACT_ID].status = status;
+    await assert.rejects(
+      () => paylink.verifyPayLink(token),
+      (e) => e.code === 'link_not_needed' && e.status === 409 && e.contractStatus === status && /no longer needed/.test(e.message),
+      status
+    );
+  }
+  // A revoked link stays "invalid": only a genuine link learns that its contract moved on.
+  user().tokenVersion = 5;
+  await assert.rejects(() => paylink.verifyPayLink(token), (e) => e.code === 'invalid_token');
+  // Gone, or a malformed id at the lookup → invalid; a database error → rethrown.
+  reset();
+  delete contracts[CONTRACT_ID];
+  await assert.rejects(() => paylink.verifyPayLink(token), (e) => e.code === 'invalid_token');
+  const realLoad = paylink._deps.loadContract;
+  try {
+    paylink._deps.loadContract = async () => {
+      throw Object.assign(new Error('Cast to ObjectId failed'), { name: 'CastError' });
+    };
+    await assert.rejects(() => paylink.verifyPayLink(token), (e) => e.code === 'invalid_token');
+    paylink._deps.loadContract = async () => {
+      throw new Error('connection closed');
+    };
+    await assert.rejects(() => paylink.verifyPayLink(token), (e) => e.message === 'connection closed');
+  } finally {
+    paylink._deps.loadContract = realLoad;
   }
 });
 t('tokenVersion: a reset revokes the link; the password set with the INVITE link does not', async () => {
@@ -459,13 +501,14 @@ const SettingModel = require('../../models/Setting');
 const portalRouter = require('../../routes/portal');
 const h = portalRouter.helpers;
 
-t('helpers: document kinds (code sheet gated), summary account fields, brand defaults', () => {
+t('helpers: stored document kinds (never a code sheet), summary account fields, brand defaults', () => {
   assert.strictEqual(h.isPortalDocumentKind('welcome_packet'), true);
-  assert.strictEqual(h.isPortalDocumentKind('code_sheet'), false, 'off by default');
-  assert.strictEqual(h.isPortalDocumentKind('code_sheet', { alarm: { codeSheetInPortal: true } }), true);
-  assert.strictEqual(h.isPortalDocumentKind('code_sheet', { alarm: { codeSheetInPortal: 'yes' } }), false, 'strictly true');
+  // The code sheet is generated on demand behind the password (§4.6): a
+  // stored one is never served, whatever codeSheetInPortal says.
+  assert.strictEqual(h.isPortalDocumentKind('code_sheet'), false);
+  assert.strictEqual(h.isPortalDocumentKind('code_sheet', { alarm: { codeSheetInPortal: true } }), false);
   assert.deepStrictEqual(h.portalDocumentKinds(null), ['agreement_signed', 'certificate', 'welcome_packet']);
-  assert.deepStrictEqual(h.portalDocumentKinds({ alarm: { codeSheetInPortal: true } }), ['agreement_signed', 'certificate', 'welcome_packet', 'code_sheet']);
+  assert.deepStrictEqual(h.portalDocumentKinds({ alarm: { codeSheetInPortal: true } }), ['agreement_signed', 'certificate', 'welcome_packet']);
   const c = {
     _id: CONTRACT_ID,
     number: 'GA-1',
@@ -483,7 +526,7 @@ t('helpers: document kinds (code sheet gated), summary account fields, brand def
     { kind: 'agreement_unsigned', filename: 'u.pdf', size: 1 },
   ];
   assert.deepStrictEqual(h.publicContract(c, { documents: docs }).documents.map((d) => d.kind), ['welcome_packet']);
-  assert.deepStrictEqual(h.publicContract(c, { documents: docs, setting: { alarm: { codeSheetInPortal: true } } }).documents.map((d) => d.kind), ['welcome_packet', 'code_sheet']);
+  assert.deepStrictEqual(h.publicContract(c, { documents: docs, setting: { alarm: { codeSheetInPortal: true } } }).documents.map((d) => d.kind), ['welcome_packet']);
   assert.strictEqual(h.publicContract(c, { documents: docs }).documents[0].label, 'Welcome packet');
   assert.strictEqual(h.publicContract(c, { documents: docs }).system.panelModel, 'IQ4');
   assert.ok(!('codesVersion' in h.publicContract(c, {})), 'code bookkeeping stays admin-side');
@@ -491,7 +534,34 @@ t('helpers: document kinds (code sheet gated), summary account fields, brand def
   assert.strictEqual(brand.companyName, 'Apex Surveillance');
   assert.strictEqual(brand.primaryColor, '#F5A800');
   assert.strictEqual(brand.logoUrl, '/api/brand/logo');
-  assert.deepStrictEqual(Object.keys(brand).sort(), ['companyName', 'darkColor', 'email', 'logoUrl', 'phone', 'portalTitle', 'primaryColor', 'tagline', 'website']);
+  assert.deepStrictEqual(Object.keys(brand).sort(), [
+    'address',
+    'companyName',
+    'darkColor',
+    'email',
+    'emergencyNumber',
+    'legalName',
+    'logoUrl',
+    'monitoringCentreName',
+    'monitoringCentrePhone',
+    'monitoringCentrePhoneDigits',
+    'officeHours',
+    'phone',
+    'phoneDigits',
+    'portalTitle',
+    'primaryColor',
+    'tagline',
+    'website',
+  ]);
+  // §5.3 fields: schema defaults, digits only for dialling, never an empty emergency number.
+  assert.strictEqual(brand.emergencyNumber, '911');
+  assert.strictEqual(brand.monitoringCentreName, 'Apex Monitoring');
+  assert.strictEqual(brand.phoneDigits, '18444202739');
+  const centre = h.publicBrand({ alarm: { brand: { monitoringCentrePhone: '1-800-555-0100', monitoringCentrePhoneDigits: '1 (800) 555-0100', emergencyNumber: ' ', legalName: '' } } });
+  assert.strictEqual(centre.monitoringCentrePhoneDigits, '18005550100');
+  assert.strictEqual(centre.monitoringCentrePhone, '1-800-555-0100');
+  assert.strictEqual(centre.emergencyNumber, '911');
+  assert.strictEqual(centre.legalName, 'Apex Surveillance', 'a blank legal name reads as the company name');
   const custom = h.publicBrand({ alarm: { brand: { companyName: 'Acme Alarms', tagline: '', primaryColor: 'red', emailFromName: 'secret', logoAsset: 'logo' } } });
   assert.strictEqual(custom.companyName, 'Acme Alarms');
   assert.strictEqual(custom.tagline, '', 'a deliberately blank tagline stays blank');
@@ -591,6 +661,19 @@ t('POST /auth/paylink: a valid link starts a PAY-scoped portal session and point
   assert.strictEqual(verifyPortalToken(signPortalToken(user())).scope, 'full');
   assert.strictEqual(jwt.decode(signPortalToken(user())).scope, undefined);
   assert.notStrictEqual(cookieToken, token);
+});
+t('POST /auth/paylink: a link whose agreement no longer awaits payment is 409 link_not_needed, no session', async () => {
+  reset();
+  events.length = 0;
+  const url = paylink.payNowUrl({ _id: CONTRACT_ID }, user());
+  const token = decodeURIComponent(url.split('#t=')[1]);
+  contracts[CONTRACT_ID].status = 'active';
+  const r = await call('POST', '/auth/paylink', { token });
+  assert.strictEqual(r.status, 409);
+  assert.deepStrictEqual(r.json, { error: 'link_not_needed', message: 'This payment link is no longer needed. Sign in to see your account.', next: '/portal/login' });
+  assert.strictEqual(r.headers.get('set-cookie'), null, 'no session for a link that is not needed');
+  assert.strictEqual(events.length, 0, 'nothing logged as a login');
+  reset();
 });
 t('stop test server + restore models', async () => {
   PortalUserModel.findById = realStatics.findById;

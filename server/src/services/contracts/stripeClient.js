@@ -14,10 +14,19 @@ const pricing = require('./pricing');
 // by the sync) → active price with the package's lookup_key.
 // Disabled packages are still resolved (an unpaid contract may hold one) but a
 // missing price for them is a note, not a gate failure; a present one must
-// still match (never charge a wrong amount). Checkout for ONE contract calls
-// assertCatalog({ package }) so a disabled package without a price gets a clear
-// stripe_catalog_mismatch instead of an undefined price id sent to Stripe.
-// Both caches remember pricing.configVersion(): a price edit here or in another
+// still match (never charge a wrong amount).
+//
+// Checkout for ONE contract (docs/clients-portal-design.md §2.3) checks only
+// what that checkout uses: requireTaxRate() always, requirePrice(key) when it
+// charges the catalog price id. An unsynced or disabled plan therefore blocks
+// its own catalog-priced checkouts and nothing else. Custom plans (c_ keys),
+// plans no longer in Settings and signed amounts that differ from the catalog
+// are charged as an inline price_data on a product: the catalog plan's own
+// product when its price resolves, else the shared "Alarm monitoring — custom
+// plan" product (ensureCustomProduct, one per Stripe mode, id kept in
+// Setting.alarm.stripe.customProduct). verifyCatalog / assertCatalog remain the
+// whole-catalog health check for Settings and the boot log.
+// The caches remember pricing.configVersion(): a price edit here or in another
 // process (pricing.watchConfiguredPricing) makes them stale at once.
 //
 // Owner: Stripe track (tests: contractStripe.test.js). `stripe()`,
@@ -84,8 +93,22 @@ const CATALOG_FAIL_TTL_MS = 60 * 1000;
 // a price created by hand before the bootstrap ('unspecified') is fine.
 const OK_TAX_BEHAVIORS = ['exclusive', 'unspecified', null, undefined];
 
-let priceCache = null; // { at, prices, notes, version }
+let priceCache = null; // { at, prices, notes, problems, version }
 let catalogCache = null; // { at, result, version }
+let taxCache = null; // { at, result: {taxRateId, problems}, version }
+let customProductCache = null; // { at, key, mode, id }
+
+// The shared Stripe product custom plans hang off (§2.3). Customer-visible on
+// invoices, so it names the service, not the company.
+const CUSTOM_PRODUCT_NAME = 'Alarm monitoring — custom plan';
+const CUSTOM_PRODUCT_MARKER = 'alarm_custom_plan_v1';
+const CUSTOM_PRODUCT_TTL_MS = 10 * 60 * 1000;
+
+// Models are reached lazily (and swappable in tests): this module is loaded by
+// scripts that never touch Mongo.
+const deps = {
+  Setting: () => require('../../models/Setting'),
+};
 
 // A cache entry is usable while it is younger than `ttl` and the price list
 // has not been reconfigured since it was computed.
@@ -101,17 +124,14 @@ function envPriceOverride(key) {
   return '';
 }
 
-/**
- * Resolve the monthly price of every configured package (env id override →
- * Settings stripePriceId → prices.list({lookup_keys})). Cached for the process
- * (~10 min); pass force to refresh. The map is keyed by package key.
- * @param {{force?: boolean}} [opts]
- * @returns {Promise<Record<string, import('stripe').Stripe.Price>>}
- * @throws not_configured | stripe_catalog_mismatch (an ENABLED package has no price)
- */
-async function resolvePrices({ force = false } = {}) {
+// Every configured package's price as far as it resolves, with the problems
+// (an ENABLED package without a price) and notes, cached either way: a
+// failure for one plan must not stop the others from resolving.
+async function resolveAll({ force = false } = {}) {
   const s = requireStripe();
-  if (!force && cacheFresh(priceCache, PRICE_TTL_MS)) return priceCache.prices;
+  if (!force && priceCache && cacheFresh(priceCache, priceCache.problems.length ? CATALOG_FAIL_TTL_MS : PRICE_TTL_MS)) {
+    return priceCache;
+  }
   const version = pricing.configVersion();
   const packages = pricing.getPackages();
   const prices = {};
@@ -157,46 +177,67 @@ async function resolvePrices({ force = false } = {}) {
       else notes.push(`${pkg.label} (disabled): no active price with lookup_key ${pkg.lookupKey}`);
     }
   }
-  if (problems.length) throw contractError('stripe_catalog_mismatch', problems.join('; '), { problems, notes });
-  priceCache = { at: Date.now(), prices, notes, version };
-  return prices;
+  priceCache = { at: Date.now(), prices, notes, problems, version };
+  return priceCache;
 }
 
 /**
- * Pure: everything wrong with the catalog compared with the configured prices.
- * `packages` / `tax` default to the live configuration (pricing.getPackages()
- * / getTax()); pass them explicitly for a fully pure check.
- * @param {{prices: Record<string, object>, taxRate?: object|null, taxRateId?: string, mode?: string, packages?: Array<object>, tax?: {taxBps: number, taxLabel: string}}} a
- * @returns {string[]} empty when the catalog matches
+ * Resolve the monthly price of every configured package (env id override →
+ * Settings stripePriceId → prices.list({lookup_keys})). Cached for the process
+ * (~10 min, 1 min after a failure); pass force to refresh. The map is keyed by
+ * package key.
+ * @param {{force?: boolean}} [opts]
+ * @returns {Promise<Record<string, import('stripe').Stripe.Price>>}
+ * @throws not_configured | stripe_catalog_mismatch (an ENABLED package has no price)
  */
-function catalogProblems({ prices = {}, taxRate = null, taxRateId = '', mode = '', packages = pricing.getPackages(), tax = pricing.getTax() }) {
+async function resolvePrices({ force = false } = {}) {
+  const r = await resolveAll({ force });
+  if (r.problems.length) {
+    throw contractError('stripe_catalog_mismatch', r.problems.join('; '), { problems: [...r.problems], notes: [...r.notes] });
+  }
+  return r.prices;
+}
+
+/**
+ * Pure: what is wrong with one package's Stripe price compared with the
+ * configured package (amount, currency, monthly, active, tax_behavior, mode).
+ * @param {object} pkg configured package {key, label, unitCents}
+ * @param {object} p Stripe price
+ * @param {{mode?: string, currency?: string, tax?: {taxLabel: string}}} [opts]
+ * @returns {string[]}
+ */
+function priceProblems(pkg, p, { mode = '', currency = pricing.getCurrency(), tax = pricing.getTax() } = {}) {
   const problems = [];
   const live = mode === 'live' ? true : mode === 'test' ? false : null;
-  const currency = pricing.getCurrency();
-  for (const pkg of packages) {
-    const p = prices[pkg.key];
-    if (!p) {
-      // Nobody can newly buy a disabled package, so its missing price is not a gate failure.
-      if (pkg.enabled !== false) problems.push(`${pkg.label}: price not found`);
-      continue;
-    }
-    const name = `${pkg.label} (${p.id})`;
-    if (!p.active) problems.push(`${name}: price is archived`);
-    if (p.unit_amount !== pkg.unitCents) problems.push(`${name}: amount is ${p.unit_amount} cents, expected ${pkg.unitCents}`);
-    if (String(p.currency || '').toLowerCase() !== currency) problems.push(`${name}: currency is ${p.currency}, expected ${currency}`);
-    const r = p.recurring || {};
-    if (p.type && p.type !== 'recurring') problems.push(`${name}: not a recurring price`);
-    if (r.interval !== 'month' || Number(r.interval_count || 1) !== 1) {
-      problems.push(`${name}: billing interval is ${r.interval_count || 1} ${r.interval || 'none'}, expected 1 month`);
-    }
-    if (r.usage_type && r.usage_type !== 'licensed') problems.push(`${name}: metered prices are not supported`);
-    if (!OK_TAX_BEHAVIORS.includes(p.tax_behavior)) {
-      problems.push(`${name}: tax_behavior is ${p.tax_behavior}, expected exclusive (${tax.taxLabel} is added on top)`);
-    }
-    if (live !== null && typeof p.livemode === 'boolean' && p.livemode !== live) {
-      problems.push(`${name}: belongs to ${p.livemode ? 'live' : 'test'} mode but the key is ${mode}`);
-    }
+  const name = `${pkg.label} (${p.id})`;
+  if (!p.active) problems.push(`${name}: price is archived`);
+  if (p.unit_amount !== pkg.unitCents) problems.push(`${name}: amount is ${p.unit_amount} cents, expected ${pkg.unitCents}`);
+  if (String(p.currency || '').toLowerCase() !== currency) problems.push(`${name}: currency is ${p.currency}, expected ${currency}`);
+  const r = p.recurring || {};
+  if (p.type && p.type !== 'recurring') problems.push(`${name}: not a recurring price`);
+  if (r.interval !== 'month' || Number(r.interval_count || 1) !== 1) {
+    problems.push(`${name}: billing interval is ${r.interval_count || 1} ${r.interval || 'none'}, expected 1 month`);
   }
+  if (r.usage_type && r.usage_type !== 'licensed') problems.push(`${name}: metered prices are not supported`);
+  if (!OK_TAX_BEHAVIORS.includes(p.tax_behavior)) {
+    problems.push(`${name}: tax_behavior is ${p.tax_behavior}, expected exclusive (${tax.taxLabel} is added on top)`);
+  }
+  if (live !== null && typeof p.livemode === 'boolean' && p.livemode !== live) {
+    problems.push(`${name}: belongs to ${p.livemode ? 'live' : 'test'} mode but the key is ${mode}`);
+  }
+  return problems;
+}
+
+/**
+ * Pure: what is wrong with the Stripe tax rate (STRIPE_TAX_RATE_ID) compared
+ * with the configured tax: set, found, the configured percentage, exclusive,
+ * active, same mode as the key. The one check every checkout needs.
+ * @param {{taxRate?: object|null, taxRateId?: string, mode?: string, tax?: {taxBps: number}}} a
+ * @returns {string[]}
+ */
+function taxRateProblems({ taxRate = null, taxRateId = '', mode = '', tax = pricing.getTax() } = {}) {
+  const problems = [];
+  const live = mode === 'live' ? true : mode === 'test' ? false : null;
   const expectedPct = tax.taxBps / 100;
   if (!taxRateId) {
     problems.push('STRIPE_TAX_RATE_ID is not set (run Sync prices to Stripe, then set it in .env)');
@@ -211,6 +252,29 @@ function catalogProblems({ prices = {}, taxRate = null, taxRateId = '', mode = '
       problems.push(`Tax rate ${taxRateId}: belongs to ${taxRate.livemode ? 'live' : 'test'} mode but the key is ${mode}`);
     }
   }
+  return problems;
+}
+
+/**
+ * Pure: everything wrong with the catalog compared with the configured prices.
+ * `packages` / `tax` default to the live configuration (pricing.getPackages()
+ * / getTax()); pass them explicitly for a fully pure check.
+ * @param {{prices: Record<string, object>, taxRate?: object|null, taxRateId?: string, mode?: string, packages?: Array<object>, tax?: {taxBps: number, taxLabel: string}}} a
+ * @returns {string[]} empty when the catalog matches
+ */
+function catalogProblems({ prices = {}, taxRate = null, taxRateId = '', mode = '', packages = pricing.getPackages(), tax = pricing.getTax() }) {
+  const problems = [];
+  const currency = pricing.getCurrency();
+  for (const pkg of packages) {
+    const p = prices[pkg.key];
+    if (!p) {
+      // Nobody can newly buy a disabled package, so its missing price is not a gate failure.
+      if (pkg.enabled !== false) problems.push(`${pkg.label}: price not found`);
+      continue;
+    }
+    problems.push(...priceProblems(pkg, p, { mode, currency, tax }));
+  }
+  problems.push(...taxRateProblems({ taxRate, taxRateId, mode, tax }));
   return problems;
 }
 
@@ -231,17 +295,10 @@ async function verifyCatalog({ force = false } = {}) {
     return catalogCache.result;
   }
   const version = pricing.configVersion();
-  let prices = {};
-  const problems = [];
-  const notes = [];
-  try {
-    prices = await resolvePrices({ force });
-    notes.push(...((priceCache && priceCache.notes) || []));
-  } catch (err) {
-    if (err.code !== 'stripe_catalog_mismatch') throw err;
-    problems.push(...(err.problems || [err.message]));
-    notes.push(...(err.notes || []));
-  }
+  const resolved = await resolveAll({ force });
+  const prices = resolved.prices;
+  const problems = [...resolved.problems];
+  const notes = [...resolved.notes];
   const taxRateId = env.stripe.taxRateId;
   let taxRate = null;
   if (taxRateId) {
@@ -269,6 +326,9 @@ async function verifyCatalog({ force = false } = {}) {
 
 /**
  * verifyCatalog() or throw contractError('stripe_catalog_mismatch', …, {problems}).
+ * The WHOLE catalog must match, so one unsynced plan fails it: checkout uses
+ * requireTaxRate() / requirePrice(key) instead; this stays for callers that
+ * want the all-or-nothing answer.
  * With `package` (the contract's key) the price for THAT package must have
  * resolved too — the gate only requires the enabled ones, and a contract may
  * still be awaiting payment on a package that was disabled after signing.
@@ -292,6 +352,130 @@ async function assertCatalog({ package: pkgKey } = {}) {
     throw contractError('stripe_catalog_mismatch', 'Online payment is temporarily unavailable for this package', { problems: [problem] });
   }
   return { prices: r.prices, taxRateId: r.taxRateId };
+}
+
+/**
+ * The checkout tax gate: STRIPE_TAX_RATE_ID exists in this Stripe mode, is the
+ * configured percentage, exclusive and active (taxRateProblems). Every checkout
+ * needs it, whatever plan it charges. Cached ~10 min (1 min after a failure).
+ * @param {{force?: boolean}} [opts]
+ * @returns {Promise<{taxRateId: string}>}
+ * @throws not_configured | stripe_catalog_mismatch {problems}
+ */
+async function requireTaxRate({ force = false } = {}) {
+  const s = requireStripe();
+  let result = !force && taxCache && cacheFresh(taxCache, taxCache.result.problems.length ? CATALOG_FAIL_TTL_MS : CATALOG_OK_TTL_MS)
+    ? taxCache.result
+    : null;
+  if (!result) {
+    const version = pricing.configVersion();
+    const taxRateId = env.stripe.taxRateId || '';
+    let taxRate = null;
+    if (taxRateId) {
+      try {
+        taxRate = await s.taxRates.retrieve(taxRateId);
+      } catch (err) {
+        if (!isMissingResource(err)) throw err;
+      }
+    }
+    result = { taxRateId, problems: taxRateProblems({ taxRate, taxRateId, mode: env.stripe.mode }) };
+    taxCache = { at: Date.now(), result, version };
+  }
+  if (result.problems.length) {
+    throw contractError('stripe_catalog_mismatch', 'Online payment is temporarily unavailable (Stripe tax rate check failed)', {
+      problems: [...result.problems],
+    });
+  }
+  return { taxRateId: result.taxRateId };
+}
+
+/**
+ * The checkout price gate for ONE catalog plan charged at its catalog price:
+ * the plan is configured (enabled or not), its Stripe price resolved and
+ * matches it (priceProblems). Other plans' problems never matter here.
+ * @param {string} key package key
+ * @returns {Promise<{priceId: string, productId: string}>} productId '' when the listed price does not carry it
+ * @throws not_configured | stripe_catalog_mismatch {problems}
+ */
+async function requirePrice(key) {
+  const pkg = pricing.getPackage(key);
+  if (!pkg) {
+    throw contractError('stripe_catalog_mismatch', 'Online payment is temporarily unavailable for this package', {
+      problems: [`${String(key)}: this package is no longer configured; add it back under Settings → Packages (disabled is fine) and run "Sync prices to Stripe".`],
+    });
+  }
+  const r = await resolveAll();
+  const price = r.prices[pkg.key];
+  if (!price) {
+    const problem = pkg.enabled === false
+      ? `${pkg.label}: Stripe has no active price for this package (it is disabled). Re-enable it under Settings → Packages and run "Sync prices to Stripe", or enter its Stripe price id, then retry.`
+      : `${pkg.label}: no active Stripe price for this package (run "Sync prices to Stripe")`;
+    throw contractError('stripe_catalog_mismatch', 'Online payment is temporarily unavailable for this package', { problems: [problem] });
+  }
+  const problems = priceProblems(pkg, price, { mode: env.stripe.mode });
+  if (problems.length) {
+    throw contractError('stripe_catalog_mismatch', 'Online payment is temporarily unavailable for this package', { problems });
+  }
+  const product = price.product;
+  return { priceId: price.id, productId: typeof product === 'string' ? product : (product && product.id) || '' };
+}
+
+/**
+ * The Stripe price a catalog plan resolved to, whatever its amount (the
+ * snapshot checkout only borrows its product). null when it did not resolve.
+ * Never throws for a catalog problem.
+ * @param {string} key
+ * @returns {Promise<object|null>}
+ */
+async function catalogPriceFor(key) {
+  const r = await resolveAll();
+  return (key && r.prices[key]) || null;
+}
+
+const stripeModeKey = () => (env.stripe.mode === 'live' ? 'live' : 'test');
+
+/**
+ * The shared product for custom plans and custom prices (§2.3), one per Stripe
+ * mode: Setting.alarm.stripe.customProduct[test|live]. The stored id is
+ * verified with products.retrieve (active, same livemode as the key) before
+ * use; a missing (resource_missing), archived or other-mode product is
+ * replaced by a new one. The idempotency key carries the id it replaces, so a
+ * double click creates one product while a later replacement is a new one.
+ * @param {{force?: boolean}} [opts]
+ * @returns {Promise<string>} product id
+ * @throws not_configured
+ */
+async function ensureCustomProduct({ force = false } = {}) {
+  const s = requireStripe();
+  const mode = stripeModeKey();
+  const key = env.stripe.secretKey || '';
+  const c = customProductCache;
+  if (!force && c && c.mode === mode && c.key === key && Date.now() - c.at < CUSTOM_PRODUCT_TTL_MS) return c.id;
+  const Setting = deps.Setting();
+  const stored = await Setting.findOne({ key: 'singleton' }).select('alarm.stripe.customProduct').lean();
+  const storedId = String((stored && stored.alarm && stored.alarm.stripe && stored.alarm.stripe.customProduct && stored.alarm.stripe.customProduct[mode]) || '');
+  let id = '';
+  if (storedId) {
+    try {
+      const p = await s.products.retrieve(storedId);
+      const live = expectedLivemode();
+      const sameMode = live === null || typeof p.livemode !== 'boolean' || p.livemode === live;
+      if (p && p.active && !p.deleted && sameMode) id = p.id;
+    } catch (err) {
+      if (!isMissingResource(err)) throw err;
+    }
+  }
+  if (!id) {
+    const p = await s.products.create(
+      { name: CUSTOM_PRODUCT_NAME, metadata: { app: CUSTOM_PRODUCT_MARKER } },
+      { idempotencyKey: `custom-product-${mode}-${storedId || 'first'}` }
+    );
+    id = p.id;
+    await Setting.updateOne({ key: 'singleton' }, { $set: { [`alarm.stripe.customProduct.${mode}`]: id } });
+    console.log(`[contracts] Stripe custom-plan product ${storedId ? `${storedId} replaced by` : 'created:'} ${id} (${mode} mode)`);
+  }
+  customProductCache = { at: Date.now(), key, mode, id };
+  return id;
 }
 
 // Stripe error text is shown in Settings. Stripe already masks keys in its
@@ -341,6 +525,7 @@ async function verifyStripe() {
 function invalidateCatalogCache() {
   priceCache = null;
   catalogCache = null;
+  taxCache = null;
 }
 
 // Tests only: inject a fake client (or null to go back to the real one) and
@@ -348,6 +533,7 @@ function invalidateCatalogCache() {
 function _setClientForTests(fake) {
   client = fake || null;
   invalidateCatalogCache();
+  customProductCache = null;
 }
 
 module.exports = {
@@ -359,9 +545,17 @@ module.exports = {
   resolvePrices,
   verifyCatalog,
   assertCatalog,
+  requireTaxRate,
+  requirePrice,
+  catalogPriceFor,
+  ensureCustomProduct,
+  CUSTOM_PRODUCT_NAME,
   verifyStripe,
   catalogProblems,
+  priceProblems,
+  taxRateProblems,
   safeStripeMessage,
   invalidateCatalogCache,
   _setClientForTests,
+  _deps: deps,
 };

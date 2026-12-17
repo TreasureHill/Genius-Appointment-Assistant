@@ -351,10 +351,213 @@ async function seedDocumentTemplates() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Clients, plans and monitoring setup (docs/clients-portal-design.md §12).
+// Each step is idempotent, logs with [migration], returns what it did and
+// never throws: a failure is logged and startup continues. Models are
+// injectable for the tests (contractClients.test.js).
+// ---------------------------------------------------------------------------
+
+const contractModel = () => require('../models/AlarmContract');
+
+// Contracts stored before clients existed have no clientKey / clientType.
+// {$in: [null, '']} also matches a missing field.
+const CONTRACT_CLIENTS_MISSING = Object.freeze({
+  $or: [{ clientKey: { $in: [null, ''] } }, { clientType: { $in: [null, ''] } }],
+});
+const HAS_LOT = { $eq: [{ $type: '$lot' }, 'objectId'] };
+// Pipeline update (two stages: the key reads the type set by the first). A
+// stored value is kept; a lot contract becomes 'lot:<lotId>', anything
+// without a lot a custom client keyed by its own id.
+const CONTRACT_CLIENTS_FILL = Object.freeze([
+  {
+    $set: {
+      clientType: { $cond: [{ $in: ['$clientType', ['lot', 'custom']] }, '$clientType', { $cond: [HAS_LOT, 'lot', 'custom'] }] },
+    },
+  },
+  {
+    $set: {
+      clientKey: {
+        $cond: [
+          { $and: [{ $eq: [{ $type: '$clientKey' }, 'string'] }, { $ne: ['$clientKey', ''] }] },
+          '$clientKey',
+          {
+            $cond: [
+              { $and: [{ $eq: ['$clientType', 'lot'] }, HAS_LOT] },
+              { $concat: ['lot:', { $toString: '$lot' }] },
+              { $concat: ['client:', { $toString: '$_id' }] },
+            ],
+          },
+        ],
+      },
+    },
+  },
+]);
+// MongoDB error codes a missing index / collection answers with.
+const INDEX_NOT_FOUND = 27;
+const NAMESPACE_NOT_FOUND = 26;
+
+/**
+ * Migration 1: give every stored contract its household key and client type
+ * ('lot:<lotId>', 'lot'), drop the old one-current-contract-per-lot index
+ * (a lot-less contract would index as lot null and collide with every other
+ * one) and build the schema's indexes, one_current_per_client included.
+ * Mongoose never drops an index on its own, so the drop is explicit.
+ * @param {{AlarmContract?: object}} [deps]
+ * @returns {Promise<{filled: number, droppedLotIndex: boolean, indexesBuilt: boolean, failed: number}>}
+ */
+async function migrateContractClients({ AlarmContract = contractModel() } = {}) {
+  const result = { filled: 0, droppedLotIndex: false, indexesBuilt: false, failed: 0 };
+  try {
+    const r = await AlarmContract.collection.updateMany({ ...CONTRACT_CLIENTS_MISSING }, CONTRACT_CLIENTS_FILL.map((s) => ({ ...s })));
+    result.filled = (r && r.modifiedCount) || 0;
+    if (result.filled) console.log(`[migration] contracts: household keys filled on ${result.filled} contract(s)`);
+  } catch (err) {
+    result.failed += 1;
+    console.error('[migration] contracts: could not fill household keys:', err.message);
+  }
+  try {
+    await AlarmContract.collection.dropIndex('one_current_per_lot');
+    result.droppedLotIndex = true;
+    console.log('[migration] contracts: dropped the one_current_per_lot index (now one current contract per household)');
+  } catch (err) {
+    const code = err && err.code;
+    const missing = code === INDEX_NOT_FOUND || code === NAMESPACE_NOT_FOUND || /index not found|ns not found/i.test(String(err && err.message));
+    if (!missing) {
+      result.failed += 1;
+      console.error('[migration] contracts: could not drop the one_current_per_lot index:', err.message);
+    }
+  }
+  try {
+    await AlarmContract.createIndexes();
+    result.indexesBuilt = true;
+  } catch (err) {
+    result.failed += 1;
+    console.error('[migration] contracts: could not build the indexes:', err.message);
+  }
+  return result;
+}
+
+/**
+ * Migration 3: Setting.alarm.setupFeatureStartedAt = now when unset (the
+ * release of homeowner setup; reminders only go to contracts signed after
+ * it). Raw collection, so it must run after migrateAlarmDefaults (which only
+ * writes the alarm group when none is stored).
+ * @param {{Setting?: object, now?: Date}} [deps]
+ * @returns {Promise<{set: boolean, startedAt: (Date|null)}>}
+ */
+async function ensureSetupFeatureStart({ Setting: SettingModel = Setting, now = new Date() } = {}) {
+  const result = { set: false, startedAt: null };
+  try {
+    const r = await SettingModel.collection.updateOne(
+      { key: 'singleton', 'alarm.setupFeatureStartedAt': { $in: [null] } },
+      { $set: { 'alarm.setupFeatureStartedAt': now } }
+    );
+    result.set = Boolean(r && r.modifiedCount);
+    const doc = await SettingModel.collection.findOne({ key: 'singleton' }, { projection: { 'alarm.setupFeatureStartedAt': 1 } });
+    const at = doc && doc.alarm && doc.alarm.setupFeatureStartedAt;
+    result.startedAt = at instanceof Date && !Number.isNaN(at.getTime()) ? at : null;
+    if (result.set) console.log(`[migration] monitoring setup: feature start recorded (${result.startedAt ? result.startedAt.toISOString() : 'now'})`);
+    else if (!doc) console.log('[migration] monitoring setup: no settings document yet; the feature start is recorded on the next boot');
+  } catch (err) {
+    console.error('[migration] monitoring setup: could not record the feature start:', err.message);
+  }
+  return result;
+}
+
+// Contracts signed before setup existed with no setup status yet.
+const legacySetupFilter = (startedAt) => ({
+  signedAt: { $type: 'date', $lt: startedAt },
+  'alarm.setup.status': { $in: [null, ''] },
+});
+const HAS_SETUP_DATA = Object.freeze({ $or: [{ 'alarm.codesVersion': { $gt: 0 } }, { 'alarm.callList.0': { $exists: true } }] });
+
+/**
+ * Migration 2: contracts signed before the release get an explicit setup
+ * status ('submitted' when they have codes or contacts, else 'legacy', which
+ * never gets setup reminders), and active / past_due / unpaid ones get
+ * monitoringStartedAt = alarm.installedOn || billing.firstPaidAt. Only
+ * contracts signed before Setting.alarm.setupFeatureStartedAt are touched,
+ * so a contract signed after the release is never marked legacy; without a
+ * start date nothing is done (next boot).
+ * @param {{AlarmContract?: object, startedAt?: Date|null}} [deps]
+ * @returns {Promise<{submitted: number, legacy: number, monitoringStarted: number, skipped: boolean, failed: number}>}
+ */
+async function migrateLegacySetup({ AlarmContract = contractModel(), startedAt = null } = {}) {
+  const result = { submitted: 0, legacy: 0, monitoringStarted: 0, skipped: false, failed: 0 };
+  if (!(startedAt instanceof Date) || Number.isNaN(startedAt.getTime())) {
+    result.skipped = true;
+    console.log('[migration] monitoring setup: no feature start date, legacy contracts are labelled on the next boot');
+    return result;
+  }
+  const base = legacySetupFilter(startedAt);
+  try {
+    const r = await AlarmContract.collection.updateMany({ $and: [base, HAS_SETUP_DATA] }, { $set: { 'alarm.setup.status': 'submitted' } });
+    result.submitted = (r && r.modifiedCount) || 0;
+  } catch (err) {
+    result.failed += 1;
+    console.error('[migration] monitoring setup: could not mark contracts with codes or contacts:', err.message);
+  }
+  try {
+    // After the step above: whatever is still unlabelled has no setup data.
+    const r = await AlarmContract.collection.updateMany({ ...base }, { $set: { 'alarm.setup.status': 'legacy' } });
+    result.legacy = (r && r.modifiedCount) || 0;
+  } catch (err) {
+    result.failed += 1;
+    console.error('[migration] monitoring setup: could not mark legacy contracts:', err.message);
+  }
+  try {
+    const r = await AlarmContract.collection.updateMany(
+      {
+        signedAt: { $type: 'date', $lt: startedAt },
+        status: { $in: ['active', 'past_due', 'unpaid'] },
+        monitoringStartedAt: { $in: [null] },
+        $or: [{ 'alarm.installedOn': { $type: 'date' } }, { 'billing.firstPaidAt': { $type: 'date' } }],
+      },
+      [{ $set: { monitoringStartedAt: { $ifNull: ['$alarm.installedOn', '$billing.firstPaidAt'] }, monitoringStartedBy: 'migration' } }]
+    );
+    result.monitoringStarted = (r && r.modifiedCount) || 0;
+  } catch (err) {
+    result.failed += 1;
+    console.error('[migration] monitoring setup: could not record monitoring start dates:', err.message);
+  }
+  if (result.submitted || result.legacy || result.monitoringStarted) {
+    console.log(
+      `[migration] monitoring setup: ${result.submitted} contract(s) marked submitted, ${result.legacy} legacy; monitoring start date recorded on ${result.monitoringStarted}`
+    );
+  }
+  return result;
+}
+
+/**
+ * Migration 4 (optional): templates.upgradeDefaults() when this build has it
+ * (emails and documents only; it never replaces the agreement). Missing or
+ * failing = logged, startup continues.
+ * @param {{templates?: object}} [deps]
+ * @returns {Promise<object>}
+ */
+async function upgradeTemplateDefaults({ templates } = {}) {
+  try {
+    const t = templates || require('../services/contracts/templates');
+    if (!t || typeof t.upgradeDefaults !== 'function') return { skipped: true, reason: 'not_available' };
+    return (await t.upgradeDefaults()) || {};
+  } catch (err) {
+    console.error('[migration] template defaults upgrade failed:', err.message);
+    return { skipped: true, error: err.message };
+  }
+}
+
 module.exports = {
   seedDocumentTemplates,
   migrateAlarmDefaults,
   migrateAlarmSendWindows,
+  migrateContractClients,
+  ensureSetupFeatureStart,
+  migrateLegacySetup,
+  upgradeTemplateDefaults,
+  // exported for the tests (contractClients.test.js)
+  CONTRACT_CLIENTS_MISSING,
+  CONTRACT_CLIENTS_FILL,
   // exported for the tests (contractSettingsModules.test.js)
   alarmSendWindowsCopy,
   ALARM_SEND_WINDOWS_MISSING,

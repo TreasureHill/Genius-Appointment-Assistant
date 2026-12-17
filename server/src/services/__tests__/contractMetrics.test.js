@@ -22,6 +22,8 @@ function contract(over = {}) {
     status: 'draft',
     needsAttention: '',
     project: P1,
+    // A builder-lot client (a contract without a lot or clientType reads as a custom client).
+    lot: '64d000000000000000000006',
     property: { projectName: 'Sereno', lotNumber: '0006' },
     purchasers: [{ role: 'buyer', name: 'Ann', email: 'ann@x.com' }],
     package: null,
@@ -302,6 +304,111 @@ t('header + one line per row, dollars with 2 decimals', () => {
   assert.ok(lines[0].startsWith('Contract,Status,'));
   assert.ok(lines[1].startsWith('GA-2026-00042,active,,"Ann, Jr",a@x.com,Sereno,0006,smart,32.99,37.28,'));
   assert.strictEqual(m.rowsToCsv([]).split('\r\n').filter(Boolean).length, 1);
+});
+
+group('custom clients, plans and list row fields (design v3 §1.3, §2.2, §9)');
+const customClient = (over = {}) =>
+  contract({
+    clientType: 'custom',
+    project: null,
+    lot: null,
+    property: { address: '14 King St W', city: 'Toronto', province: 'ON', postalCode: 'M5H 1A1' },
+    purchasers: [{ role: 'buyer', name: 'Jane Example', email: 'jane@example.com' }],
+    ...over,
+  });
+t('toRow: clientType + propertyLabel for lot and custom clients; null project / lot tolerated', () => {
+  const lot = m.toRow(contract({ project: { _id: P1, name: 'Sereno' }, lot: { _id: 'l1', lotNumber: '12' } }), NOW);
+  assert.strictEqual(lot.clientType, 'lot');
+  assert.strictEqual(lot.propertyLabel, 'Lot 0006, Sereno', 'the contract\'s property snapshot first');
+  const custom = m.toRow(customClient(), NOW);
+  assert.strictEqual(custom.clientType, 'custom');
+  assert.strictEqual(custom.propertyLabel, '14 King St W, Toronto');
+  assert.deepStrictEqual(custom.project, { _id: null, name: '' });
+  assert.deepStrictEqual(custom.lot, { _id: null, lotNumber: '' });
+});
+t('toRow: a custom plan keeps its signed label and groups as "Custom plan"', () => {
+  const r = m.toRow(customClient({ status: 'active', package: 'c_ab12cd', pricing: { ...smart, unitCents: 4500, label: 'Cottage plan' } }), NOW);
+  assert.strictEqual(r.packageLabel, 'Cottage plan');
+  assert.strictEqual(r.isCustom, true);
+  assert.strictEqual(r.groupKey, 'custom');
+  assert.strictEqual(r.groupLabel, 'Custom plan');
+  const catalog = m.toRow(contract({ package: 'smart', pricing: smart }), NOW);
+  assert.strictEqual(catalog.isCustom, false);
+  assert.strictEqual(catalog.groupKey, 'smart');
+});
+t('toRow: envelope status, sent time, DocuSign check times, signer counts, setup status', () => {
+  const synced = new Date(NOW.getTime() - 4 * 60 * 1000);
+  const connect = new Date(NOW.getTime() - 9 * 60 * 1000);
+  const r = m.toRow(
+    contract({
+      status: 'sent',
+      purchasers: [
+        { name: 'Ann', email: 'ann@x.com', signStatus: 'completed' },
+        { name: 'Bob', email: 'bob@x.com', signStatus: 'delivered' },
+        { name: 'Cy', email: 'cy@x.com', signs: false },
+      ],
+      envelope: { status: 'delivered', sentAt: days(-2), lastSyncedAt: synced, lastConnectAt: connect },
+      alarm: { setup: { status: 'in_progress' } },
+    }),
+    NOW
+  );
+  assert.strictEqual(r.envelopeStatus, 'delivered');
+  assert.strictEqual(r.sentAt.getTime(), days(-2).getTime());
+  assert.strictEqual(r.lastCheckedAt.getTime(), synced.getTime(), 'the later of sync and Connect');
+  assert.strictEqual(r.nextCheckAt.getTime(), synced.getTime() + 15 * 60 * 1000, 'DocuSign allows one check per 15 minutes');
+  assert.deepStrictEqual([r.signersSigned, r.signersTotal], [1, 2], 'non-signers are not counted');
+  assert.strictEqual(r.setupStatus, 'in_progress');
+});
+t('envelopeCheckTimes: final or unsent envelopes are never checked again; a sent one never checked is due now', () => {
+  const at = new Date(NOW.getTime() - 60 * 1000);
+  for (const status of ['completed', 'declined', 'voided', 'created', null]) {
+    const t2 = m.envelopeCheckTimes({ envelope: { status, lastSyncedAt: at } }, NOW);
+    assert.strictEqual(t2.nextCheckAt, null, String(status));
+  }
+  assert.strictEqual(m.envelopeCheckTimes({ envelope: { status: 'sent' } }, NOW).nextCheckAt.getTime(), NOW.getTime());
+  assert.deepStrictEqual(m.envelopeCheckTimes({}, NOW), { lastCheckedAt: null, nextCheckAt: null });
+  const done = m.toRow(contract({ status: 'awaiting_payment', purchasers: [{ name: 'Ann', email: 'a@x.com' }], envelope: { status: 'completed' } }), NOW);
+  assert.deepStrictEqual([done.signersSigned, done.signersTotal, done.setupStatus], [1, 1, ''], 'a completed envelope means every signer signed');
+});
+t('buildListFilter: clientType and the "Custom clients" project bucket', () => {
+  assert.deepStrictEqual(m.buildListFilter({ clientType: 'custom' }, NOW), { isCurrent: true, clientType: 'custom' });
+  assert.deepStrictEqual(m.buildListFilter({ clientType: 'lot' }, NOW), { isCurrent: true, clientType: { $ne: 'custom' } });
+  assert.deepStrictEqual(m.buildListFilter({ clientType: 'bogus' }, NOW), { isCurrent: true });
+  assert.deepStrictEqual(m.buildListFilter({ project: 'custom' }, NOW), { isCurrent: true, clientType: 'custom' });
+  const both = m.buildListFilter({ project: `${P1},custom`, q: 'King' }, NOW);
+  assert.deepStrictEqual(both.$and, [{ $or: [{ project: P1 }, { clientType: 'custom' }] }], 'kept apart from the search $or');
+  assert.ok(Array.isArray(both.$or) && both.$or.some((o) => o['property.city']), 'search covers the city of custom clients');
+  // project=custom + clientType=lot is contradictory: both conditions kept (no rows), never one silently dropped.
+  assert.deepStrictEqual(m.buildListFilter({ project: 'custom', clientType: 'lot' }, NOW), { isCurrent: true, clientType: 'custom', $and: [{ clientType: { $ne: 'custom' } }] });
+  assert.deepStrictEqual(m.projectFilterValues(`${P1},custom,nope`), [P1, 'custom']);
+  assert.strictEqual(m.projectClause([]), null);
+  assert.ok(m.projectClause([P1, P2], { cast: true }).project.$in.every((id) => typeof id === 'object'), 'cast for aggregations');
+});
+t('computeSummary: custom clients in one "Custom clients" bucket; custom plans under "custom" in the mix', () => {
+  const s = m.computeSummary(
+    [
+      contract({ status: 'active', package: 'smart', pricing: smart }),
+      customClient({ status: 'active', package: 'c_ab12cd', pricing: { ...smart, unitCents: 4500 } }),
+      customClient({ status: 'sent' }),
+    ],
+    { now: NOW, projectNames: new Map([[P1, 'Sereno']]) }
+  );
+  assert.deepStrictEqual(s.packageMix, { basic: 0, smart: 1, custom: 1 }, 'every enabled catalog plan listed, custom plans together');
+  const bucket = s.byProject.find((p) => p.projectId === 'custom');
+  assert.deepStrictEqual(bucket, { projectId: 'custom', name: 'Custom clients', active: 1, total: 2, mrrCents: 4500 });
+  assert.ok(s.byProject.some((p) => p.projectId === P1));
+});
+t('contractSummary: in person comes from the signing mode, never clientUserId', () => {
+  const remote = m.contractSummary(contract({ signingMode: 'remote', purchasers: [{ name: 'Ann', email: 'a@x.com', clientUserId: 'u1' }] }), { now: NOW });
+  assert.strictEqual(remote.purchasers[0].inPerson, false, 'app delivery embeds remote signers too');
+  const inPerson = m.contractSummary(contract({ signingMode: 'in_person', purchasers: [{ name: 'Ann', email: 'a@x.com' }] }), { now: NOW });
+  assert.strictEqual(inPerson.purchasers[0].inPerson, true);
+});
+t('CSV: client type, property and plan appended after the existing columns', () => {
+  const header = m.rowsToCsv([]).split('\r\n')[0].split(',');
+  assert.deepStrictEqual(header.slice(-3), ['Client type', 'Property', 'Plan']);
+  const line = m.rowsToCsv([m.toRow(customClient({ package: 'c_ab12cd', pricing: { ...smart, label: 'Cottage plan' } }), NOW)]).split('\r\n')[1];
+  assert.ok(line.endsWith(',custom,"14 King St W, Toronto",Cottage plan'), line);
 });
 
 group('contractSummary (lot card)');

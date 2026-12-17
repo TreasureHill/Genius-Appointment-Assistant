@@ -141,6 +141,25 @@ t('at least one enabled package; non-list / empty / too long lists', () => {
   assert.ok(/At most 12/.test(pricing.validatePackagesInput(many).problems[0].message));
   assert.strictEqual(pricing.validatePackagesInput([null, 5]).problems.length, 2);
 });
+t('catalog keys may not start with c_ (reserved for the plans made for one client, §2.1)', () => {
+  assert.strictEqual(pricing.RESERVED_KEY_PREFIX, 'c_');
+  const { problems } = pricing.validatePackagesInput([
+    { key: 'basic', label: 'Basic', unitCents: 2499 },
+    { key: 'c_ab12cd', label: 'Looks custom', unitCents: 2750 },
+    { key: 'C_Cottage', label: 'Upper case too', unitCents: 2750 },
+    { key: 'cottage', label: 'Starts with c but no underscore', unitCents: 2750 },
+    { key: 'co_op', label: 'Underscore later', unitCents: 2750 },
+  ]);
+  assert.deepStrictEqual(problems.map((p) => p.field), ['packages.1.key', 'packages.2.key']);
+  assert.ok(problems.every((p) => /reserved for custom plans/.test(p.message)));
+  // The combined Settings validator reports it on the same field.
+  const v = pricing.validatePricingInput({ packages: [{ key: 'c_zz99yy', label: 'Z', unitCents: 2499 }] });
+  assert.deepStrictEqual(v.problems.map((p) => p.field), ['packages.0.key']);
+  // configure() refuses it and keeps the live list.
+  const before = pricing.getPackages().map((p) => p.key);
+  assert.throws(() => pricing.configure({ packages: [{ key: 'c_ab12cd', label: 'X', unitCents: 2499 }] }), { code: 'validation_failed' });
+  assert.deepStrictEqual(pricing.getPackages().map((p) => p.key), before);
+});
 t('duplicate lookup keys are a problem', () => {
   const { problems } = pricing.validatePackagesInput([
     { key: 'a1', label: 'A', unitCents: 2499, lookupKey: 'same' },

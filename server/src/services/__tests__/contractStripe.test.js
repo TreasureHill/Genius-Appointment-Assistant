@@ -216,7 +216,8 @@ t('buildCheckoutSessionParams: a snapshot that differs from the catalog → inli
   const same = billing.buildCheckoutSessionParams({ ...base, catalog: { unitCents: 2499, taxBps: 1300, productId: 'prod_basic', currency: 'cad' } });
   assert.deepStrictEqual(same.line_items, [{ price: 'price_basic', quantity: 1, tax_rates: ['txr_hst'] }]);
   assert.ok(!('pricedFrom' in same.metadata));
-  assert.strictEqual(same.subscription_data.description, 'Genius Alarm Monitoring – Basic Monitoring – GA-2026-00042');
+  // Customer-visible: the service, the plan and the number, never a company name (§11).
+  assert.strictEqual(same.subscription_data.description, 'Alarm monitoring – Basic Monitoring – GA-2026-00042');
   // price edited in Settings (and synced) after signing: charge what was signed
   const snap = billing.buildCheckoutSessionParams({ ...base, catalog: { unitCents: 2999, taxBps: 1300, productId: 'prod_basic', currency: 'cad' } });
   assert.deepStrictEqual(snap.line_items, [
@@ -240,6 +241,30 @@ t('buildCheckoutSessionParams: a snapshot that differs from the catalog → inli
   // catalogFor reads the configured package + tax
   assert.deepStrictEqual(billing.catalogFor('smart'), { unitCents: 3299, taxBps: 1300, taxLabel: 'HST', currency: 'cad', productId: '' });
   assert.strictEqual(billing.catalogFor('nope').unitCents, undefined);
+});
+
+t('buildCheckoutSessionParams: a custom plan (no catalog price) is always priced from the signed snapshot on the given product (§2.3)', () => {
+  const nowMs = Date.UTC(2026, 11, 17, 12, 0, 0);
+  const contract = {
+    _id: 'abc124',
+    number: 'GA-2026-00043',
+    package: 'c_ab12cd',
+    offer: [{ key: 'c_ab12cd', source: 'custom', label: 'Cottage plan', desc: '', unitCents: 2750 }],
+    pricing: { unitCents: 2750, taxBps: 1300, taxCents: 358, totalCents: 3108, currency: 'cad', label: 'Cottage plan' },
+  };
+  const catalog = billing.catalogFor('c_ab12cd');
+  assert.strictEqual(catalog.unitCents, undefined, 'not a catalog plan');
+  assert.strictEqual(billing.checkoutPriceMode(contract, catalog), 'snapshot');
+  const p = billing.buildCheckoutSessionParams({ contract, customerId: 'cus_9', priceId: '', taxRateId: 'txr_hst', nowMs, catalog: { ...catalog, productId: 'prod_custom' } });
+  assert.deepStrictEqual(p.line_items, [
+    { price_data: { currency: 'cad', product: 'prod_custom', unit_amount: 2750, recurring: { interval: 'month' }, tax_behavior: 'exclusive' }, quantity: 1, tax_rates: ['txr_hst'] },
+  ]);
+  assert.strictEqual(p.metadata.pricedFrom, 'snapshot');
+  assert.strictEqual(p.metadata.package, 'c_ab12cd');
+  assert.strictEqual(p.subscription_data.description, 'Alarm monitoring – Cottage plan – GA-2026-00043');
+  // a catalog plan sold at a per-client price is a snapshot too (on its own product)
+  const perClient = { ...contract, package: 'basic', offer: [{ key: 'basic', source: 'catalog', label: '', desc: '', unitCents: 1999 }], pricing: { ...contract.pricing, unitCents: 1999, label: 'Basic Monitoring' } };
+  assert.strictEqual(billing.checkoutPriceMode(perClient, billing.catalogFor('basic')), 'snapshot');
 });
 
 group('catalog gate (critique #9)');
@@ -489,9 +514,10 @@ function fakeStripe(h) {
       configurations: { list: rec('portalConfig.list'), create: rec('portalConfig.create') },
     },
     subscriptions: { retrieve: rec('subscriptions.retrieve'), cancel: rec('subscriptions.cancel'), update: rec('subscriptions.update') },
-    invoices: { retrieve: rec('invoices.retrieve'), list: list('invoices.list') },
+    invoices: { retrieve: rec('invoices.retrieve'), list: list('invoices.list'), voidInvoice: rec('invoices.voidInvoice') },
     invoicePayments: { list: list('invoicePayments.list') },
-    refunds: { create: rec('refunds.create') },
+    refunds: { create: rec('refunds.create'), retrieve: rec('refunds.retrieve') },
+    products: { retrieve: rec('products.retrieve'), create: rec('products.create') },
     charges: { retrieve: rec('charges.retrieve'), list: list('charges.list') },
     paymentIntents: { retrieve: rec('paymentIntents.retrieve') },
     events: { retrieve: rec('events.retrieve') },
@@ -622,6 +648,88 @@ t('checkout: a contract signed at an older price is charged the SIGNED amount (p
     assert.strictEqual(db.events.filter((e) => e.type === 'note' && String(e.contract) === String(fresh._id)).length, 0);
   } finally {
     pricing.resetToDefaults();
+    stripeClient.invalidateCatalogCache();
+  }
+});
+
+t('checkout: a custom plan is charged its signed amount on the shared custom-plan product (verified, recreated when gone, stored per mode)', async () => {
+  calls.length = 0;
+  const savedSetting = stripeClient._deps.Setting;
+  const stored = { alarm: { stripe: { customProduct: { test: 'prod_gone', live: '' } } } };
+  const settingWrites = [];
+  stripeClient._deps.Setting = () => ({
+    findOne: () => ({ select: () => ({ lean: async () => clone(stored) }) }),
+    updateOne: async (filter, update) => {
+      settingWrites.push({ filter, update });
+      Object.entries(update.$set || {}).forEach(([p, v]) => setPath(stored, p, v));
+      return { modifiedCount: 1 };
+    },
+  });
+  stripeClient.invalidateCatalogCache();
+  try {
+    const missing = Object.assign(new Error('No such product'), { type: 'StripeInvalidRequestError', code: 'resource_missing', statusCode: 404 });
+    stripeClient._setClientForTests(
+      fakeStripe({
+        'taxRates.retrieve': async () => goodRate(),
+        'products.retrieve': async (id) => {
+          if (id === 'prod_gone') throw missing;
+          return { id, active: true, livemode: false };
+        },
+        'products.create': async () => ({ id: 'prod_custom_new', active: true, livemode: false }),
+        'customers.create': async () => ({ id: 'cus_custom' }),
+        'sessions.create': async (params) => ({ id: 'cs_custom', url: 'https://checkout.stripe.com/c/pay/cs_custom', expires_at: params.expires_at, status: 'open' }),
+      })
+    );
+    const c = makeContract({
+      package: 'c_ab12cd',
+      offer: [{ key: 'c_ab12cd', source: 'custom', label: 'Cottage plan', desc: '', unitCents: 2750 }],
+      pricing: { unitCents: 2750, taxBps: 1300, taxCents: 358, totalCents: 3108, currency: 'cad', label: 'Cottage plan', taxLabel: 'HST' },
+    });
+    const r = await billing.createCheckoutForContract(c, { email: 'jane@example.com', contracts: [c._id] });
+    assert.strictEqual(r.sessionId, 'cs_custom');
+    // The custom plan has no catalog price: nothing lists or checks catalog prices.
+    assert.strictEqual(called('prices.list').length, 0);
+    assert.strictEqual(called('prices.retrieve').length, 0);
+    // The stored product was gone → one new product, keyed on the id it replaces, saved for this mode.
+    assert.deepStrictEqual(called('products.retrieve').map((x) => x.args[0]), ['prod_gone']);
+    const [productParams, productOpts] = called('products.create')[0].args;
+    assert.strictEqual(productParams.name, stripeClient.CUSTOM_PRODUCT_NAME);
+    assert.strictEqual(productOpts.idempotencyKey, 'custom-product-test-prod_gone');
+    assert.deepStrictEqual(settingWrites, [{ filter: { key: 'singleton' }, update: { $set: { 'alarm.stripe.customProduct.test': 'prod_custom_new' } } }]);
+    const [params] = called('sessions.create')[0].args;
+    assert.deepStrictEqual(params.line_items, [
+      { price_data: { currency: 'cad', product: 'prod_custom_new', unit_amount: 2750, recurring: { interval: 'month' }, tax_behavior: 'exclusive' }, quantity: 1, tax_rates: ['txr_hst'] },
+    ]);
+    assert.strictEqual(params.metadata.pricedFrom, 'snapshot');
+    assert.strictEqual(params.metadata.package, 'c_ab12cd');
+    const notes = db.events.filter((e) => e.type === 'note' && String(e.contract) === String(c._id));
+    assert.strictEqual(notes.length, 1);
+    assert.match(notes[0].message, /signed \$27\.50\/month for Cottage plan \(a plan made for this client\)/);
+    assert.deepStrictEqual(notes[0].meta, { kind: 'snapshot_price', signedUnitCents: 2750, catalogUnitCents: null });
+    // A second custom-plan checkout reuses the cached product: no new lookup, no new product.
+    const other = makeContract({
+      package: 'c_zz99yy',
+      offer: [{ key: 'c_zz99yy', source: 'custom', label: 'Farmhouse plan', desc: '', unitCents: 3100 }],
+      pricing: { unitCents: 3100, taxBps: 1300, taxCents: 403, totalCents: 3503, currency: 'cad', label: 'Farmhouse plan', taxLabel: 'HST' },
+    });
+    await billing.createCheckoutForContract(other, { email: 'jane@example.com', contracts: [other._id] });
+    assert.strictEqual(called('products.retrieve').length, 1);
+    assert.strictEqual(called('products.create').length, 1);
+    assert.strictEqual(called('sessions.create')[1].args[0].line_items[0].price_data.product, 'prod_custom_new');
+    // A forced check verifies the stored product (now present) and keeps it.
+    assert.strictEqual(await stripeClient.ensureCustomProduct({ force: true }), 'prod_custom_new');
+    assert.deepStrictEqual(called('products.retrieve').map((x) => x.args[0]), ['prod_gone', 'prod_custom_new']);
+    assert.strictEqual(called('products.create').length, 1);
+    // A custom key without a signed amount cannot be charged at all.
+    const unpriced = makeContract({
+      package: 'c_qq11rr',
+      offer: [{ key: 'c_qq11rr', source: 'custom', label: 'Unpriced plan', desc: '', unitCents: 1900 }],
+      pricing: { unitCents: null, taxBps: 1300, taxCents: 0, totalCents: 0, currency: 'cad' },
+    });
+    await assert.rejects(billing.createCheckoutForContract(unpriced, { email: 'jane@example.com', contracts: [unpriced._id] }), { code: 'package_missing' });
+  } finally {
+    stripeClient._deps.Setting = savedSetting;
+    stripeClient._setClientForTests(null);
     stripeClient.invalidateCatalogCache();
   }
 });
@@ -764,6 +872,97 @@ t('invoice.payment_failed: missed, past_due, failure email + admin alert once', 
   assert.strictEqual(sent[0].data.failureMessage, 'Your card was declined.');
   // attemptCount is 2 in the fixture, so this isn't the first failure: no new admin alert
   assert.strictEqual(alerts.length, 0);
+});
+
+t('invoice.payment_action_required: one payment_action email with the hosted invoice link, once per attempt (§6.3)', async () => {
+  sent.length = 0;
+  alerts.length = 0;
+  const c = makeContract({ billing: { status: 'active', subscriptionId: 'sub_action_1', customerId: 'cus_action' } });
+  let attempt = 1;
+  const invoice = () => ({
+    ...fixture('invoice_legacy_failed'),
+    id: 'in_action',
+    customer: 'cus_action',
+    subscription: 'sub_action_1',
+    attempt_count: attempt,
+    hosted_invoice_url: 'https://invoice.stripe.com/i/acct_x/test_action',
+  });
+  stripeClient._setClientForTests(
+    fakeStripe({
+      'invoices.retrieve': async () => invoice(),
+      'paymentIntents.retrieve': async () => ({ id: 'pi_legacy_1', last_payment_error: { message: 'Authentication required.' } }),
+      'subscriptions.retrieve': async () => ({ ...fixture('subscription_legacy'), id: 'sub_action_1', customer: 'cus_action', status: 'past_due', cancel_at_period_end: false, canceled_at: null }),
+    })
+  );
+  const ev = (id) => ({ id, type: 'invoice.payment_action_required', data: { object: { id: 'in_action' } } });
+  const r = await billing.applyStripeEvent(ev('evt_pa1'));
+  assert.strictEqual(r.handled, true);
+  const actions = () => sent.filter((s) => s.kind === 'payment_action');
+  assert.strictEqual(actions().length, 1);
+  const { data } = actions()[0];
+  assert.strictEqual(actions()[0].contractId, String(c._id));
+  assert.strictEqual(data.amountCents, 2824);
+  assert.strictEqual(data.invoiceUrl, 'https://invoice.stripe.com/i/acct_x/test_action');
+  assert.strictEqual(data.dueAt.getTime(), 1796000000 * 1000, 'no due date on a subscription invoice: the next automatic attempt');
+  assert.strictEqual(data.payment.stripeInvoiceId, 'in_action');
+  const notes = db.events.filter((e) => e.type === 'note' && String(e.contract) === String(c._id) && e.meta && e.meta.kind === 'payment_action');
+  assert.strictEqual(notes.length, 1);
+  assert.deepStrictEqual(notes[0].meta, { kind: 'payment_action', invoiceId: 'in_action', attemptCount: 1 });
+  assert.match(notes[0].message, /confirm the \$28\.24 payment; they were emailed the link/);
+  // The same attempt delivered again (a Stripe retry): no second email.
+  await billing.applyStripeEvent(ev('evt_pa2'));
+  assert.strictEqual(actions().length, 1);
+  // The next attempt asks again: one more email.
+  attempt = 2;
+  await billing.applyStripeEvent(ev('evt_pa3'));
+  assert.strictEqual(actions().length, 2);
+  // payment_action is not a failure notice: no payment_failed email from these events.
+  assert.ok(!sent.some((s) => s.kind === 'payment_failed'));
+  assert.ok(['invoice.payment_action_required', 'refund.updated', 'refund.failed'].every((type) => billing.HANDLED_EVENTS.has(type)));
+});
+
+t('refund.failed / refund.updated keep the cancel refund status in step; a failure gets one event and one admin alert', async () => {
+  alerts.length = 0;
+  const c = makeContract({
+    envelope: { status: 'completed' },
+    billing: { status: 'canceled', subscriptionId: 'sub_refunded', customerId: 'cus_refunded', canceledAt: new Date(), endedAt: new Date() },
+    cancel: { when: 'now', initiatedBy: 'customer', refundKind: 'all_payments', refundCents: 7456, refundIds: ['re_a', 're_b'], refundStatus: 'pending', refundError: '', emailPending: false, notified: true, at: new Date(), by: 'staff.example' },
+  });
+  const id = String(c._id);
+  const refunds = {
+    re_a: { id: 're_a', object: 'refund', status: 'succeeded', amount: 3728, charge: null, metadata: { contractId: id, kind: 'all_payments' } },
+    re_b: { id: 're_b', object: 'refund', status: 'pending', amount: 3728, charge: null, metadata: { contractId: id, kind: 'all_payments' } },
+  };
+  stripeClient._setClientForTests(fakeStripe({ 'refunds.retrieve': async (rid) => ({ ...refunds[rid] }) }));
+  // re_b fails at the bank.
+  refunds.re_b = { ...refunds.re_b, status: 'failed', failure_reason: 'expired_or_canceled_card' };
+  const r = await billing.applyStripeEvent({ id: 'evt_rf1', type: 'refund.failed', data: { object: { id: 're_b' } } });
+  assert.deepStrictEqual(r, { handled: true, contractId: id, changed: true });
+  assert.strictEqual(contractNow(c).cancel.refundStatus, 'failed');
+  assert.strictEqual(contractNow(c).cancel.refundError, 'Refund re_b failed: expired or canceled card');
+  const failedEvents = () => db.events.filter((e) => e.type === 'refund_failed' && String(e.contract) === id);
+  assert.strictEqual(failedEvents().length, 1);
+  assert.deepStrictEqual(failedEvents()[0].meta, { refundId: 're_b', cents: 3728, kind: 'all_payments' });
+  assert.strictEqual(alerts.length, 1);
+  assert.strictEqual(alerts[0].alertKind, 'refund_failed');
+  assert.match(alerts[0].title, /GA-2026-00042: a cancellation refund failed/);
+  // The same webhook again (Stripe retries, refund.updated with the same state): no second event or alert.
+  await billing.applyStripeEvent({ id: 'evt_rf2', type: 'refund.updated', data: { object: { id: 're_b' } } });
+  assert.strictEqual(failedEvents().length, 1);
+  assert.strictEqual(alerts.length, 1);
+  // A refund of another contract's cancel (or none of ours) is ignored.
+  stripeClient._setClientForTests(fakeStripe({ 'refunds.retrieve': async (rid) => ({ id: rid, status: 'succeeded', amount: 100, metadata: {} }) }));
+  assert.deepStrictEqual(await billing.applyStripeEvent({ id: 'evt_rf3', type: 'refund.updated', data: { object: { id: 're_unknown' } } }), { ignored: 'unknown_contract' });
+  // Both settle: succeeded overall, no new alert.
+  const ok = makeContract({
+    billing: { status: 'canceled', subscriptionId: 'sub_refunded_2', customerId: 'cus_refunded_2' },
+    cancel: { when: 'now', initiatedBy: 'company', refundKind: 'unused_days', refundCents: 1450, refundIds: ['re_c'], refundStatus: 'pending', refundError: '', emailPending: false, notified: true, at: new Date(), by: 'staff.example' },
+  });
+  stripeClient._setClientForTests(fakeStripe({ 'refunds.retrieve': async (rid) => ({ id: rid, status: 'succeeded', amount: 1450, metadata: { contractId: String(ok._id), kind: 'unused_days' } }) }));
+  const settled = await billing.applyStripeEvent({ id: 'evt_rf4', type: 'refund.updated', data: { object: { id: 're_c' } } });
+  assert.strictEqual(settled.changed, true);
+  assert.strictEqual(contractNow(ok).cancel.refundStatus, 'succeeded');
+  assert.strictEqual(alerts.length, 1);
 });
 
 t('charge.refunded maps the charge to its invoice through invoicePayments (basil)', async () => {
@@ -936,19 +1135,28 @@ t('billing portal sessions are pinned to a code-made configuration with cancel /
   assert.strictEqual(called('portal.create')[1].args[0].configuration, 'bpc_locked');
 });
 
-t('closing a signed contract that never set up payment: open Checkout expired, canceled, no email', async () => {
+t('closing a signed contract that never set up payment: open Checkout expired, canceled, the one cancel email (signed, §3.4)', async () => {
   sent.length = 0;
   calls.length = 0;
   const c = makeContract({ billing: { status: 'checkout_open', customerId: 'cus_close', checkoutSessionId: 'cs_close', checkoutExpiresAt: new Date(Date.now() + 3600e3) } });
   stripeClient._setClientForTests(fakeStripe({ 'sessions.expire': async (sid) => ({ id: sid, status: 'expired' }) }));
   assert.strictEqual(c.status, 'awaiting_payment');
-  await billing.cancelWithoutSubscription(c._id, { reason: 'buyer declined monitoring', user: 'mariyam' });
+  await billing.cancelWithoutSubscription(c._id, { reason: 'buyer declined monitoring', user: 'staff.example' });
   assert.strictEqual(called('sessions.expire')[0].args[0], 'cs_close');
   const after = contractNow(c);
   assert.strictEqual(after.status, 'canceled');
   assert.strictEqual(after.cancelReason, 'buyer declined monitoring');
   assert.ok(db.events.some((e) => e.type === 'canceled' && String(e.contract) === String(c._id)));
-  assert.strictEqual(sent.length, 0, 'nothing was billed, so no cancellation email');
+  // The agreement was signed: the client is told once (§3.4), with the staff reason never in it.
+  assert.deepStrictEqual(sent.map((m) => m.kind), ['canceled']);
+  const data = sent[0].data;
+  assert.strictEqual(data.cancel.when, 'now');
+  assert.strictEqual(data.cancel.scheduled, false);
+  assert.strictEqual(data.cancel.refundKind, 'none');
+  assert.strictEqual(data.cancel.variant, '');
+  assert.ok(!JSON.stringify(data).includes('buyer declined monitoring'), 'the staff reason stays internal');
+  assert.strictEqual(contractNow(c).cancel.notified, true);
+  assert.strictEqual(contractNow(c).cancel.emailPending, false);
   // the late checkout.session.expired webhook doesn't reopen it
   stripeClient._setClientForTests(
     fakeStripe({ 'sessions.retrieve': async (sid) => ({ id: sid, mode: 'subscription', status: 'expired', client_reference_id: String(c._id), customer: 'cus_close' }) })
@@ -1099,7 +1307,7 @@ t('a failed-payment email is held and released the same way; a staff resend of a
       // Three real failures used the budget up; staff press "Email receipt" while Resend is off.
       const exhausted = claimRow(c, 'in_exhausted');
       exhausted.receiptEmail = { claimedAt: null, sentAt: null, error: 'Resend 503: service unavailable', attempts: 3 };
-      assert.deepStrictEqual(await billing.sendReceiptForPayment(exhausted._id, { force: true, actor: 'user', user: 'mariyam' }), { ok: false, skipped: 'resend_not_configured' });
+      assert.deepStrictEqual(await billing.sendReceiptForPayment(exhausted._id, { force: true, actor: 'user', user: 'staff.example' }), { ok: false, skipped: 'resend_not_configured' });
       assert.deepStrictEqual([exhausted.receiptEmail.attempts, exhausted.receiptEmail.error], [3, 'resend_not_configured'], 'the count it had');
       resend.configured = true;
       await billing.retryPendingEmails();

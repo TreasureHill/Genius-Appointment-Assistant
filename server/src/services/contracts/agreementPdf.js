@@ -1,41 +1,50 @@
-// The alarm monitoring agreement PDF (pdfkit, US Letter, Helvetica). No
-// DocuSign template: DocuSign places its tabs on the anchor strings we draw.
+// The alarm monitoring agreement PDF (pdfkit, US Letter, Helvetica; no extra
+// dependency). No DocuSign template: DocuSign places its tabs on the anchor
+// strings we draw.
 //
-// Owner: DocuSign track (tests: contractPdf.test.js); v2 text templating:
-// S2a.
+// Owner: S3 (templates / emails / PDFs); the plan-anchor switch belongs to S2
+// (planAnchor below). Tests: contractPdf.test.js, contractDocusign.test.js.
 //
-// Content: title + contract number + terms version + brand line; property
-// box (Project / Model / Lot / Address / Closing); purchasers
-// (templateRender.joinNames); the text sections (equipment wording verbatim
-// from the addendum, $980 "included in your APS addendum", not billed); the
-// two package lines each with its radio anchor at the left and
-// pricing.describeQuote(); the numbered billing terms; one signature block
-// per signer with \gsigN\ \gnamN\ \gdatN\. Anchors: white, 6pt Helvetica,
-// one text() call, lineBreak:false, and only for signers that exist.
+// Layout (design §8.4):
+//  - page 1: the brand band (logo or company name, contact details), the
+//    title and the details card (agreement number, date prepared, terms
+//    version, property, homeowners, how it is signed), then the body
+//  - the body is the 'agreement' template rendered by templates.renderText
+//    (locked partials included) and parsed by parseAgreementText: '#' title,
+//    '##' numbered section headings, '###' 12 pt bold headings, paragraphs,
+//    '- ' bullets, '1. ' numbered lines, '> ' muted notes, 'Term :: text'
+//    rows, [[box]]…[[/box]], [[statement]]…[[/statement]], '---' page break,
+//    and the fixed parts [[packages]] (plan) and [[signatures]] (appended when
+//    a stored template lacks them) plus [[property]] / [[purchasers]] for
+//    templates written before this layout
+//  - the statutory statement (direct agreements) always starts on page 2,
+//    boxed and never split; contractError('statement_overflow', …, {status:
+//    409}) when it cannot (page 1 too long, or the statement taller than a page)
+//  - footer on every page: "Agreement GA-… · page x of y"
 //
-// v2: the title, the text sections and the terms come from the 'agreement'
-// DocumentTemplate (templates.getTemplate → agreementTextFromTemplate) with
-// the constants below as the fallback when the template is missing, disabled
-// or broken. The property box, package lines (anchors), signature blocks and
-// footer are fixed — a template cannot move or remove a DocuSign anchor.
+// Anchors: white, 6 pt Helvetica, one text() call, lineBreak:false. Plan
+// anchors only through planAnchor(row, i); signer anchors only for signers
+// that exist; the company's (ANCHORS.companySignHere / companyName /
+// companyDate) only on direct agreements. A signature block is never split.
 //
-// PRICE TABLE INVARIANT: the package lines (and the prices quoted in the text)
-// are printed from ONE table of rows — buildPriceTable(). Rendering for a
-// DRAFT builds it from today's configured prices and FREEZES it on the
-// contract (AlarmContract.priceTable / priceTableAt, CAS on status 'draft':
-// the latest draft render wins, a sent or signed contract never changes it).
-// Every later render of that contract — the stored unsigned copy aside — reads
-// the frozen table, and envelopeSync's completion takes the pricing snapshot
-// from the row of the chosen package. So the document the homeowner signed,
-// the snapshot behind every receipt / portal page and the Stripe charge
-// (billing.buildCheckoutSessionParams) always quote the same number, even when
-// Settings prices moved between send and signature.
+// PRICE TABLE INVARIANT: the plan table (and the prices quoted in the text)
+// are printed from ONE table of rows — buildPriceTable(). Rendering a DRAFT
+// builds it from the contract's offer priced today (offer.offerQuotes; an
+// empty offer = every enabled catalog plan) and FREEZES it on the contract
+// (AlarmContract.priceTable / priceTableAt, CAS on status 'draft': the latest
+// draft render wins, a sent or signed contract never changes it). Every later
+// render of that contract reads the frozen table, and envelopeSync's
+// completion takes the pricing snapshot from the row of the chosen plan. So
+// the document the homeowner signed, the snapshot behind every receipt /
+// portal page and the Stripe charge always quote the same number.
 
 const PDFDocument = require('pdfkit');
 const env = require('../../config/env');
-const { ANCHORS, buildSigners } = require('./signers');
+const { ANCHORS, buildSigners, signerKey } = require('./signers');
 const { allQuotes, fmtCad, formatTaxRate, getCurrency } = require('./pricing');
 const { joinNames } = require('../templateRender');
+const { contractError } = require('./errors');
+const { makeTheme, mix, clean, fitLine } = require('./documentPdf');
 
 // Lazy model / clock access so the renderer stays usable (and testable) with
 // no database; the DocuSign-track tests swap these.
@@ -48,7 +57,13 @@ const deps = {
   now: () => new Date(),
 };
 
+const plain = (doc) => (doc && typeof doc.toObject === 'function' ? doc.toObject() : doc);
+const S = (v) => (v == null ? '' : String(v));
 const toInt = (v) => (Number.isInteger(Number(v)) ? Number(v) : null);
+
+// ---------------------------------------------------------------------------
+// Price table
+// ---------------------------------------------------------------------------
 
 /**
  * The price table printed on an agreement (pure): one row per quote, in
@@ -101,8 +116,8 @@ function describeRow(row) {
  * draft that was never rendered).
  */
 function storedPriceTable(contract) {
-  const c = contract && typeof contract.toObject === 'function' ? contract.toObject() : contract;
-  const rows = c && Array.isArray(c.priceTable) ? buildPriceTable(c.priceTable.map((r) => (r && typeof r.toObject === 'function' ? r.toObject() : r))) : [];
+  const c = plain(contract);
+  const rows = c && Array.isArray(c.priceTable) ? buildPriceTable(c.priceTable.map(plain)) : [];
   return rows.length ? rows : null;
 }
 
@@ -114,19 +129,36 @@ function isDraft(contract) {
   return !(c.envelope && c.envelope.status);
 }
 
+// The offer priced today (offer.offerQuotes: an empty offer = every enabled
+// catalog plan). An offer row that can no longer be priced must stop the
+// render (invalid_package), never print a different plan.
+function offerTable(contract) {
+  let quotes;
+  try {
+    quotes = require('./offer').offerQuotes(contract);
+  } catch (err) {
+    if (err && err.code === 'invalid_package') throw err;
+    console.warn('[contracts] offer unavailable for the price table, using the catalog:', err.message);
+    quotes = undefined;
+  }
+  return buildPriceTable(quotes);
+}
+
 /**
- * Which table a render of `contract` must use (pure): an explicit
- * opts.priceTable; else today's prices for a draft; else the frozen table;
- * else today's prices (legacy). `fresh` says whether it is a new table (one a
- * draft render should freeze).
+ * Which table a render of `contract` must use (pure apart from the price
+ * state): an explicit opts.priceTable; else the offer priced today for a
+ * draft; else the frozen table; else today's offer (legacy). `fresh` says
+ * whether it is a new table (one a draft render should freeze).
  * @returns {{rows: Array<object>, fresh: boolean}}
+ * @throws invalid_package when a draft's offer row can no longer be priced
  */
 function priceTableFor(contract, opts = {}) {
-  if (Array.isArray(opts.priceTable)) return { rows: buildPriceTable(opts.priceTable), fresh: false };
-  if (isDraft(contract)) return { rows: buildPriceTable(), fresh: true };
-  const stored = storedPriceTable(contract);
+  if (Array.isArray(opts.priceTable)) return { rows: buildPriceTable(opts.priceTable.map(plain)), fresh: false };
+  const c = plain(contract) || {};
+  if (isDraft(c)) return { rows: offerTable(c), fresh: true };
+  const stored = storedPriceTable(c);
   if (stored) return { rows: stored, fresh: false };
-  return { rows: buildPriceTable(), fresh: false };
+  return { rows: offerTable(c), fresh: false };
 }
 
 /**
@@ -139,10 +171,7 @@ async function freezePriceTable(contractId, rows, { now } = {}) {
   if (!contractId || !Array.isArray(rows) || !rows.length) return false;
   if (!deps.dbReady()) return false;
   try {
-    const r = await deps.AlarmContract().updateOne(
-      { _id: contractId, status: 'draft' },
-      { $set: { priceTable: rows, priceTableAt: now || deps.now() } }
-    );
+    const r = await deps.AlarmContract().updateOne({ _id: contractId, status: 'draft' }, { $set: { priceTable: rows, priceTableAt: now || deps.now() } });
     return Boolean(r && (r.modifiedCount || r.matchedCount));
   } catch (err) {
     console.warn('[contracts] could not freeze the agreement price table', String(contractId), err.message);
@@ -151,11 +180,11 @@ async function freezePriceTable(contractId, rows, { now } = {}) {
 }
 
 /**
- * Make the template context quote the SAME table the package lines print
- * (pure; returns a shallow copy). templates.buildContext fills `packages` and
- * `pricing.packagesLine` from today's catalog; for a sent contract rendered
- * again, or a draft rendered right after a price edit, that could differ from
- * the frozen rows.
+ * Make the template context quote the SAME table the plan table prints
+ * (pure; returns a shallow copy): `packages`, `pricing.packagesLine`, the tax
+ * label and rate. templates.buildContext fills them from today's catalog; for
+ * a sent contract rendered again, or a draft rendered right after a price
+ * edit, that could differ from the frozen rows.
  */
 function applyPriceTableToContext(ctx, rows) {
   if (!ctx || typeof ctx !== 'object' || !Array.isArray(rows) || !rows.length) return ctx;
@@ -175,44 +204,59 @@ function applyPriceTableToContext(ctx, rows) {
   pricing.packagesLine = joinOr(packages.map((p) => `${p.unit}/month for ${p.label}`));
   pricing.taxLabel = rows[0].taxLabel;
   pricing.taxRate = formatTaxRate(rows[0].taxBps);
+  pricing.taxHeading = `${pricing.taxLabel} (${pricing.taxRate})`;
   return { ...ctx, packages, pricing };
 }
 
-// Placeholder billing terms — Treasure Hill legal must approve before go-live.
-// Bump Setting.alarm.termsVersion whenever this changes. Built-in fallback
-// only (the 'agreement' template is what normally prints); builtinTerms(ctx)
-// swaps the tax and company wording for the configured values.
-const TERMS = [
-  'PLACEHOLDER — pending legal review.',
-  'Monitoring is month-to-month. Your first monthly charge is made when you set up payment after signing, then on the same day each month.',
-  'Prices are shown before 13% HST, which is added to each charge.',
-  'Your card is kept on file with our payment processor (Stripe). Failed payments are retried automatically.',
-  'We email a reminder before each charge and a receipt after it, unless you turn these off.',
-  'Monitoring may be cancelled by written notice to Genius Smart Home.',
-];
+/**
+ * The DocuSign radio anchor for row `i` (0-based) of the plan table, or null
+ * (pure). Every plan anchor the PDF prints comes from here, and
+ * docusign.packageRadioGroup puts radio n (value = that row's package key) on
+ * the same ANCHORS.packageFor(n), n = i + 1 — for catalog and custom plans
+ * alike. A table of one row is a fixed plan ("Your plan", no radio): no
+ * anchor (drawPackages only asks for tables of two or more rows; `count`
+ * lets other callers say how many rows there are).
+ * @param {{package?: string, key?: string}} row
+ * @param {number} i
+ * @param {number} [count] rows in the table
+ * @returns {string|null}
+ */
+function planAnchor(row, i, count) {
+  if (!row || !Number.isInteger(i) || i < 0) return null;
+  if (count !== undefined && !(Number(count) >= 2)) return null;
+  return ANCHORS.packageFor(i + 1);
+}
 
-// TERMS with the configured tax rate / label and legal name (pure).
+// ---------------------------------------------------------------------------
+// Wording kept for the last-resort fallback and for older callers
+// ---------------------------------------------------------------------------
+
+const TITLE = 'Alarm Monitoring Agreement';
+
+// Last-resort billing terms (only when neither the stored nor the default
+// agreement template renders). builtinTerms(ctx) adds the configured tax and
+// the company's legal name.
+const TERMS = Object.freeze([
+  'Monitoring is month to month. Your first monthly charge is made when you set up payment after signing, then on the same day each month.',
+  'Prices are shown before tax, which is added to each charge.',
+  'Your card is kept on file with our payment processor (Stripe). Failed payments are retried automatically.',
+  'We email you a receipt after every charge.',
+  'You can cancel at any time by contacting us.',
+]);
+
+/** TERMS with the configured tax rate / label and legal name (pure). */
 function builtinTerms(ctx) {
   const terms = TERMS.slice();
   const p = (ctx && ctx.pricing) || {};
   const b = (ctx && ctx.brand) || {};
-  if (p.taxRate && p.taxLabel) terms[2] = `Prices are shown before ${p.taxRate} ${p.taxLabel}, which is added to each charge.`;
-  if (b.legalName) terms[5] = `Monitoring may be cancelled by written notice to ${String(b.legalName).replace(/\.$/, '')}.`;
+  if (p.taxRate && p.taxLabel) terms[1] = `Prices are shown before ${p.taxRate} ${p.taxLabel}, which is added to each charge.`;
+  if (b.legalName) terms[4] = `You can cancel at any time by contacting ${String(b.legalName).replace(/\.$/, '')}.`;
   return terms;
 }
 
-// Word for word from the "Security / ALARMMON" line of the Treasure Hill
-// Sales Contract Addendum (the equipment part), so the purchaser recognises
-// what they already bought. The package choice and the monthly prices are
-// NOT hard-coded: packageChoiceText() prints the CONFIGURED packages
-// (Settings → Packages & pricing), the same way the default template's
-// {{packages}} / {{pricing.packagesLine}} do, so a price change never leaves
-// a stale number in the agreement. The one-time price is NOT billed here (see
-// EQUIPMENT_PRICE_NOTE).
-const EQUIPMENT_TEXT =
-  'Alarm System - Includes 1 keypad (standard or smart touchscreen), alarm control panel, 3 door contacts, and 2 interior motion sensors. System includes professional rough-in, installation, and training.';
-const EQUIPMENT_PRICE_NOTE =
-  'The one-time alarm system price ($980.00) is included in your Agreement of Purchase and Sale addendum and is not billed under this agreement. This agreement covers the monthly monitoring only.';
+// Word for word from the builder's addendum (lot clients). Kept equal to
+// templateDefaults.EQUIPMENT_TEXT / EQUIPMENT_PRICE_NOTE.
+const { EQUIPMENT_TEXT, EQUIPMENT_PRICE_NOTE } = require('./templateDefaults');
 
 // "A or B", "A, B or C".
 const joinOr = (items) => (items.length <= 1 ? items[0] || '' : `${items.slice(0, -1).join(', ')} or ${items[items.length - 1]}`);
@@ -220,13 +264,12 @@ const joinOr = (items) => (items.length <= 1 ? items[0] || '' : `${items.slice(0
 /**
  * "Choose between Basic Monitoring (…) or Smart Monitoring (…). Monitoring is
  * billed monthly under this agreement at $24.99/month for Basic Monitoring or
- * $32.99/month for Smart Monitoring, plus HST." from the configured packages
- * (pure given the quotes; '' when there are none).
- * @param {Array<ReturnType<import('./pricing').quote>>} [quotes] default pricing.allQuotes()
+ * $32.99/month for Smart Monitoring, plus HST." from the given rows (pure
+ * given the quotes; '' when there are none). Older stored templates print it.
+ * @param {Array<ReturnType<import('./pricing').quote>>} [quotes] default today's catalog
  * @param {string} [taxLabel] default the quotes' tax label
  */
 function packageChoiceText(quotes, taxLabel) {
-  // Quotes or frozen table rows (same fields); default = today's prices.
   const list = (Array.isArray(quotes) ? quotes : buildPriceTable()).filter(Boolean);
   if (!list.length) return '';
   const choice = joinOr(list.map((q) => `${q.label}${q.desc ? ` (${q.desc})` : ''}`));
@@ -235,169 +278,296 @@ function packageChoiceText(quotes, taxLabel) {
   return `Choose between ${choice}. Monitoring is billed monthly under this agreement at ${prices}, plus ${tax}.`;
 }
 
-const TITLE = 'Genius Smart Home — Alarm Monitoring Agreement';
-const BRAND_LINE = 'Genius Smart Home, a Treasure Hill company';
-const TAX_LINE = 'HST is 13% and is added to each monthly charge.';
-const MARGIN = 54;
-const INK = '#111111';
-const MUTED = '#555555';
-const RULE = '#BBBBBB';
-// Heading + three 34pt lines; a block is never split across pages.
-const SIGNATURE_BLOCK_HEIGHT = 150;
+// ---------------------------------------------------------------------------
+// Markup → blocks (pure)
+// ---------------------------------------------------------------------------
+
+const OPEN_RE = /^\[\[\s*(box|statement)\s*\]\]$/i;
+const CLOSE_RE = /^\[\[\s*\/\s*(box|statement)\s*\]\]$/i;
+const TAG_RE = /^\[\[\s*([a-z][\w-]*)\s*\]\]$/i;
+const ROW_RE = /^(.+?)\s+::(?:\s+(.*))?$/;
 
 /**
- * The agreement wording from a template (pure apart from Handlebars):
- *   "# Title"        → title (first one wins)
- *   "## Heading"     → starts a text section (heading + paragraphs)
- *   plain lines      → paragraphs of the current section (adjacent lines join;
- *                      before any "##" they are intro paragraphs under the title)
- *   "> text"         → small muted note paragraph
- *   "1. text"        → numbered billing term (the "##" heading above the first
- *                      term becomes termsHeading)
- *   [[tags]], "---"  → ignored (position markers for the fixed parts)
- * @param {{body?: string}} template
- * @param {object} ctx  templates.buildContext output
- * @returns {{title: string, intro: Array<{text, muted}>, sections: Array<{heading, paragraphs: Array<{text, muted}>}>,
- *   paragraphs: string[], terms: string[], termsHeading: string}}
- * @throws contractError('template_invalid') when the body does not compile
+ * Parse rendered agreement text into blocks (pure, never throws).
+ *   {type:'heading', level: 1|2|3, text}   '#' after the title, '##', '###'
+ *   {type:'para', text, bold?}             adjacent lines join; '**text**' = bold
+ *   {type:'note', text}                    '> text' (muted)
+ *   {type:'bullets', items: string[]}      '- ', '* ', '• '
+ *   {type:'steps', items: [{n, text}]}     '1. ' / '1) '
+ *   {type:'rows', rows: [{term, text}]}    'Term :: text' (rows without text are dropped)
+ *   {type:'box'|'statement', blocks}       [[box]]…[[/box]], [[statement]]…[[/statement]]
+ *   {type:'pagebreak'}                     '---'
+ *   {type:'tag', name}                     [[packages]], [[signatures]], [[property]], [[purchasers]]
+ * @param {string} text
+ * @returns {{title: string, blocks: Array<object>}}
  */
-function agreementTextFromTemplate(template, ctx) {
-  const out = { title: '', intro: [], sections: [], paragraphs: [], terms: [], termsHeading: '' };
-  const body = template && template.body;
-  if (!body) return out;
-  const text = require('./templates').renderText(body, ctx || {});
-  let section = null;
+function parseAgreementText(text) {
+  const root = { type: 'root', blocks: [] };
+  const stack = [root];
+  let title = '';
   let para = [];
-  const target = () => (section ? section.paragraphs : out.intro);
+  const cur = () => stack[stack.length - 1];
+  const push = (block) => {
+    const list = cur().blocks;
+    const last = list[list.length - 1];
+    if (block.type === 'bullets' && last && last.type === 'bullets') last.items.push(...block.items);
+    else if (block.type === 'steps' && last && last.type === 'steps') last.items.push(...block.items);
+    else if (block.type === 'rows' && last && last.type === 'rows') last.rows.push(...block.rows);
+    else list.push(block);
+  };
   const flush = () => {
     if (!para.length) return;
     const t = para.join(' ').replace(/\s+/g, ' ').trim();
     para = [];
-    if (t) target().push({ text: t, muted: false });
+    if (!t) return;
+    const bold = /^\*\*(.+)\*\*$/.exec(t);
+    push(bold ? { type: 'para', text: bold[1].trim(), bold: true } : { type: 'para', text: t });
   };
-  for (const raw of String(text).replace(/\r\n?/g, '\n').split('\n')) {
+  for (const raw of String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n')) {
     const line = raw.trim();
     if (!line) {
       flush();
       continue;
     }
     let m;
-    if ((m = /^##\s+(.+)$/.exec(line))) {
+    if ((m = OPEN_RE.exec(line))) {
       flush();
-      section = { heading: m[1].trim(), paragraphs: [] };
-      out.sections.push(section);
+      const block = { type: m[1].toLowerCase(), blocks: [] };
+      cur().blocks.push(block);
+      stack.push(block);
       continue;
     }
-    if ((m = /^#\s+(.+)$/.exec(line))) {
+    if ((m = CLOSE_RE.exec(line))) {
       flush();
-      if (!out.title) out.title = m[1].trim();
+      const kind = m[1].toLowerCase();
+      // Close the innermost matching container (an unmatched close is ignored).
+      for (let i = stack.length - 1; i > 0; i -= 1) {
+        if (stack[i].type === kind) {
+          stack.length = i;
+          break;
+        }
+      }
       continue;
     }
-    if (/^\[\[.+\]\]$/.test(line) || /^-{3,}$/.test(line)) {
+    if ((m = /^(#{1,3})\s+(.+)$/.exec(line))) {
       flush();
+      const level = m[1].length;
+      const t = m[2].trim();
+      if (level === 1 && !title && stack.length === 1) title = t;
+      else push({ type: 'heading', level, text: t });
       continue;
     }
-    if ((m = /^\d{1,3}[.)]\s+(.+)$/.exec(line))) {
+    if (/^-{3,}$/.test(line)) {
       flush();
-      out.terms.push(m[1].trim());
-      if (section && !out.termsHeading) out.termsHeading = section.heading;
+      if (stack.length === 1) push({ type: 'pagebreak' });
+      continue;
+    }
+    if ((m = TAG_RE.exec(line))) {
+      flush();
+      if (stack.length === 1) push({ type: 'tag', name: m[1].toLowerCase() });
+      continue;
+    }
+    if ((m = /^[-*•]\s+(.+)$/.exec(line))) {
+      flush();
+      push({ type: 'bullets', items: [m[1].trim()] });
+      continue;
+    }
+    if ((m = /^(\d{1,3})[.)]\s+(.+)$/.exec(line))) {
+      flush();
+      push({ type: 'steps', items: [{ n: m[1], text: m[2].trim() }] });
       continue;
     }
     if ((m = /^>\s?(.*)$/.exec(line))) {
       flush();
       const t = m[1].trim();
-      if (t) target().push({ text: t, muted: true });
+      if (t) push({ type: 'note', text: t });
+      continue;
+    }
+    if ((m = ROW_RE.exec(line))) {
+      flush();
+      const t = S(m[2]).trim();
+      if (t) push({ type: 'rows', rows: [{ term: m[1].trim(), text: t }] });
       continue;
     }
     para.push(line);
   }
   flush();
-  out.sections = out.sections.filter((sec) => sec.paragraphs.length);
-  out.paragraphs = out.sections.flatMap((sec) => sec.paragraphs.map((p) => p.text));
-  return out;
-}
-
-// Built-in fallback wording: the addendum sentence, the package choice and
-// prices from the table being printed, then the muted one-time-price note.
-const DEFAULT_SECTIONS = (ctx, rows) => [
-  {
-    heading: 'Alarm system',
-    paragraphs: [
-      { text: `${EQUIPMENT_TEXT} ${packageChoiceText(rows, ctx && ctx.pricing && ctx.pricing.taxLabel)}`.trim(), muted: false },
-      { text: EQUIPMENT_PRICE_NOTE, muted: true },
-    ],
-  },
-];
-
-function brandLineFor(brand) {
-  if (!brand || !brand.legalName) return BRAND_LINE;
-  return [brand.legalName + (brand.address ? `, ${brand.address}` : ''), brand.phone, brand.email].filter(Boolean).join('  ·  ');
+  // Empty containers (a box whose rows were all blank) print nothing.
+  const prune = (blocks) =>
+    blocks.filter((b) => {
+      if (b.blocks) b.blocks = prune(b.blocks);
+      return !(b.blocks && !b.blocks.length);
+    });
+  return { title, blocks: prune(root.blocks) };
 }
 
 /**
- * Plain data for the PDF (pure).
+ * The agreement wording from a template (pure apart from Handlebars).
+ * @param {{body?: string}} template
+ * @param {object} ctx  templates.buildContext output
+ * @returns {{title: string, blocks: Array<object>}}
+ * @throws contractError('template_invalid') when the body does not render
+ */
+function agreementTextFromTemplate(template, ctx) {
+  const body = template && template.body;
+  if (!body) return { title: '', blocks: [] };
+  return parseAgreementText(require('./templates').renderText(body, ctx || {}));
+}
+
+// Last resort (stored and default templates both unusable): the equipment
+// wording, the billing terms and the fixed parts.
+function builtinText(ctx, rows) {
+  const isLot = !(ctx && ctx.client && ctx.client.isCustom);
+  const blocks = [{ type: 'heading', level: 2, text: 'Your equipment' }];
+  if (isLot) {
+    blocks.push({ type: 'para', text: `${EQUIPMENT_TEXT} ${packageChoiceText(rows, ctx && ctx.pricing && ctx.pricing.taxLabel)}`.trim() });
+    blocks.push({ type: 'note', text: EQUIPMENT_PRICE_NOTE });
+  } else {
+    blocks.push({ type: 'para', text: 'You own your equipment; this agreement covers monitoring only.' });
+  }
+  blocks.push({ type: 'heading', level: 2, text: 'Billing terms' });
+  blocks.push({ type: 'steps', items: builtinTerms(ctx).map((text, i) => ({ n: String(i + 1), text })) });
+  return { title: TITLE, blocks };
+}
+
+const defaultAgreementTemplate = () => require('./templateDefaults').defaultTemplate('agreement');
+
+// Stored template → the code default → the built-in wording.
+function agreementTextFor(template, ctx, rows) {
+  const tries = [];
+  if (template && template.body) tries.push(['template', template]);
+  tries.push(['default', defaultAgreementTemplate()]);
+  for (const [source, t] of tries) {
+    try {
+      const out = agreementTextFromTemplate(t, ctx);
+      if (out.blocks.length) return { ...out, source };
+    } catch (err) {
+      const next = source === 'template' ? 'the default agreement' : 'the built-in wording';
+      console.warn(`[contracts] ${source === 'template' ? 'agreement template' : 'default agreement'} unusable, using ${next}:`, err.message);
+    }
+  }
+  return { ...builtinText(ctx, rows), source: 'builtin' };
+}
+
+// ---------------------------------------------------------------------------
+// Data (pure)
+// ---------------------------------------------------------------------------
+
+// A paper agreement is signed by hand: every purchaser who signs gets a
+// block, email or not (buildSigners needs an email for DocuSign).
+function paperSigners(purchasers) {
+  const out = [];
+  const seen = new Set();
+  (purchasers || []).forEach((p, purchaserIndex) => {
+    if (!p || p.signs === false) return;
+    const name = S(p.name).trim().replace(/\s+/g, ' ');
+    const email = S(p.email).trim().toLowerCase();
+    if (!name && !email) return;
+    const key = signerKey({ email, name });
+    if (seen.has(key)) return;
+    seen.add(key);
+    const n = out.length + 1;
+    out.push({
+      recipientId: String(n),
+      routingOrder: n,
+      n,
+      name: name || email,
+      email,
+      role: p.role || (n === 1 ? 'buyer' : 'coBuyer'),
+      purchaserIndex,
+      clientUserId: null,
+      ownsPackage: n === 1,
+      anchors: { signHere: ANCHORS.signHere(n), fullName: ANCHORS.fullName(n), dateSigned: ANCHORS.dateSigned(n) },
+    });
+  });
+  return out;
+}
+
+// The template context quoting exactly the rows printed.
+function contextFor(c, rows, opts) {
+  const templates = require('./templates');
+  const base = templates.buildContext({ contract: c, setting: opts.setting || {}, extra: { priceTable: rows, now: opts.generatedAt } });
+  if (!opts.ctx) return applyPriceTableToContext(base, rows);
+  return { ...applyPriceTableToContext(opts.ctx, rows), plan: base.plan };
+}
+
+const SIGNING_TEXT = { remote: 'Online', in_person: 'In person', paper: 'On paper' };
+
+/**
+ * Plain data for the PDF (pure apart from the template rendering).
  * @param {object} contract  AlarmContract (doc or lean)
  * @param {{termsVersion?: string, signers?: import('./signers').SignerSpec[], template?: {body?: string}|null,
- *   ctx?: object, generatedAt?: Date, priceTable?: Array<object>}} [opts]
- *        signers default to buildSigners(contract.purchasers, {mode: contract.signingMode});
- *        template + ctx (templates.buildContext) supply the wording — without
- *        them (or when the template is broken) the constants are used;
- *        priceTable = the rows to print (default priceTableFor(contract):
- *        today's prices for a draft, the frozen table otherwise)
- * @returns {{number, termsVersion, property:{projectName,model,lotNumber,address,closingDate},
- *   purchaserNames: string, purchasers: Array<{name,email}>, packages: Array<object>  (price-table rows + `line`),
- *   priceTable: Array<object>, signers: import('./signers').SignerSpec[], title: string, brandLine: string, taxLine: string,
- *   intro: Array<{text, muted}>, sections: Array<{heading, paragraphs}>, terms: string[], termsHeading: string, generatedAt: Date}}
+ *   ctx?: object, setting?: object, generatedAt?: Date, priceTable?: Array<object>, logo?: Buffer|null}} [opts]
+ *   signers default to buildSigners(contract.purchasers, {mode}) (paper: every
+ *   purchaser who signs); template = the stored 'agreement' template (null /
+ *   missing / broken → the code default); ctx (templates.buildContext) or
+ *   setting supply the context; priceTable = the rows to print (default
+ *   priceTableFor(contract))
+ * @returns {{number: string, termsVersion: string, title: string, blocks: Array<object>, source: string,
+ *   property: object, client: {label: string, addressLines: string[], isCustom: boolean}, purchaserNames: string,
+ *   purchasers: Array<{name, email}>, packages: Array<object>, priceTable: Array<object>,
+ *   signers: import('./signers').SignerSpec[], signingMode: string, isDirect: boolean, brand: object,
+ *   brandLine: string, preparedText: string, taxLabel: string, taxRate: string, hstNumber: string,
+ *   generatedAt: Date, logo: Buffer|null}}
  * @throws no_signer_email (via buildSigners) when no purchaser can sign
  */
 function agreementData(contract, opts = {}) {
-  const c = contract || {};
+  const c = plain(contract) || {};
   const rows = priceTableFor(c, opts).rows;
-  const ctx = applyPriceTableToContext(opts.ctx || {}, rows);
-  let text = null;
-  if (opts.template && opts.template.body) {
-    try {
-      text = agreementTextFromTemplate(opts.template, ctx);
-    } catch (err) {
-      console.warn('[contracts] agreement template unusable, using the built-in wording:', err.message);
-    }
-  }
-  const taxLine = ctx.pricing && ctx.pricing.taxLabel && ctx.pricing.taxRate ? `${ctx.pricing.taxLabel} is ${ctx.pricing.taxRate} and is added to each monthly charge.` : TAX_LINE;
+  const generatedAt = opts.generatedAt || new Date();
+  const ctx = contextFor(c, rows, { ...opts, generatedAt });
+  const text = agreementTextFor(opts.template, ctx, rows);
+  const mode = ['remote', 'in_person', 'paper'].includes(c.signingMode) ? c.signingMode : 'remote';
   const signers =
     opts.signers ||
-    buildSigners(c.purchasers || [], {
-      mode: c.signingMode === 'in_person' ? 'in_person' : 'remote',
-      contractId: c._id ? String(c._id) : '',
-    });
+    (mode === 'paper'
+      ? paperSigners(c.purchasers)
+      : buildSigners(c.purchasers || [], { mode: mode === 'in_person' ? 'in_person' : 'remote', contractId: c._id ? String(c._id) : '' }));
   const prop = c.property || {};
   const purchasers = (c.purchasers || [])
     .filter((p) => p && (p.name || p.email))
-    .map((p) => ({ name: String(p.name || '').trim(), email: String(p.email || '').trim().toLowerCase() }));
+    .map((p) => ({ name: S(p.name).trim(), email: S(p.email).trim().toLowerCase() }));
+  const brand = ctx.brand || {};
+  const cl = ctx.client || {};
+  const tz = (ctx.dates && ctx.dates.timezone) || undefined;
   return {
-    number: c.number || '',
-    termsVersion: opts.termsVersion || c.termsVersion || '',
+    number: S(c.number),
+    termsVersion: S(opts.termsVersion || c.termsVersion),
+    title: text.title || TITLE,
+    blocks: text.blocks,
+    source: text.source,
     property: {
-      projectName: prop.projectName || '',
-      model: prop.model || '',
-      lotNumber: prop.lotNumber || '',
-      address: prop.address || '',
+      projectName: S(prop.projectName),
+      model: S(prop.model),
+      lotNumber: S(prop.lotNumber),
+      address: S(prop.address),
       closingDate: prop.closingDate ? new Date(prop.closingDate) : null,
     },
+    client: { label: S(cl.propertyLabel), addressLines: Array.isArray(cl.addressLines) ? cl.addressLines.map(S) : [], isCustom: cl.isCustom === 'yes' },
     purchaserNames: joinNames(purchasers.map((p) => p.name || p.email)),
     purchasers,
     packages: rows.map((r) => ({ ...r, line: describeRow(r) })),
     priceTable: rows,
     signers,
-    title: (text && text.title) || TITLE,
-    brandLine: brandLineFor(ctx.brand),
-    taxLine,
-    intro: text ? text.intro : [],
-    sections: text && text.sections.length ? text.sections : DEFAULT_SECTIONS(ctx, rows),
-    terms: text && text.terms.length ? text.terms : builtinTerms(ctx),
-    termsHeading: (text && text.termsHeading) || 'Billing terms',
-    terms_source: text && text.terms.length ? 'template' : 'builtin',
-    hstNumber: (env.hst && env.hst.registrationNumber) || '',
-    generatedAt: opts.generatedAt || new Date(),
+    signingMode: mode,
+    isDirect: Boolean(ctx.signing && ctx.signing.isDirect),
+    brand: {
+      companyName: S(brand.companyName),
+      legalName: S(brand.legalName) || S(brand.companyName),
+      phone: S(brand.phone),
+      email: S(brand.email),
+      website: S(brand.website),
+      address: S(brand.address),
+      primaryColor: S(brand.primaryColor),
+      darkColor: S(brand.darkColor),
+    },
+    brandLine: [S(brand.legalName) + (brand.address ? `, ${brand.address}` : ''), brand.phone, brand.email].filter(Boolean).join('  ·  '),
+    preparedText: require('./templates').fmtDate(generatedAt, tz),
+    taxLabel: rows.length ? rows[0].taxLabel : S(ctx.pricing && ctx.pricing.taxLabel),
+    taxRate: rows.length ? formatTaxRate(rows[0].taxBps) : S(ctx.pricing && ctx.pricing.taxRate),
+    hstNumber: S(env.hst && env.hst.registrationNumber),
+    generatedAt,
+    logo: Buffer.isBuffer(opts.logo) && opts.logo.length ? opts.logo : null,
   };
 }
 
@@ -408,6 +578,70 @@ function fmtDate(d) {
   const date = new Date(d);
   if (Number.isNaN(date.getTime())) return '';
   return date.toLocaleDateString('en-CA', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' });
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+const MARGIN = 54;
+const TOP = 54; // content top on pages 2+
+const BOTTOM = 60; // footer area below the content
+const BAND_H = 80; // page-1 brand band
+const INK = '#1A1A1A';
+const MUTED = '#5F5F5F';
+const RULE = '#D9D9D9';
+const BODY = 10; // body text size (the statement must be ≥ 10 pt)
+const LINE_GAP = 2.2;
+const SIGNATURE_BLOCK_HEIGHT = 150; // card + gap; a block is never split
+const ROW_PAD = 4;
+
+const F = { regular: 'Helvetica', bold: 'Helvetica-Bold', italic: 'Helvetica-Oblique' };
+
+function bottomOf(R) {
+  return R.doc.page.height - BOTTOM;
+}
+function pageBody() {
+  return 792 - TOP - BOTTOM;
+}
+function newPage(R) {
+  R.doc.addPage();
+  R.page += 1;
+  R.y = TOP;
+  R.doc.x = MARGIN;
+  R.doc.y = TOP;
+}
+function ensure(R, h) {
+  if (R.y + h > bottomOf(R) && R.y > TOP + 0.5) newPage(R);
+}
+const atTop = (R) => R.y <= TOP + 0.5;
+
+function heightOf(R, str, { font = F.regular, size = BODY, width, lineGap = LINE_GAP } = {}) {
+  const s = clean(str);
+  if (!s) return 0;
+  R.doc.font(font).fontSize(size);
+  return R.doc.heightOfString(s, { width, lineGap });
+}
+
+// Draw text at (x, y) (no page break may happen: callers measured first).
+function put(R, str, { x, y, width, font = F.regular, size = BODY, color = INK, lineGap = LINE_GAP, align = 'left', characterSpacing } = {}) {
+  const s = clean(str);
+  if (!s) return 0;
+  const { doc } = R;
+  doc.font(font).fontSize(size).fillColor(color);
+  const opts = { width, lineGap, align };
+  if (characterSpacing) opts.characterSpacing = characterSpacing;
+  doc.text(s, x, y, opts);
+  return doc.y - y;
+}
+
+// One line, shortened with an ellipsis to fit.
+function putLine(R, str, { x, y, width, font = F.regular, size = BODY, color = INK, align = 'left', characterSpacing } = {}) {
+  const s = fitLine(R.doc, str, { width, font, size });
+  if (!s) return;
+  const opts = { width, align, lineBreak: false };
+  if (characterSpacing) opts.characterSpacing = characterSpacing;
+  R.doc.font(font).fontSize(size).fillColor(color).text(s, x, y, opts);
 }
 
 // Hidden anchor for a DocuSign tab: white 6pt Helvetica in ONE text() call
@@ -421,97 +655,596 @@ function drawAnchor(doc, anchor, x, y) {
   doc.y = cy;
 }
 
-function contentWidth(doc) {
-  return doc.page.width - doc.page.margins.left - doc.page.margins.right;
-}
-
-function ensureSpace(doc, height) {
-  if (doc.y + height > doc.page.height - doc.page.margins.bottom) doc.addPage();
-}
-
-function heading(doc, text) {
-  ensureSpace(doc, 40);
-  doc.moveDown(0.8);
-  doc.font('Helvetica-Bold').fontSize(11).fillColor(INK).text(text, MARGIN, doc.y);
-  doc.moveDown(0.3);
-}
-
-function para(doc, text, opts = {}) {
-  doc
-    .font(opts.bold ? 'Helvetica-Bold' : 'Helvetica')
-    .fontSize(opts.size || 9.5)
-    .fillColor(opts.color || INK)
-    .text(text, opts.x || MARGIN, doc.y, { width: opts.width || contentWidth(doc), align: 'left' });
-}
-
-function propertyBox(doc, property) {
-  const rows = [
-    ['Project', property.projectName],
-    ['Model', property.model],
-    ['Lot', property.lotNumber],
-    ['Address', property.address],
-    ['Closing date', fmtDate(property.closingDate)],
-  ];
-  const top = doc.y;
-  const w = contentWidth(doc);
-  const labelW = 90;
-  let y = top + 8;
-  for (const [label, value] of rows) {
-    doc.font('Helvetica-Bold').fontSize(9).fillColor(MUTED).text(label, MARGIN + 10, y, { width: labelW });
-    doc
-      .font('Helvetica')
-      .fontSize(9.5)
-      .fillColor(INK)
-      .text(value || '—', MARGIN + 10 + labelW, y, { width: w - labelW - 20 });
-    y = Math.max(doc.y, y + 12) + 4;
+function drawLogo(R, { x, y, w, h }) {
+  const { doc } = R;
+  if (!R.data.logo) return false;
+  const { x: cx, y: cy } = doc;
+  try {
+    doc.image(R.data.logo, x, y, { fit: [w, h], valign: 'center' });
+    return true;
+  } catch (err) {
+    if (!drawLogo.warned) {
+      drawLogo.warned = true;
+      console.warn('[contracts] agreement logo could not be drawn (PNG or JPEG expected):', err.message);
+    }
+    return false;
+  } finally {
+    doc.x = cx;
+    doc.y = cy;
   }
-  doc.lineWidth(0.75).strokeColor(RULE).rect(MARGIN, top, w, y - top + 4).stroke();
-  doc.x = MARGIN;
-  doc.y = y + 10;
 }
 
-// One package line: the radio anchor sits in the left gutter where DocuSign
-// draws the radio button, the price text to its right.
-function packageLine(doc, q, anchor) {
-  ensureSpace(doc, 40);
-  const y = doc.y;
-  drawAnchor(doc, anchor, MARGIN + 4, y + 1);
-  doc
-    .font('Helvetica-Bold')
-    .fontSize(10)
-    .fillColor(INK)
-    .text(q.line, MARGIN + 26, y, { width: contentWidth(doc) - 26 });
-  doc.font('Helvetica').fontSize(9).fillColor(MUTED).text(q.desc, MARGIN + 26, doc.y + 1, { width: contentWidth(doc) - 26 });
-  doc.fillColor(INK);
-  doc.y += 8;
+// ---- Page 1: brand band, title, details card ------------------------------
+
+function detailsCells(data) {
+  // A lot shows its label over the address; a custom client's label is the
+  // street itself, so only the address lines print.
+  const lines = data.client.addressLines.filter(Boolean);
+  const label = data.client.label;
+  const showLabel = label && !lines.some((l) => label.startsWith(l) || l.startsWith(label));
+  const property = (showLabel ? [label, ...lines] : lines.length ? lines : [label]).filter(Boolean).join('\n');
+  return [
+    [
+      { label: 'Agreement no.', value: data.number || 'Draft' },
+      { label: 'Prepared', value: data.preparedText },
+      { label: 'Terms version', value: data.termsVersion || '—' },
+      { label: 'Signing', value: SIGNING_TEXT[data.signingMode] || 'Online' },
+    ],
+    [
+      { label: 'Property', value: property || '—', span: 2 },
+      { label: data.purchasers.length > 1 ? 'Homeowners' : 'Homeowner', value: data.purchaserNames || '—', span: 2 },
+    ],
+  ];
 }
 
-// Signature block for signer n: signature line, printed-name line, date line.
-// Anchors sit just above the left end of each line.
-function signatureBlock(doc, signer) {
-  ensureSpace(doc, SIGNATURE_BLOCK_HEIGHT);
-  const top = doc.y + 6;
-  const w = contentWidth(doc);
-  doc
-    .font('Helvetica-Bold')
-    .fontSize(10)
-    .fillColor(INK)
-    .text(`Purchaser ${signer.n}: ${signer.name}`, MARGIN, top, { width: w });
+function drawFirstPage(R) {
+  const { doc, theme, data } = R;
+  const W = doc.page.width;
+  doc.rect(0, 0, W, BAND_H).fill(theme.dark);
+  doc.rect(0, BAND_H, W, 4).fill(theme.primary);
+  const nameColor = mix(theme.onDark, theme.dark, 0.04); // off-white: pure white is reserved for anchors
+  const subColor = mix(theme.onDark, theme.dark, 0.3);
+  if (!drawLogo(R, { x: MARGIN, y: 14, w: 190, h: BAND_H - 28 })) {
+    putLine(R, data.brand.companyName || data.brand.legalName, { x: MARGIN, y: BAND_H / 2 - 12, width: 300, font: F.bold, size: 20, color: nameColor });
+  }
+  const contact = [data.brand.phone, data.brand.email, data.brand.website].filter(Boolean);
+  const cw = 200;
+  let cy = BAND_H / 2 - (contact.length * 11) / 2;
+  for (const line of contact) {
+    putLine(R, line, { x: W - MARGIN - cw, y: cy, width: cw, size: 8.5, color: subColor, align: 'right' });
+    cy += 11;
+  }
+
+  let y = BAND_H + 4 + 22;
+  y += put(R, data.title, { x: MARGIN, y, width: R.w, font: F.bold, size: 20, color: theme.dark, lineGap: 1 });
+  const by = data.brand.legalName ? `Between you and ${data.brand.legalName}` : '';
+  if (by) y += 2 + put(R, by, { x: MARGIN, y: y + 2, width: R.w, size: 10, color: MUTED });
+  y += 12;
+
+  // Details card: a 4-column grid on a light panel.
+  const grid = detailsCells(data);
+  const pad = 12;
+  const colW = (R.w - pad * 2) / 4;
+  const measureRow = (cells) =>
+    Math.max(...cells.map((cell) => 11 + heightOf(R, cell.value, { font: F.bold, size: 9.5, width: colW * (cell.span || 1) - 10, lineGap: 1.2 })));
+  const heights = grid.map(measureRow);
+  const cardH = pad * 2 + heights.reduce((a, b) => a + b, 0) + (grid.length - 1) * 9;
+  doc.rect(MARGIN, y, R.w, cardH).fill('#F4F4F2');
+  let ry = y + pad;
+  grid.forEach((cells, i) => {
+    let cx = MARGIN + pad;
+    for (const cell of cells) {
+      const cwid = colW * (cell.span || 1) - 10;
+      putLine(R, cell.label.toUpperCase(), { x: cx, y: ry, width: cwid, font: F.bold, size: 7, color: MUTED, characterSpacing: 0.6 });
+      put(R, cell.value, { x: cx, y: ry + 11, width: cwid, font: F.bold, size: 9.5, color: INK, lineGap: 1.2 });
+      cx += colW * (cell.span || 1);
+    }
+    ry += heights[i] + 9;
+  });
+  R.y = y + cardH + 16;
+}
+
+// ---- Inner blocks (measured, never split) ---------------------------------
+
+// Draw (or only measure with draw:false) one block at (x, y); returns its
+// height including the space after it. `scale` shrinks the text (not the
+// headings) of a box that must stay on page 1.
+function innerBlock(R, b, { x, y, w, draw = true, inBox = false, scale = 1 }) {
+  const theme = R.theme;
+  const body = BODY * scale;
+  switch (b.type) {
+    case 'heading': {
+      const size = b.level === 1 ? 15 : 12;
+      const h = heightOf(R, b.text, { font: F.bold, size, width: w, lineGap: 1 });
+      if (draw) put(R, b.text, { x, y, width: w, font: F.bold, size, color: theme.dark, lineGap: 1 });
+      return h + (b.level === 3 ? 4 : 5);
+    }
+    case 'para': {
+      const font = b.bold ? F.bold : F.regular;
+      const h = heightOf(R, b.text, { font, size: body, width: w });
+      if (draw) put(R, b.text, { x, y, width: w, font, size: body });
+      return h + 7 * scale;
+    }
+    case 'note': {
+      const size = 9 * scale;
+      const h = heightOf(R, b.text, { size, width: w - 12, lineGap: 1.8 });
+      if (draw) {
+        R.doc.rect(x, y, 2.2, h).fill(inBox ? mix(theme.primary, '#FFFFFF', 0.4) : RULE);
+        put(R, b.text, { x: x + 12, y, width: w - 12, size, color: MUTED, lineGap: 1.8 });
+      }
+      return h + 8 * scale;
+    }
+    case 'bullets': {
+      let total = 0;
+      b.items.forEach((item, i) => {
+        const h = heightOf(R, item, { size: body, width: w - 16 });
+        if (draw) {
+          R.doc.rect(x + 3, y + total + 4.2 * scale, 3.6, 3.6).fill(theme.primary);
+          put(R, item, { x: x + 16, y: y + total, width: w - 16, size: body });
+        }
+        total += h + (i === b.items.length - 1 ? 7 : 3.5) * scale;
+      });
+      return total;
+    }
+    case 'steps': {
+      let total = 0;
+      b.items.forEach((item, i) => {
+        const h = heightOf(R, item.text, { size: body, width: w - 22 });
+        if (draw) {
+          put(R, `${item.n}.`, { x, y: y + total, width: 20, font: F.bold, size: body, color: theme.dark });
+          put(R, item.text, { x: x + 22, y: y + total, width: w - 22, size: body });
+        }
+        total += h + (i === b.items.length - 1 ? 7 : 4) * scale;
+      });
+      return total;
+    }
+    case 'rows': {
+      const termW = termWidth(w);
+      let total = 0;
+      b.rows.forEach((row, i) => {
+        const h = rowHeight(R, row, w, termW, scale);
+        if (draw) drawRow(R, row, { x, y: y + total, w, termW, first: i === 0, inBox, scale });
+        total += h;
+      });
+      return total + 8 * scale;
+    }
+    default:
+      return 0;
+  }
+}
+
+const termWidth = (w) => Math.min(170, Math.round(w * 0.34));
+
+function rowHeight(R, row, w, termW, scale = 1) {
+  const size = 9.5 * scale;
+  const th = heightOf(R, row.term, { font: F.bold, size, width: termW - 10, lineGap: 1.6 });
+  const vh = heightOf(R, row.text, { size, width: w - termW, lineGap: 1.6 });
+  return Math.max(th, vh) + ROW_PAD * 2 * scale;
+}
+
+function drawRow(R, row, { x, y, w, termW, first, inBox, scale = 1 }) {
+  const size = 9.5 * scale;
+  const pad = ROW_PAD * scale;
+  if (!first) R.doc.rect(x, y, w, 0.6).fill(inBox ? mix(R.theme.primary, '#FFFFFF', 0.55) : RULE);
+  put(R, row.term, { x, y: y + pad, width: termW - 10, font: F.bold, size, color: R.theme.dark, lineGap: 1.6 });
+  put(R, row.text, { x: x + termW, y: y + pad, width: w - termW, size, lineGap: 1.6 });
+}
+
+const headingGap = (b, scale = 1) => (b.level === 3 ? 6 : 8) * scale;
+
+function blocksHeight(R, blocks, w, opts = {}) {
+  let total = 0;
+  blocks.forEach((b, i) => {
+    if (b.type === 'heading' && i > 0) total += headingGap(b, opts.scale);
+    total += innerBlock(R, b, { x: 0, y: 0, w, draw: false, ...opts });
+  });
+  return total;
+}
+
+function drawBlocks(R, blocks, { x, y, w, inBox = false, scale = 1 }) {
+  let cy = y;
+  blocks.forEach((b, i) => {
+    if (b.type === 'heading' && i > 0) cy += headingGap(b, scale);
+    cy += innerBlock(R, b, { x, y: cy, w, inBox, scale });
+  });
+  return cy - y;
+}
+
+// ---- Boxes ---------------------------------------------------------------
+
+const BOX_PAD = 14;
+const BOX_SCALES = [1, 0.95, 0.9]; // page 1 only: the plan box must not leave page 1
+
+function boxHeight(R, b, scale = 1) {
+  // The last block's space-after is replaced by the bottom padding.
+  return blocksHeight(R, b.blocks, R.w - BOX_PAD * 2 - 4, { inBox: true, scale }) - 7 * scale + BOX_PAD * 2;
+}
+
+function drawBox(R, b) {
+  const { doc, theme } = R;
+  let scale = 1;
+  let h = boxHeight(R, b);
+  if (R.page === 0 && R.y + h > bottomOf(R)) {
+    for (const s of BOX_SCALES.slice(1)) {
+      const hs = boxHeight(R, b, s);
+      if (R.y + hs <= bottomOf(R)) {
+        scale = s;
+        h = hs;
+        break;
+      }
+    }
+  }
+  if (h > pageBody()) {
+    // Taller than a page (an edited template): print it unboxed between rules.
+    ensure(R, 40);
+    doc.rect(MARGIN, R.y, R.w, 1.5).fill(theme.primary);
+    R.y += 10;
+    for (const inner of b.blocks) rootBlock(R, inner, null, { numbered: false });
+    doc.rect(MARGIN, R.y, R.w, 1.5).fill(theme.primary);
+    R.y += 12;
+    return;
+  }
+  ensure(R, h);
+  const y = R.y;
+  doc.rect(MARGIN, y, R.w, h).fill(theme.tint);
+  doc.rect(MARGIN, y, 4, h).fill(theme.primary);
+  doc.lineWidth(0.6).strokeColor(mix(theme.primary, '#FFFFFF', 0.45)).rect(MARGIN, y, R.w, h).stroke();
+  drawBlocks(R, b.blocks, { x: MARGIN + 4 + BOX_PAD, y: y + BOX_PAD, w: R.w - BOX_PAD * 2 - 4, inBox: true, scale });
+  R.y = y + h + 14;
+}
+
+// The statutory statement: page 2, boxed, never split (§8.3, §8.4).
+function drawStatement(R, b) {
+  const { doc, theme } = R;
+  if (R.page === 0) newPage(R);
+  else if (!(R.page === 1 && atTop(R))) {
+    throw contractError(
+      'statement_overflow',
+      'The statement of your rights must start on page 2, but page 1 of this agreement is too long. Shorten the text before the statement (the plan box and anything above it).',
+      { status: 409 }
+    );
+  }
+  const w = R.w - BOX_PAD * 2;
+  const h = blocksHeight(R, b.blocks, w) - 7 + BOX_PAD * 2;
+  if (R.y + h > bottomOf(R)) {
+    throw contractError('statement_overflow', 'The statement of your rights does not fit on one page.', { status: 409 });
+  }
+  const y = R.y;
+  doc.lineWidth(1.2).strokeColor(theme.dark).rect(MARGIN, y, R.w, h).stroke();
+  drawBlocks(R, b.blocks, { x: MARGIN + BOX_PAD, y: y + BOX_PAD, w });
+  R.y = y + h + 16;
+}
+
+// ---- Fixed parts ------------------------------------------------------------
+
+function amountsOf(row) {
+  return { unit: fmtCad(row.unitCents), tax: fmtCad(row.taxCents), total: fmtCad(row.totalCents) };
+}
+
+function planIntro(R) {
+  const { data } = R;
+  if (data.packages.length <= 1) return '';
+  const first = data.signers[0];
+  const who = first ? `Signer 1 (${first.name})` : 'Signer 1';
+  const how = data.signingMode === 'paper' ? `${who} ticks one plan below.` : `${who} chooses one plan when signing.`;
+  return `${how} Prices are per month, in Canadian dollars.`;
+}
+
+const PLAN_COLS = { radio: 30, amount: 78 };
+
+function planRowHeight(R, row, labelW) {
+  return Math.max(16, heightOf(R, row.label, { font: F.bold, size: 10, width: labelW, lineGap: 1 }) + (row.desc ? 2 + heightOf(R, row.desc, { size: 8.5, width: labelW, lineGap: 1 }) : 0)) + 14;
+}
+
+function packagesHeight(R) {
+  const { data } = R;
+  if (!data.packages.length) return 30;
+  if (data.packages.length === 1) return fixedPlanHeight(R, data.packages[0]) + 12;
+  const labelW = R.w - PLAN_COLS.radio - PLAN_COLS.amount * 3;
+  const intro = heightOf(R, planIntro(R), { size: 9.5, width: R.w }) + 8;
+  return intro + 22 + data.packages.reduce((a, row) => a + planRowHeight(R, row, labelW), 0) + 12;
+}
+
+function fixedPlanHeight(R, row) {
+  const w = R.w - BOX_PAD * 2 - 4;
+  return BOX_PAD * 2 + 12 + heightOf(R, row.label, { font: F.bold, size: 13, width: w, lineGap: 1 }) + (row.desc ? 3 + heightOf(R, row.desc, { size: 9, width: w }) : 0) + 34;
+}
+
+function drawPackages(R) {
+  const { doc, theme, data } = R;
+  const rows = data.packages;
+  if (!rows.length) {
+    ensure(R, 30);
+    R.y += put(R, 'No plan could be priced for this agreement. Contact us before signing.', { x: MARGIN, y: R.y, width: R.w, color: MUTED }) + 10;
+    return;
+  }
+  const tax = `${data.taxLabel}${data.taxRate ? ` (${data.taxRate})` : ''}`;
+  if (rows.length === 1) {
+    // One plan: no choice, no radio (§2.2).
+    const row = rows[0];
+    const a = amountsOf(row);
+    const h = fixedPlanHeight(R, row);
+    ensure(R, h);
+    const y = R.y;
+    const w = R.w - BOX_PAD * 2 - 4;
+    const x = MARGIN + 4 + BOX_PAD;
+    doc.rect(MARGIN, y, R.w, h).fill(theme.tint);
+    doc.rect(MARGIN, y, 4, h).fill(theme.primary);
+    putLine(R, 'YOUR PLAN', { x, y: y + BOX_PAD, width: w, font: F.bold, size: 7.5, color: theme.labelOnTint, characterSpacing: 0.8 });
+    let cy = y + BOX_PAD + 12;
+    cy += put(R, row.label, { x, y: cy, width: w, font: F.bold, size: 13, color: theme.dark, lineGap: 1 });
+    if (row.desc) cy += 3 + put(R, row.desc, { x, y: cy + 3, width: w, size: 9, color: MUTED });
+    cy += 10;
+    const cells = [
+      ['Monthly fee', a.unit],
+      [tax, a.tax],
+      ['Total each month', a.total],
+    ];
+    const cw = w / 3;
+    cells.forEach(([label, value], i) => {
+      putLine(R, label, { x: x + cw * i, y: cy, width: cw - 8, size: 8, color: MUTED });
+      putLine(R, value, { x: x + cw * i, y: cy + 10, width: cw - 8, font: F.bold, size: i === 2 ? 11.5 : 10.5, color: theme.dark });
+    });
+    R.y = y + h + 12;
+    return;
+  }
+
+  // Several plans: one row each, the radio (DocuSign) or a circle (paper) at the left.
+  const labelW = R.w - PLAN_COLS.radio - PLAN_COLS.amount * 3;
+  const intro = planIntro(R);
+  const introH = heightOf(R, intro, { size: 9.5, width: R.w });
+  ensure(R, introH + 8 + 22 + planRowHeight(R, rows[0], labelW));
+  R.y += put(R, intro, { x: MARGIN, y: R.y, width: R.w, size: 9.5, color: MUTED }) + 8;
+  const header = (y) => {
+    const xs = MARGIN + PLAN_COLS.radio;
+    putLine(R, 'PLAN', { x: xs, y, width: labelW - 8, font: F.bold, size: 7.5, color: MUTED, characterSpacing: 0.6 });
+    ['MONTHLY FEE', tax.toUpperCase(), 'TOTAL A MONTH'].forEach((label, i) => {
+      putLine(R, label, { x: xs + labelW + PLAN_COLS.amount * i, y, width: PLAN_COLS.amount - 4, font: F.bold, size: 7.5, color: MUTED, align: 'right', characterSpacing: 0.4 });
+    });
+    doc.rect(MARGIN, y + 13, R.w, 1).fill(theme.dark);
+    return 22;
+  };
+  R.y += header(R.y);
+  rows.forEach((row, i) => {
+    const h = planRowHeight(R, row, labelW);
+    if (R.y + h > bottomOf(R)) {
+      newPage(R);
+      R.y += header(R.y);
+    }
+    const y = R.y;
+    const a = amountsOf(row);
+    const anchor = planAnchor(row, i);
+    if (data.signingMode === 'paper') {
+      doc.lineWidth(1).strokeColor(theme.dark).circle(MARGIN + 11, y + 13, 6).stroke();
+    } else if (anchor) {
+      drawAnchor(doc, anchor, MARGIN + 6, y + 8);
+    }
+    const xs = MARGIN + PLAN_COLS.radio;
+    let ly = y + 7;
+    ly += put(R, row.label, { x: xs, y: ly, width: labelW - 8, font: F.bold, size: 10, color: theme.dark, lineGap: 1 });
+    if (row.desc) put(R, row.desc, { x: xs, y: ly + 2, width: labelW - 8, size: 8.5, color: MUTED, lineGap: 1 });
+    [a.unit, a.tax, a.total].forEach((value, j) => {
+      putLine(R, value, { x: xs + labelW + PLAN_COLS.amount * j, y: y + 7, width: PLAN_COLS.amount - 4, font: j === 2 ? F.bold : F.regular, size: 10, color: INK, align: 'right' });
+    });
+    doc.rect(MARGIN, y + h - 0.6, R.w, 0.6).fill(RULE);
+    R.y = y + h;
+  });
+  R.y += 12;
+}
+
+// One signature card: title line, then signature / printed name / date lines
+// with the anchors just above the left end of each line.
+function signatureBlock(R, { title, note, anchors }) {
+  const { doc, theme } = R;
+  const top = R.y;
+  const cardH = SIGNATURE_BLOCK_HEIGHT - 10;
+  doc.lineWidth(0.6).strokeColor(RULE).rect(MARGIN, top, R.w, cardH).stroke();
+  doc.rect(MARGIN, top, 4, cardH).fill(theme.primary);
+  putLine(R, title, { x: MARGIN + 16, y: top + 11, width: R.w - 32, font: F.bold, size: 10.5, color: theme.dark });
+  if (note) putLine(R, note, { x: MARGIN + 16, y: top + 25, width: R.w - 32, size: 8.5, color: MUTED });
   const fields = [
-    ['Signature', signer.anchors.signHere, 300],
-    ['Printed name', signer.anchors.fullName, 300],
-    ['Date', signer.anchors.dateSigned, 180],
+    ['Signature', anchors && anchors.signHere, 300],
+    ['Printed name', anchors && anchors.fullName, 300],
+    ['Date', anchors && anchors.dateSigned, 180],
   ];
-  let y = top + 34;
+  let y = top + 58;
   for (const [label, anchor, len] of fields) {
-    drawAnchor(doc, anchor, MARGIN + 80, y - 10);
-    doc.lineWidth(0.75).strokeColor(INK).moveTo(MARGIN + 78, y).lineTo(MARGIN + 78 + len, y).stroke();
-    doc.font('Helvetica').fontSize(8.5).fillColor(MUTED).text(label, MARGIN, y - 9, { width: 75, lineBreak: false });
-    y += 34;
+    if (anchor) drawAnchor(doc, anchor, MARGIN + 104, y - 10);
+    doc.lineWidth(0.75).strokeColor(INK).moveTo(MARGIN + 102, y).lineTo(MARGIN + 102 + len, y).stroke();
+    putLine(R, label, { x: MARGIN + 16, y: y - 9, width: 80, size: 8.5, color: MUTED });
+    y += 30;
   }
   doc.fillColor(INK);
-  doc.x = MARGIN;
-  doc.y = y;
+  R.y = top + SIGNATURE_BLOCK_HEIGHT;
+}
+
+function signaturesIntro(R) {
+  const { data } = R;
+  const plan = data.packages.length > 1 ? 'and to the plan chosen above' : 'and to the plan above';
+  const hand = data.signingMode === 'paper' ? ' Sign and date by hand.' : '';
+  return `By signing, each person below agrees to this agreement ${plan}.${hand}`;
+}
+
+function drawSignatures(R) {
+  const { data } = R;
+  const intro = signaturesIntro(R);
+  const introH = heightOf(R, intro, { size: 9.5, width: R.w }) + 10;
+  ensure(R, introH + SIGNATURE_BLOCK_HEIGHT);
+  R.y += put(R, intro, { x: MARGIN, y: R.y, width: R.w, size: 9.5, color: MUTED }) + 10;
+  const signers = data.signers.length ? data.signers : [{ n: 1, name: '', anchors: null }];
+  for (const s of signers) {
+    ensure(R, SIGNATURE_BLOCK_HEIGHT);
+    signatureBlock(R, { title: s.name ? `Signer ${s.n}: ${s.name}` : `Signer ${s.n}`, note: s.email || '', anchors: data.signers.length ? s.anchors : null });
+  }
+  if (data.isDirect) {
+    // Direct agreements are countersigned by the company (§7.4).
+    ensure(R, SIGNATURE_BLOCK_HEIGHT);
+    signatureBlock(R, {
+      title: `For ${data.brand.legalName || data.brand.companyName || 'the company'}`,
+      note: 'Authorized representative',
+      anchors: { signHere: ANCHORS.companySignHere, fullName: ANCHORS.companyName, dateSigned: ANCHORS.companyDate },
+    });
+  }
+}
+
+// Older templates: the property box and the purchaser list.
+function drawProperty(R) {
+  const p = R.data.property;
+  const rows = [
+    ['Project', p.projectName],
+    ['Model', p.model],
+    ['Lot', p.lotNumber],
+    ['Address', p.address],
+    ['Closing date', fmtDate(p.closingDate)],
+  ]
+    .filter(([, v]) => S(v).trim())
+    .map(([term, text]) => ({ term, text }));
+  if (!rows.length) return;
+  rootBlock(R, { type: 'rows', rows }, null);
+}
+
+function drawPurchasers(R) {
+  const items = R.data.purchasers.map((p) => (p.email ? `${p.name || p.email} (${p.email})` : p.name)).filter(Boolean);
+  if (items.length) rootBlock(R, { type: 'bullets', items }, null);
+}
+
+// ---- Root flow ----------------------------------------------------------------
+
+// The height a heading must keep with it (the start of what follows).
+function leadOf(R, next) {
+  if (!next) return 0;
+  switch (next.type) {
+    case 'para':
+      return Math.min(innerBlock(R, next, { x: 0, y: 0, w: R.w, draw: false }), 34);
+    case 'rows':
+      return rowHeight(R, next.rows[0], R.w, termWidth(R.w));
+    case 'bullets':
+    case 'steps':
+    case 'note':
+      return Math.min(innerBlock(R, next, { x: 0, y: 0, w: R.w, draw: false }), 60);
+    case 'box': {
+      const h = boxHeight(R, next);
+      return h <= pageBody() ? h : 40;
+    }
+    case 'tag':
+      if (next.name === 'packages') return Math.min(packagesHeight(R), pageBody() - 40);
+      if (next.name === 'signatures') return heightOf(R, signaturesIntro(R), { size: 9.5, width: R.w }) + 10 + SIGNATURE_BLOCK_HEIGHT;
+      return 30;
+    default:
+      return 0;
+  }
+}
+
+function rootBlock(R, b, next, { numbered = true } = {}) {
+  const { doc } = R;
+  switch (b.type) {
+    case 'heading': {
+      let text = b.text;
+      if (b.level === 2 && numbered && !/^\d+[.)]?\s/.test(text)) {
+        R.section += 1;
+        text = `${R.section}.  ${text}`;
+      }
+      const before = atTop(R) ? 0 : b.level === 2 ? 14 : b.level === 1 ? 16 : 10;
+      const h = innerBlock(R, { ...b, text }, { x: 0, y: 0, w: R.w, draw: false });
+      ensure(R, before + h + leadOf(R, next));
+      R.y += atTop(R) ? 0 : before;
+      R.y += innerBlock(R, { ...b, text }, { x: MARGIN, y: R.y, w: R.w });
+      return;
+    }
+    case 'para': {
+      // Paragraphs flow across pages; never leave a lone first line at the bottom.
+      const font = b.bold ? F.bold : F.regular;
+      const lineH = BODY * 1.16 + LINE_GAP;
+      if (R.y + Math.min(heightOf(R, b.text, { font, width: R.w }), lineH * 2) > bottomOf(R)) newPage(R);
+      doc.font(font).fontSize(BODY).fillColor(INK).text(clean(b.text), MARGIN, R.y, { width: R.w, lineGap: LINE_GAP });
+      R.page = doc.bufferedPageRange().count - 1;
+      R.y = doc.y + 7;
+      return;
+    }
+    case 'rows': {
+      const termW = termWidth(R.w);
+      b.rows.forEach((row, i) => {
+        const h = rowHeight(R, row, R.w, termW);
+        const fresh = R.y + h > bottomOf(R);
+        ensure(R, h);
+        drawRow(R, row, { x: MARGIN, y: R.y, w: R.w, termW, first: i === 0 || fresh });
+        R.y += h;
+      });
+      R.y += 8;
+      return;
+    }
+    case 'bullets':
+    case 'steps': {
+      // One item at a time so a long list can break between items.
+      b.items.forEach((item, i) => {
+        const one = { type: b.type, items: [item] };
+        const h = innerBlock(R, one, { x: 0, y: 0, w: R.w, draw: false });
+        if (h > pageBody()) {
+          rootBlock(R, { type: 'para', text: b.type === 'steps' ? `${item.n}. ${item.text}` : `• ${item}` }, null);
+          return;
+        }
+        ensure(R, h);
+        R.y += innerBlock(R, one, { x: MARGIN, y: R.y, w: R.w }) - (i === b.items.length - 1 ? 0 : 3.5);
+      });
+      return;
+    }
+    case 'note': {
+      const h = innerBlock(R, b, { x: 0, y: 0, w: R.w, draw: false });
+      if (h > pageBody()) return rootBlock(R, { type: 'para', text: b.text }, null);
+      ensure(R, h);
+      R.y += innerBlock(R, b, { x: MARGIN, y: R.y, w: R.w });
+      return;
+    }
+    case 'box':
+      return drawBox(R, b);
+    case 'statement':
+      return drawStatement(R, b);
+    case 'pagebreak':
+      if (!atTop(R)) newPage(R);
+      return;
+    case 'tag':
+      if (b.name === 'packages') return drawPackages(R);
+      if (b.name === 'signatures') return drawSignatures(R);
+      if (b.name === 'property') return drawProperty(R);
+      if (b.name === 'purchasers') return drawPurchasers(R);
+      return; // unknown tags print nothing
+    default:
+  }
+}
+
+// The plan table and the signatures are fixed parts: a template that lost
+// them still gets them, at the end.
+function withFixedParts(blocks, data) {
+  const out = blocks.slice();
+  const has = (name) => out.some((b) => b.type === 'tag' && b.name === name);
+  if (!has('packages')) {
+    out.push({ type: 'heading', level: 2, text: data.packages.length > 1 ? 'Your plan choice' : 'Your plan' });
+    out.push({ type: 'tag', name: 'packages' });
+  }
+  if (!has('signatures')) {
+    out.push({ type: 'heading', level: 2, text: 'Signatures' });
+    out.push({ type: 'tag', name: 'signatures' });
+  }
+  return out;
+}
+
+function drawChrome(R) {
+  const { doc, theme, data } = R;
+  const range = doc.bufferedPageRange();
+  const left = data.brand.legalName || data.brand.companyName || '';
+  for (let i = range.start; i < range.start + range.count; i += 1) {
+    doc.switchToPage(i);
+    // Writing inside the bottom margin would make pdfkit add a page.
+    const bottom = doc.page.margins.bottom;
+    doc.page.margins.bottom = 0;
+    if (i > range.start) doc.rect(0, 0, doc.page.width, 4).fill(theme.primary);
+    const y = doc.page.height - 40;
+    doc.rect(MARGIN, y - 8, R.w, 0.6).fill(RULE);
+    const right = `${data.number ? `Agreement ${data.number}` : 'Draft agreement'} · page ${i - range.start + 1} of ${range.count}`;
+    putLine(R, left, { x: MARGIN, y, width: R.w / 2, size: 8, color: MUTED });
+    putLine(R, right, { x: MARGIN + R.w / 2, y, width: R.w / 2, size: 8, color: MUTED, align: 'right' });
+    doc.page.margins.bottom = bottom;
+  }
 }
 
 /**
@@ -519,114 +1252,51 @@ function signatureBlock(doc, signer) {
  * @param {ReturnType<typeof agreementData>} data
  * @param {{compress?: boolean}} [opts] compress:false keeps text streams readable (tests grep anchors)
  * @returns {Promise<Buffer>} starts with "%PDF"
+ * @throws contractError('statement_overflow', …, {status: 409}) (rejects) when
+ *   the statutory statement cannot be printed whole on page 2
  */
 function buildAgreementPdf(data, { compress = true } = {}) {
   return new Promise((resolve, reject) => {
+    const d = { brand: {}, client: { label: '', addressLines: [] }, purchasers: [], packages: [], signers: [], blocks: [], ...data };
     const doc = new PDFDocument({
       size: 'LETTER',
-      margin: MARGIN,
+      margins: { top: TOP, bottom: BOTTOM, left: MARGIN, right: MARGIN },
       compress,
       bufferPages: true,
-      info: { Title: data.title || TITLE, Author: (data.brandLine || BRAND_LINE).split(/[,·]/)[0].trim(), Subject: data.number || '' },
+      info: {
+        Title: `${d.title || TITLE}${d.number ? ` ${d.number}` : ''}`,
+        Author: d.brand.legalName || d.brand.companyName || '',
+        Subject: d.number || '',
+      },
     });
     const chunks = [];
     doc.on('data', (c) => chunks.push(c));
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
     try {
-      // ---- Title -------------------------------------------------------------
-      doc.font('Helvetica-Bold').fontSize(16).fillColor(INK).text(data.title || TITLE, MARGIN, MARGIN, { width: contentWidth(doc) });
-      doc.moveDown(0.2);
-      const meta = [
-        data.number ? `Agreement no. ${data.number}` : 'Draft agreement',
-        data.termsVersion ? `Terms version ${data.termsVersion}` : '',
-        `Prepared ${fmtDate(data.generatedAt)}`,
-      ].filter(Boolean);
-      para(doc, meta.join('   ·   '), { size: 9, color: MUTED });
-      para(doc, data.brandLine || BRAND_LINE, { size: 9, color: MUTED });
-      doc.moveDown(0.6);
-      for (const p of data.intro || []) {
-        para(doc, p.text, p.muted ? { size: 9, color: MUTED } : {});
-        doc.moveDown(0.4);
-      }
-
-      // ---- Property -----------------------------------------------------------
-      heading(doc, 'Property');
-      propertyBox(doc, data.property || {});
-
-      // ---- Purchasers ---------------------------------------------------------
-      heading(doc, 'Purchasers');
-      for (const p of data.purchasers || []) {
-        para(doc, p.email ? `${p.name || p.email}  (${p.email})` : p.name);
-      }
-      if (!(data.purchasers || []).length) para(doc, '—');
-
-      // ---- Text sections (equipment wording …) --------------------------------
-      for (const section of data.sections || DEFAULT_SECTIONS(null, data.priceTable)) {
-        heading(doc, section.heading);
-        for (const p of section.paragraphs || []) {
-          ensureSpace(doc, 30);
-          para(doc, p.text, p.muted ? { size: 9, color: MUTED } : {});
-          doc.moveDown(0.4);
-        }
-      }
-
-      // ---- Package choice -----------------------------------------------------
-      heading(doc, 'Choose your monitoring package');
-      const primary = (data.signers || [])[0];
-      para(
+      const R = {
         doc,
-        `${primary ? `${primary.name} (Purchaser 1)` : 'Purchaser 1'} selects one package when signing. ${data.taxLine || TAX_LINE}`,
-        { size: 9, color: MUTED }
-      );
-      doc.moveDown(0.5);
-      const anchorFor = { basic: ANCHORS.packageBasic, smart: ANCHORS.packageSmart };
-      for (const q of data.packages || []) packageLine(doc, q, anchorFor[q.package]);
-
-      // ---- Billing terms ------------------------------------------------------
-      heading(doc, data.termsHeading || 'Billing terms');
-      (data.terms || []).forEach((line, i) => {
-        ensureSpace(doc, 24);
-        para(doc, `${i + 1}.  ${line}`);
-        doc.moveDown(0.25);
-      });
-      if (data.hstNumber) para(doc, `HST registration no. ${data.hstNumber}`, { size: 9, color: MUTED });
-
-      // ---- Signatures ---------------------------------------------------------
-      // Keep the heading with the first signature block.
-      ensureSpace(doc, 60 + SIGNATURE_BLOCK_HEIGHT);
-      heading(doc, 'Signatures');
-      para(doc, 'By signing, each purchaser agrees to this agreement and the package selected above.', {
-        size: 9,
-        color: MUTED,
-      });
-      for (const s of data.signers || []) signatureBlock(doc, s);
-
-      // ---- Footer on every page ----------------------------------------------
-      const range = doc.bufferedPageRange();
-      for (let i = range.start; i < range.start + range.count; i += 1) {
-        doc.switchToPage(i);
-        // Writing inside the bottom margin would make pdfkit add a page.
-        const bottom = doc.page.margins.bottom;
-        doc.page.margins.bottom = 0;
-        doc
-          .font('Helvetica')
-          .fontSize(8)
-          .fillColor(MUTED)
-          .text(
-            `${data.number || 'Draft'}  ·  Page ${i - range.start + 1} of ${range.count}`,
-            MARGIN,
-            doc.page.height - 36,
-            { width: contentWidth(doc), align: 'center', lineBreak: false }
-          );
-        doc.page.margins.bottom = bottom;
-      }
+        data: d,
+        theme: makeTheme(d.brand),
+        page: 0,
+        y: TOP,
+        w: doc.page.width - MARGIN * 2,
+        section: 0,
+      };
+      drawFirstPage(R);
+      const blocks = withFixedParts(d.blocks || [], d);
+      blocks.forEach((b, i) => rootBlock(R, b, blocks[i + 1]));
+      drawChrome(R);
       doc.end();
     } catch (err) {
       reject(err);
     }
   });
 }
+
+// ---------------------------------------------------------------------------
+// Convenience: contract → PDF
+// ---------------------------------------------------------------------------
 
 // Lazy requires keep this module (and its tests) free of Mongo; nothing here
 // touches the database unless it is connected.
@@ -638,8 +1308,7 @@ function dbReady() {
 async function loadSetting() {
   if (!dbReady()) return null;
   try {
-    const s = await require('../../models/Setting').getSingleton();
-    return s && typeof s.toObject === 'function' ? s.toObject() : s;
+    return plain(await require('../../models/Setting').getSingleton());
   } catch (err) {
     console.warn('[contracts] settings unavailable for the agreement PDF:', err.message);
     return null;
@@ -647,52 +1316,59 @@ async function loadSetting() {
 }
 
 // The 'agreement' template (stored or default); null when disabled or the
-// template store fails → the built-in wording.
+// template store fails → the code default.
 async function loadAgreementTemplate() {
   try {
     const t = await require('./templates').getTemplate('agreement');
     return t && t.enabled ? t : null;
   } catch (err) {
-    console.warn('[contracts] agreement template unavailable, using the built-in wording:', err.message);
+    console.warn('[contracts] agreement template unavailable, using the default agreement:', err.message);
+    return null;
+  }
+}
+
+async function loadLogo(setting) {
+  try {
+    return await require('./templates').loadLogo(setting);
+  } catch (err) {
+    console.warn('[contracts] logo unavailable for the agreement PDF:', err.message);
     return null;
   }
 }
 
 /**
  * Convenience: agreementData(contract, {termsVersion: contract.termsVersion ||
- * Setting.alarm.termsVersion, template: the 'agreement' template, ctx,
- * priceTable}) → buildAgreementPdf. Used by the preview route and
+ * Setting.alarm.termsVersion, template: the 'agreement' template, setting,
+ * priceTable, logo}) → buildAgreementPdf. Used by the preview routes and
  * envelopeSync.sendContract.
  *
- * Price table (see the header): a DRAFT prints today's prices and freezes
- * them on the contract (freezePriceTable, skipped with freeze:false or without
- * a database); any other contract prints its frozen table. The rows used are
- * also returned through opts.onPriceTable(rows) for callers that store them
- * elsewhere.
+ * Price table (see the header): a DRAFT prints its offer at today's prices
+ * and freezes the rows on the contract (freezePriceTable, skipped with
+ * freeze:false or without a database); any other contract prints its frozen
+ * table. The rows are also handed to opts.onPriceTable(rows, {fresh, frozen})
+ * — frozen = this render wrote them on the draft — for callers that must not
+ * go on without them (the send).
  * @param {object} contract
  * @param {{signers?: import('./signers').SignerSpec[], termsVersion?: string, setting?: object,
- *   template?: object|null, priceTable?: Array<object>, freeze?: boolean, onPriceTable?: (rows: Array<object>) => void}} [opts]
- *   template:null forces the built-in wording
+ *   template?: object|null, priceTable?: Array<object>, freeze?: boolean, logo?: Buffer|null,
+ *   onPriceTable?: (rows: Array<object>, info: {fresh: boolean, frozen: boolean}) => void}} [opts]
+ *   template:null = the code default agreement
  * @returns {Promise<Buffer>}
+ * @throws statement_overflow (409), invalid_package, no_signer_email
  */
 async function renderAgreementForContract(contract, opts = {}) {
-  const c = contract && typeof contract.toObject === 'function' ? contract.toObject() : contract || {};
+  const c = plain(contract) || {};
   let termsVersion = opts.termsVersion || c.termsVersion || '';
   let setting = opts.setting || null;
-  if (!setting && !termsVersion) setting = await loadSetting();
-  if (!termsVersion) termsVersion = (setting && setting.alarm && setting.alarm.termsVersion) || '';
   if (!setting) setting = (await loadSetting()) || {};
+  if (!termsVersion) termsVersion = (setting.alarm && setting.alarm.termsVersion) || '';
   const template = opts.template === undefined ? await loadAgreementTemplate() : opts.template;
-  let ctx = null;
-  try {
-    ctx = require('./templates').buildContext({ contract: c, setting });
-  } catch (err) {
-    console.warn('[contracts] agreement context failed, using the built-in wording:', err.message);
-  }
   const table = priceTableFor(c, opts);
-  if (table.fresh && opts.freeze !== false && c._id) await freezePriceTable(c._id, table.rows);
-  if (typeof opts.onPriceTable === 'function') opts.onPriceTable(table.rows);
-  return buildAgreementPdf(agreementData(c, { termsVersion, signers: opts.signers, template, ctx, priceTable: table.rows }));
+  let frozen = false;
+  if (table.fresh && opts.freeze !== false && c._id) frozen = await freezePriceTable(c._id, table.rows);
+  if (typeof opts.onPriceTable === 'function') opts.onPriceTable(table.rows, { fresh: table.fresh, frozen });
+  const logo = opts.logo !== undefined ? opts.logo : await loadLogo(setting);
+  return buildAgreementPdf(agreementData(c, { termsVersion, signers: opts.signers, template, setting, priceTable: table.rows, logo }));
 }
 
 module.exports = {
@@ -701,8 +1377,11 @@ module.exports = {
   TITLE,
   EQUIPMENT_TEXT,
   EQUIPMENT_PRICE_NOTE,
+  SIGNATURE_BLOCK_HEIGHT,
+  planAnchor,
   packageChoiceText,
   builtinTerms,
+  parseAgreementText,
   agreementTextFromTemplate,
   agreementData,
   buildAgreementPdf,

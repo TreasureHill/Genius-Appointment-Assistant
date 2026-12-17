@@ -401,7 +401,7 @@ t('alarmView reflects stored values, a configured price list and the logo versio
     pricing.resetToDefaults();
   }
 });
-t('signableKeys reads signers.ANCHORS: the static basic / smart anchors today, null once ANCHORS.packageFor(key) exists', () => {
+t('signableKeys reads signers.ANCHORS: null (any plan) while ANCHORS.packageFor(n) places the row radios, else the two original keys', () => {
   const keys = settingsRouter.signableKeys();
   const { ANCHORS } = require('../contracts/signers');
   if (typeof ANCHORS.packageFor === 'function') assert.strictEqual(keys, null);
@@ -419,7 +419,7 @@ t('emailView: one entry per visible module, exactly provider / configured / from
     const checked = new Date('2026-12-15T10:00:00Z');
     const s = {
       email: { provider: 'resend' }, // deprecated: ignored
-      emailFromName: 'Mariyam Amir - Treasure Hill',
+      emailFromName: 'Office Example',
       smtpHealth: { ok: true, checkedAt: checked, message: 'SMTP connection OK' },
       resendHealth: { ok: false, checkedAt: null, message: '' },
       alarm: { brand: { companyName: 'Acme Security' } },
@@ -430,7 +430,7 @@ t('emailView: one entry per visible module, exactly provider / configured / from
       provider: 'smtp',
       configured: true,
       from: 'ops@example.com',
-      fromName: 'Mariyam Amir - Treasure Hill',
+      fromName: 'Office Example',
       health: { ok: true, checkedAt: checked, message: 'SMTP connection OK' },
     });
     assert.deepStrictEqual(both.monitoring, {

@@ -302,7 +302,10 @@ t('clientsSummary tiles', () => {
     active: 2,
     pastDue: 1,
     documentsMissing: 2,
+    inProgress: 0,
   });
+  // The "In progress" count (drafts + sent) is counted by clientsRows and passed in.
+  assert.strictEqual(a.clientsSummary(rows, { inProgress: 3 }).inProgress, 3);
 });
 t('clientsFilter: signed statuses by default, status=all lifts it, extra filters validated', () => {
   const f = a.clientsFilter({}, NOW);
@@ -333,6 +336,40 @@ t('clientsSortSpec: alarm keys plus the dashboard keys', () => {
   assert.deepStrictEqual(a.clientsSortSpec('-installed'), { 'alarm.installedOn': -1, _id: -1 });
   assert.deepStrictEqual(a.clientsSortSpec('-nextCharge'), { 'billing.currentPeriodEnd': -1, _id: -1 });
   assert.deepStrictEqual(a.clientsSortSpec('nope'), { createdAt: -1, _id: -1 });
+});
+
+t('clientsFilter: status=in_progress lists drafts + sent agreements; clientType and the custom project bucket pass through', () => {
+  assert.deepStrictEqual(a.clientsFilter({ status: 'in_progress' }, NOW).status, { $in: ['draft', 'sent'] });
+  assert.deepStrictEqual(a.IN_PROGRESS_STATUSES, ['draft', 'sent']);
+  assert.strictEqual(a.clientsFilter({ clientType: 'custom' }, NOW).clientType, 'custom');
+  assert.strictEqual(a.clientsFilter({ project: 'custom' }, NOW).clientType, 'custom');
+  assert.deepStrictEqual(a.validProjectIds(`${P1},custom,nope`), [P1, 'custom']);
+});
+t('custom clients: one "Custom clients" project bucket, custom plans as one "Custom plan" row, signed label on the Clients row', () => {
+  const custom = (id, over = {}) =>
+    contract(id, {
+      clientType: 'custom',
+      project: null,
+      lot: null,
+      property: { address: '14 King St W', city: 'Toronto' },
+      ...over,
+    });
+  const fleet = [
+    ...contracts,
+    custom('k1', { status: 'active', package: 'c_ab12cd', pricing: { ...smart, unitCents: 4500, label: 'Cottage plan' }, billing: { status: 'active', startedAt: D('2026-12-01T15:00:00Z'), paidCount: 1 } }),
+    custom('k2', { status: 'active', package: 'c_zz99yy', pricing: { ...smart, unitCents: 1500, label: 'Seasonal plan' }, billing: { status: 'active', startedAt: D('2026-12-01T15:00:00Z'), paidCount: 1 } }),
+    custom('k3', { status: 'draft', package: null, pricing: {} }),
+  ];
+  const mix = a.packageMix(fleet);
+  assert.deepStrictEqual(mix.find((r) => r.key === 'custom'), { key: 'custom', label: 'Custom plan', count: 2, mrrCents: 6000 });
+  assert.ok(!mix.some((r) => /^c_/.test(r.key)), 'no row per one-off plan');
+  const bp = a.byProject({ contracts: fleet, payments, projectNames });
+  assert.deepStrictEqual(bp.find((r) => r.projectId === 'custom'), { projectId: 'custom', name: 'Custom clients', active: 2, total: 3, mrrCents: 6000, collectedCents: 0 });
+  const row = a.toClientRow(fleet[fleet.length - 3], { now: NOW });
+  assert.strictEqual(row.packageLabel, 'Cottage plan');
+  assert.strictEqual(row.clientType, 'custom');
+  assert.strictEqual(row.propertyLabel, '14 King St W, Toronto');
+  assert.deepStrictEqual([row.project.name, row.lot.lotNumber], ['', '']);
 });
 
 group('payments csv');
@@ -430,8 +467,9 @@ t('projectionCollisions names every subpath that collides with a listed parent',
   assert.deepStrictEqual(a.projectionCollisions('a.b a.c d'), []);
   assert.deepStrictEqual(a.projectionCollisions(''), []);
   // The shape that broke GET /clients: ROW_FIELDS (whole property, reminders.enabled) + subpaths and the parent.
+  // ROW_FIELDS also carries alarm.setup.status (the list rows' setup state), a subpath of `alarm`.
   const broken = `${metrics.ROW_FIELDS} property.address property.closingDate alarm payLink reminders portal`;
-  assert.deepStrictEqual(a.projectionCollisions(broken).sort(), ['property.address', 'property.closingDate', 'reminders.enabled']);
+  assert.deepStrictEqual(a.projectionCollisions(broken).sort(), ['alarm.setup.status', 'property.address', 'property.closingDate', 'reminders.enabled']);
 });
 t('every projection analytics.js sends to Mongo is collision-free and still carries what the rows need', () => {
   const AlarmContract = require('../../models/AlarmContract');
@@ -448,7 +486,10 @@ t('every projection analytics.js sends to Mongo is collision-free and still carr
     assert.ok(!keys.some((k) => /^data$|AlarmSecret|codes\./.test(k)), `${name} never selects document data or codes`);
   }
   const client = a.FIELD_LISTS.CLIENT_FIELDS.split(' ');
-  for (const f of metrics.ROW_FIELDS.split(' ').filter((x) => x !== 'reminders.enabled')) assert.ok(client.includes(f), `CLIENT_FIELDS keeps ROW_FIELDS' ${f}`);
+  // Each ROW_FIELDS path is selected itself or through a selected parent (reminders, alarm).
+  const covered = (f) => client.includes(f) || client.some((p) => f.startsWith(`${p}.`));
+  for (const f of metrics.ROW_FIELDS.split(' ')) assert.ok(covered(f), `CLIENT_FIELDS keeps ROW_FIELDS' ${f}`);
+  assert.ok(!client.includes('alarm.setup.status'), 'the alarm parent replaces the subpath');
   for (const f of ['reminders', 'alarm', 'payLink', 'portal', 'paymentSetupNudgeSentAt', 'paymentSetupNudgeCount']) assert.ok(client.includes(f), f);
   assert.ok(!client.includes('reminders.enabled'), 'the parent replaces the subpath');
   // toClientRow reads nothing CLIENT_FIELDS does not select (lean docs: a missing field is undefined).

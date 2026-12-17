@@ -119,7 +119,7 @@ router.get(
 // String-only inputs; arrays from repeated keys are fine for status/project.
 function clientsQuery(req) {
   const q = req.query || {};
-  for (const k of ['q', 'installation', 'account', 'docs', 'sort', 'page', 'limit', 'due', 'reminders', 'needsAttention', 'missed', 'current']) {
+  for (const k of ['q', 'installation', 'account', 'docs', 'sort', 'page', 'limit', 'due', 'reminders', 'needsAttention', 'missed', 'current', 'clientType']) {
     if (q[k] != null && typeof q[k] !== 'string') throw contractError('validation_failed', `${k} must be a single value`, { field: k });
   }
   if (q.q && q.q.length > 200) throw contractError('validation_failed', 'Search text is too long', { field: 'q' });

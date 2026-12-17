@@ -9,16 +9,22 @@ const { PERSON_ACTORS, secretBox } = require('./codes');
 
 // The generated homeowner documents of an alarm monitoring contract — the
 // customer CODE SHEET (one confidential page: account, code words, panel PINs,
-// emergency call list) and the WELCOME PACKET (four pages: cover letter, the
-// system, what happens in an alarm, care, who to call) — plus the completion
-// tail that gives a signed contract its account number, defaults and codes.
-// Design: docs/alarm-monitoring-v2-design.md §1 C, §4.3, §4.6.
+// emergency call list), the WELCOME PACKET (cover, next steps, alarms, care,
+// who to call) and the PROOF OF MONITORING letter (on demand, never stored) —
+// plus the completion tail that gives a signed contract its account number,
+// defaults and codes.
+// Design: docs/alarm-monitoring-v2-design.md §1 C, §4.3, §4.6;
+// docs/clients-portal-design.md §4.6, §8.5.
 //
-// Owner: S2b (tests: contractDocuments.test.js).
+// Owners: S3 (block builders, logo, rendering: renderGenerated,
+// renderCodeSheet, renderWelcomePacket, renderProofOfMonitoring), S2 (the
+// completion tail, stored copies and the welcome packet send).
+// Tests: contractDocuments.test.js.
 //
-// How a document is made: this module builds the BLOCK DATA (§4.3 table: the
-// label/value rows, the code-word callouts, the PIN table …) from the contract,
-// the settings brand and the decrypted codes; S2a's templates.renderDocument
+// How a document is made: this module builds the BLOCK DATA (the label/value
+// rows, the code-word callouts, the PIN table …) through
+// templates.defaultBlocks, from the contract with the completion-time defaults
+// filled in, the settings brand and the decrypted codes; templates.renderDocument
 // loads the editable DocumentTemplate (placeholders + [[block]] tags), renders
 // the text and hands both to documentPdf. The block builders are pure.
 //
@@ -118,6 +124,8 @@ const deps = {
   logContractEvent: (ev) => require('./eventLogger').logContractEvent(ev),
   codes: () => require('./codes'),
   alarmAccount: () => require('./alarmAccount'),
+  // The PINs generated codes avoid (completion tail, §4.2).
+  excludeSetFor: (c) => require('./setupRules').excludeSetFor(c),
   emails: () => require('./emails'),
   templates: () => require('./templates'), // S2a
   branding: () => require('./branding'), // S1 (optional)
@@ -189,11 +197,6 @@ function homeownerName(purchasers) {
   return joinNames(names);
 }
 
-function primaryPurchaser(purchasers) {
-  const ps = (purchasers || []).filter((p) => p && (p.name || p.email || p.phone));
-  return ps.find((p) => p.role === 'buyer') || ps[0] || {};
-}
-
 // Apply a dotted $set onto a plain clone (so the builders can show the
 // completion-time defaults in a preview made before completion).
 function applySet(obj, set) {
@@ -211,106 +214,43 @@ function applySet(obj, set) {
 }
 
 /**
- * All block data for a contract (pure). `codes` adds the codewords and
- * usercodes blocks; without it those tags render "[block not available]".
- * @param {{contract: object, setting?: object, codes?: object|null}} a
- * @returns {{[tag: string]: object}} see §4.3
+ * The contract as the completion tail will leave it (pure): blank call list,
+ * system and installer filled from the purchasers and the Settings install
+ * defaults (alarmAccount.alarmDefaultsFor), so a preview made before
+ * completion shows what will print. A plain JSON clone.
  */
-function buildBlocks({ contract, setting, codes = null }) {
+function withCompletionDefaults(contract, setting) {
   const raw = plainObj(contract) || {};
-  const s = plainObj(setting) || {};
-  const brand = brandOf(s);
-  // Blanks filled the way the completion tail would fill them.
-  const c = applySet(raw, alarmDefaultsFor(raw, s));
-  const alarm = c.alarm || {};
-  const purchasers = (c.purchasers || []).filter((p) => p && (p.name || p.email));
-  const primary = primaryPurchaser(purchasers);
-  const name = homeownerName(purchasers);
-  const property = c.property || {};
-  const system = alarm.system || {};
-  const accountNumber = alarm.accountNumber || '';
-  const installedOn = fmtDateOnly(alarm.installedOn);
-  const installedBy = alarm.installedBy || '';
-  const phone = primary.phone || (purchasers.find((p) => p.phone) || {}).phone || '';
-  const short = shortBrandName(brand.companyName);
-
-  // Grids never print a blank value ("Monitoring account —"): a row is
-  // dropped until the contract knows it.
-  const rows = (list) => list.filter(([, v]) => !blank(v));
-
-  const blocks = {
-    cover: { title: `Welcome to ${brand.companyName}`, subtitle: name ? `Prepared for ${name}` : '' },
-    account: {
-      rows: rows([
-        ['Account holder', name],
-        ['Monitoring account', accountNumber],
-        ['Service address', property.address || ''],
-        ['Phone', phone],
-        ['Email', primary.email || ''],
-        ['Installed on', installedOn],
-        ['Installed by', installedBy],
-      ]),
-    },
-    kv: {
-      rows: rows([
-        ['Service address', property.address || ''],
-        ['Monitoring account', accountNumber],
-        ['Installed on', installedOn],
-        ['Installed by', installedBy],
-        ['Monitored by', brand.monitoringCentreName],
-      ]),
-    },
-    system: {
-      rows: rows([
-        ['Main panel', system.panelModel || ''],
-        ['Secondary keypads', system.keypads || ''],
-        ['Sensors', system.sensors || ''],
-        ['Connection', system.connection || ''],
-      ]),
-    },
-    calllist: {
-      columns: ['#', 'Name', 'Relationship', 'Phone'],
-      rows: (alarm.callList || [])
-        .filter((e) => e && (e.name || e.phone))
-        .map((e, i) => [String(i + 1), e.name || '', e.relationship || '', e.phone || '']),
-    },
-    whotocall: {
-      cards: [
-        { label: 'Emergency', value: brand.emergencyNumber, note: 'Fire, medical or a crime in progress' },
-        { label: brand.companyName, value: brand.phone, note: `Service, questions and changes to your account. ${brand.email}`.trim() },
-      ],
-    },
-    emergencybar: { text: `Emergency ${brand.emergencyNumber}   |   ${short} ${brand.phone}`.trim() },
-    signoff: { lines: ['Welcome aboard,', `The ${brand.companyName} team`] },
-  };
-  if (codes) {
-    blocks.codewords = {
-      items: [
-        { label: 'Passcode', value: String(codes.passcode || ''), note: 'Give this when the monitoring centre calls you.' },
-        {
-          label: 'Duress phrase',
-          value: String(codes.duressPhrase || ''),
-          note: 'Give this instead, only if someone is forcing you. The operator will quietly send police.',
-        },
-      ],
-    };
-    blocks.usercodes = {
-      columns: ['User', 'PIN', 'Type'],
-      rows: [
-        ...(codes.pins || []).map((p) => [String(p.name || ''), String(p.pin || ''), p.type === 'main' ? 'Main user' : 'User']),
-        ['Duress', String(codes.duressPin || ''), 'Disarms normally and silently alerts the monitoring centre'],
-      ],
-    };
-  }
-  return blocks;
+  return applySet(raw, alarmDefaultsFor(raw, plainObj(setting) || {}));
 }
 
-/** Code sheet blocks (pure): account, codewords, usercodes, calllist, emergencybar (+ the shared ones). */
+/**
+ * All block data for a contract (pure; §8.5). The shapes come from
+ * templates.defaultBlocks over the placeholder context, so a [[block]] and a
+ * {{placeholder}} of the same document never disagree. `codes` adds the
+ * codewords (only when a passcode is set) and usercodes blocks; without it
+ * those tags render "[block not available]". Label/value grids drop blank
+ * rows (no "Monitoring account —" on a customer-facing page).
+ * @param {{contract: object, setting?: object, codes?: object|null}} a
+ * @returns {{[tag: string]: object}} cover, account, kv, system, calllist,
+ *   confidential, emergencybar, whotocall, contactcard, signoff, letterhead,
+ *   proof (+ codewords, usercodes with codes)
+ */
+function buildBlocks({ contract, setting, codes = null }) {
+  // Required directly rather than through deps.templates: the builders stay
+  // pure whatever renderer a caller (or a test) injects, and the lazy require
+  // keeps templates.js → contractDocuments.js load order free of cycles.
+  const { buildContext, defaultBlocks } = require('./templates');
+  const ctx = buildContext({ contract: withCompletionDefaults(contract, setting), setting: plainObj(setting) || {}, codes: codes || null });
+  return defaultBlocks('', ctx);
+}
+
+/** Code sheet blocks (pure): confidential, account, codewords, usercodes, calllist, emergencybar (+ the shared ones). */
 function buildCodeSheetBlocks({ contract, setting, codes }) {
   return buildBlocks({ contract, setting, codes: codes || null });
 }
 
-/** Welcome packet blocks (pure): cover, kv, signoff, system, whotocall … and NEVER codes. */
+/** Welcome packet blocks (pure): cover, kv, system, contactcard, signoff … and NEVER codes. */
 function buildWelcomePacketBlocks({ contract, setting }) {
   return buildBlocks({ contract, setting, codes: null });
 }
@@ -444,10 +384,12 @@ async function loadContract(contract) {
  * it the reveal is audited (codes_viewed via 'code_sheet').
  * @param {'code_sheet'|'welcome_packet'} kind
  * @param {string|object} contract id or lean contract
- * @param {{actor?: string, actorName?: string, log?: boolean}} [opts] log:false when the caller stores (and logs) it
+ * @param {{actor?: string, actorName?: string, log?: boolean, verbal?: boolean}} [opts]
+ *   log:false when the caller stores (and logs) it; verbal:false leaves the
+ *   spoken words (passcode, duress word) off a code sheet (§4.6 `?verbal=0`)
  * @throws not_found | invalid_state (code sheet without codes / account) | not_available (templates missing)
  */
-async function renderGenerated(kind, contract, { actor = 'system', actorName = '', log = true } = {}) {
+async function renderGenerated(kind, contract, { actor = 'system', actorName = '', log = true, verbal = true } = {}) {
   const spec = specFor(kind);
   const c = await loadContract(contract);
   const setting = plainObj(await deps.getSetting());
@@ -464,11 +406,17 @@ async function renderGenerated(kind, contract, { actor = 'system', actorName = '
       if (err && err.code === 'not_found') throw contractError('invalid_state', 'Generate the panel codes before printing the code sheet');
       throw err;
     }
+    // Without the spoken words the sheet can be kept by the panel: the PINs
+    // stay, the passcode and duress word are never drawn (the template's
+    // {{#if codes.passcode}} section and the codewords block both go).
+    if (codes && verbal === false) codes = { ...codes, passcode: '', duressPhrase: '' };
   }
   const templates = templatesModule();
-  const blocks = buildBlocks({ contract: c, setting, codes });
+  // The placeholders and the blocks both see the completion-time defaults.
+  const filled = withCompletionDefaults(c, setting);
+  const blocks = buildBlocks({ contract: filled, setting, codes });
   const logo = await deps.logo(setting);
-  const pdf = await templates.renderDocument(spec.templateKey, { contract: c, setting, codes, blocks, logo, data: {} });
+  const pdf = await templates.renderDocument(spec.templateKey, { contract: filled, setting, codes, blocks, logo, data: {} });
   if (!Buffer.isBuffer(pdf) || !pdf.length) throw contractError('invalid_document', `${spec.label} came back empty`);
   if (log) {
     await deps.logContractEvent({
@@ -477,20 +425,74 @@ async function renderGenerated(kind, contract, { actor = 'system', actorName = '
       actor,
       actorName,
       message: `${spec.label} generated (not stored)`,
-      meta: { kind, stored: false },
+      // The audit says whether the spoken words were printed.
+      meta: { kind, stored: false, ...(spec.needsCodes && verbal === false ? { verbal: false } : {}) },
     });
   }
   return pdf;
 }
 
-/** Code sheet PDF (audited reveal for a person actor; logs document_generated). */
+/**
+ * Code sheet PDF (audited reveal for a person actor; logs document_generated).
+ * @param {string|object} contract id or lean contract
+ * @param {{actor?: string, actorName?: string, log?: boolean, verbal?: boolean}} [opts] verbal:false = no spoken words
+ * @returns {Promise<Buffer>}
+ */
 function renderCodeSheet(contract, opts = {}) {
   return renderGenerated('code_sheet', contract, opts);
 }
 
-/** Welcome packet PDF (no codes). */
+/**
+ * Welcome packet PDF (no codes).
+ * @returns {Promise<Buffer>}
+ */
 function renderWelcomePacket(contract, opts = {}) {
   return renderGenerated('welcome_packet', contract, opts);
+}
+
+// Statuses under which the monitoring centre is watching the property (a past
+// due account is still monitored; the letter never mentions billing).
+const MONITORED_STATUSES = new Set(['active', 'past_due']);
+
+/**
+ * Proof of monitoring letter (§8.5; template `proof_of_monitoring`): made on
+ * demand, never stored. Only for a current, monitored contract with an
+ * account number and a monitoring start date: anything else would be a letter
+ * an insurer could rely on wrongly.
+ * @param {string|object} contract id or lean contract
+ * @param {{actor?: string, actorName?: string, log?: boolean}} [opts]
+ * @returns {Promise<Buffer>}
+ * @throws not_found | invalid_state | not_available (templates missing)
+ */
+async function renderProofOfMonitoring(contract, { actor = 'system', actorName = '', log = true } = {}) {
+  const c = await loadContract(contract);
+  if (!MONITORED_STATUSES.has(c.status) || c.isCurrent === false) {
+    throw contractError('invalid_state', 'A proof of monitoring letter is only available for an active, monitored contract');
+  }
+  if (blank(c.alarm && c.alarm.accountNumber)) {
+    throw contractError('invalid_state', 'Assign the monitoring account number before printing a proof of monitoring letter');
+  }
+  if (!c.monitoringStartedAt) {
+    throw contractError('invalid_state', 'Mark monitoring live before printing a proof of monitoring letter');
+  }
+  const setting = plainObj(await deps.getSetting());
+  const templates = templatesModule();
+  const filled = withCompletionDefaults(c, setting);
+  const blocks = buildBlocks({ contract: filled, setting, codes: null });
+  const logo = await deps.logo(setting);
+  const pdf = await templates.renderDocument('proof_of_monitoring', { contract: filled, setting, codes: null, blocks, logo, data: {} });
+  if (!Buffer.isBuffer(pdf) || !pdf.length) throw contractError('invalid_document', 'Proof of monitoring came back empty');
+  if (log) {
+    await deps.logContractEvent({
+      contract: c,
+      type: 'document_generated',
+      actor,
+      actorName,
+      message: 'Proof of monitoring generated (not stored)',
+      meta: { kind: 'proof_of_monitoring', stored: false },
+    });
+  }
+  return pdf;
 }
 
 /**
@@ -584,12 +586,14 @@ async function storeGeneratedDocument(contract, kind, buffer, { actor = 'system'
 
 /**
  * Render (+ store unless store:false) one document. One document_generated
- * event either way.
+ * event either way. A code sheet is never stored (§4.6: generated on demand,
+ * each generation audited), whatever `store` says.
  * @returns {Promise<{buffer: Buffer, document: object|null}>}
  */
 async function generateDocument(contract, kind, { actor = 'system', actorName = '', store = true } = {}) {
-  const buffer = await renderGenerated(kind, contract, { actor, actorName, log: !store });
-  const document = store ? await storeGeneratedDocument(contract, kind, buffer, { actor, actorName }) : null;
+  const keep = Boolean(store) && kind !== 'code_sheet';
+  const buffer = await renderGenerated(kind, contract, { actor, actorName, log: !keep });
+  const document = keep ? await storeGeneratedDocument(contract, kind, buffer, { actor, actorName }) : null;
   return { buffer, document };
 }
 
@@ -711,14 +715,20 @@ async function sendWelcomePacket(contract, { actor = 'system', actorName = '', f
 /**
  * After an agreement completes (envelopeSync.completeEnvelope, after the
  * package step): assign the account number, fill the alarm defaults, generate
- * the codes when there are none. Each step is independent; failures are
+ * the codes when there are none — unless the homeowner sets them
+ * (alarm.codesMode 'homeowner', the send snapshot of Setting.alarm.codesSource,
+ * §4.1) — avoiding the PINs a stranger could guess (setupRules.excludeSetFor),
+ * and start the monitoring setup: alarm.setup.status 'not_started' when it
+ * has none yet (a restart that copied the codes already set
+ * 'needs_confirmation', which stays). Each step is independent; failures are
  * warned about and reported, never thrown.
  * @param {string|object} contract id or lean contract
- * @returns {Promise<{ok: boolean, skipped?: string, accountNumber?: string, filled?: string[], codesGenerated?: boolean}>}
+ * @returns {Promise<{ok: boolean, skipped?: string, accountNumber?: string, filled?: string[], codesGenerated?: boolean,
+ *   codesSkipped?: 'homeowner', setupStarted?: boolean}>}
  */
 async function onContractCompleted(contract, { actor = 'system', actorName = '' } = {}) {
   const id = idOf(contract);
-  const result = { ok: true, accountNumber: '', filled: [], codesGenerated: false };
+  const result = { ok: true, accountNumber: '', filled: [], codesGenerated: false, setupStarted: false };
   try {
     if (!deps.dbReady()) {
       console.warn('[contracts] alarm account tail skipped: database not connected');
@@ -746,10 +756,21 @@ async function onContractCompleted(contract, { actor = 'system', actorName = '' 
       console.warn('[contracts] alarm tail: defaults not filled', String(id), err.message);
     }
     try {
-      const fresh = await deps.AlarmContract().findById(id).select('purchasers alarm.users alarm.codesVersion').lean();
-      if (fresh && !((fresh.alarm && fresh.alarm.codesVersion) || 0)) {
+      const fresh = await deps
+        .AlarmContract()
+        .findById(id)
+        .select('purchasers property alarm.users alarm.codesVersion alarm.codesMode alarm.callList')
+        .lean();
+      if (fresh && fresh.alarm && fresh.alarm.codesMode === 'homeowner') {
+        // The homeowner chooses their own codes in the portal (§4.1).
+        result.codesSkipped = 'homeowner';
+      } else if (fresh && !((fresh.alarm && fresh.alarm.codesVersion) || 0)) {
         const codesMod = deps.codes();
-        const generated = codesMod.generateCodes({ purchasers: fresh.purchasers || [], users: (fresh.alarm && fresh.alarm.users) || [] });
+        const generated = codesMod.generateCodes({
+          purchasers: fresh.purchasers || [],
+          users: (fresh.alarm && fresh.alarm.users) || [],
+          exclude: deps.excludeSetFor(fresh),
+        });
         await codesMod.saveCodes(id, generated, { actor, actorName });
         result.codesGenerated = true;
       }
@@ -759,6 +780,18 @@ async function onContractCompleted(contract, { actor = 'system', actorName = '' 
         result.ok = false;
         console.warn('[contracts] alarm tail: codes not generated', String(id), err.message);
       }
+    }
+    try {
+      // Only a contract with no setup status yet: never moves a status the
+      // homeowner or a restart already set.
+      const r = await deps.AlarmContract().updateOne(
+        { _id: id, 'alarm.setup.status': { $in: ['', null] } },
+        { $set: { 'alarm.setup.status': 'not_started' } }
+      );
+      result.setupStarted = Boolean(r && r.modifiedCount);
+    } catch (err) {
+      result.ok = false;
+      console.warn('[contracts] alarm tail: setup status not set', String(id), err.message);
     }
   } catch (err) {
     console.warn('[contracts] alarm tail failed', String(id), err && err.message);
@@ -776,6 +809,7 @@ module.exports = {
   buildWelcomePacketBlocks,
   renderCodeSheet,
   renderWelcomePacket,
+  renderProofOfMonitoring,
   storeGeneratedDocument,
   generateDocument,
   sendWelcomePacket,
@@ -788,6 +822,7 @@ module.exports = {
   openDocumentData,
   // pure, exported for tests
   buildBlocks,
+  withCompletionDefaults,
   brandOf,
   homeownerName,
   fmtDateOnly,

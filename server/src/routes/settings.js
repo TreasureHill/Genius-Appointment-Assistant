@@ -35,8 +35,8 @@
 //
 // Guards worth knowing: the account numbering (prefix / digits / counter) is
 // locked once a number has been assigned; a package list is refused when the
-// agreement's signing form could not offer it (signers.ANCHORS is static
-// basic / smart until it exports packageFor(key) — see signableKeys()).
+// agreement's signing form could not offer it (signableKeys(): any plan since
+// signers.ANCHORS.packageFor(n) places the radio of the n-th printed row).
 const express = require('express');
 const multer = require('multer');
 const crypto = require('crypto');
@@ -56,6 +56,8 @@ const stripeClient = require('../services/contracts/stripeClient');
 const { verifyDocusign, connectWebhookUrl } = require('../services/contracts/docusign');
 const pricing = require('../services/contracts/pricing');
 const branding = require('../services/contracts/branding');
+const billing = require('../services/contracts/billing');
+const { MAX_OFFER_ROWS } = require('../services/contracts/offer');
 const { sendError } = require('../services/contracts/errors');
 const { adminAlertRecipient } = require('../services/contracts/emails');
 const { maskEmail } = require('../services/contracts/portalTokens');
@@ -140,7 +142,8 @@ function requireModule(module, level) {
 const canSee = (access, module) => SEES.includes(access && access.modules && access.modules[module]);
 
 // Collaborators replaceable in tests.
-const deps = { signableKeys, accessFor, requireModule };
+// templates: the document templates module (publishNewAgreement), lazily.
+const deps = { signableKeys, accessFor, requireModule, templates: () => require('../services/contracts/templates') };
 
 // A module manager's guard (deps.requireModule resolved per request).
 const managerOf = (module) => (req, res, next) => deps.requireModule(module, 'manager')(req, res, next);
@@ -257,6 +260,9 @@ async function monitoringSections(s) {
       // means the catalog matched then.
       catalogOk: Boolean(env.stripe.configured && s.stripeHealth?.ok),
       webhookUrl: `${env.appUrl}/api/webhooks/stripe`,
+      // The events to tick on the Stripe webhook endpoint (refunds and
+      // payment_action_required included, §3.1).
+      webhookEvents: [...billing.HANDLED_EVENTS],
       health: s.stripeHealth,
     },
     docusign: {
@@ -273,6 +279,9 @@ async function monitoringSections(s) {
       redirectUri: env.docusign.redirectUri,
       webhookUrl: connectWebhookUrl(),
       lastPollAt: s.alarm?.lastDocusignPollAt || null,
+      // The status checker (§9): every 5 minutes, each agreement at most
+      // every 15 minutes (DocuSign's limit).
+      poll: pollView(s.alarm && s.alarm.docusignPoll),
       health: s.docusignHealth,
     },
     alarm: await alarmViewWithLogo(s),
@@ -431,12 +440,12 @@ router.post('/test/resend', handle(async (req, res) => {
         html: `<p>${RESEND_TEST_TEXT}</p>`,
         text: RESEND_TEST_TEXT,
       });
-      return res.json({ ok: true, message, provider: 'resend', via: 'resend', messageId: (r && r.messageId) || '' });
+      return res.json({ ok: true, restricted: Boolean(verify.restricted), message, provider: 'resend', via: 'resend', messageId: (r && r.messageId) || '' });
     } catch (err) {
       return res.status(400).json({ ok: false, provider: 'resend', error: 'email_failed', message: scrubSecrets(err.message) });
     }
   }
-  res.json({ ok: true, message, provider: 'resend' });
+  res.json({ ok: true, restricted: Boolean(verify.restricted), message, provider: 'resend' });
 }));
 
 // ---- Alarm Monitoring (everything under /alarm is a monitoring manager's) ---------
@@ -460,7 +469,27 @@ const ALARM_BOOLEANS = [
   'payLinkOnSign',
   'sendWelcomePacketOnActivation',
   'codeSheetInPortal',
+  // v3 (docs/clients-portal-design.md §4.5, §7.2, §1.4)
+  'setupRemindersEnabled',
+  'signRemindersEnabled',
+  'programCustomPanels',
 ];
+// v3 choices: field → [allowed values, message].
+const ALARM_ENUMS = Object.freeze({
+  codesSource: [['homeowner', 'generated'], 'Codes are set by the homeowner (homeowner) or generated (generated).'],
+  signingEmail: [['app', 'docusign'], 'Signing emails are sent by the app (app) or by DocuSign (docusign).'],
+  cancelRefundPolicy: [['end_of_month', 'unused_days'], 'The refund policy is end_of_month or unused_days.'],
+});
+// v3 texts: field → { label, max, multiline, required, placeholders }.
+// The DocuSign subject / message may use {{company}} and {{property}} (§7.3);
+// DocuSign caps an email subject at 100 characters.
+const DOCUSIGN_PLACEHOLDERS = Object.freeze(['company', 'property']);
+const ALARM_TEXTS = Object.freeze({
+  docusignSubject: { label: 'DocuSign email subject', max: 100, placeholders: true },
+  docusignBlurb: { label: 'DocuSign email message', max: 2000, multiline: true, placeholders: true },
+  falseAlarmFeeText: { label: 'False-alarm fee text', max: 600, required: true },
+  privacyContact: { label: 'Privacy contact', max: 200 },
+});
 // field → [min, max, label]
 const ALARM_INTS = {
   reminderDaysBefore: [1, 14, 'Reminder days before a charge'],
@@ -493,21 +522,18 @@ const reminderDaysView = (days) =>
 
 /**
  * Which package keys the agreement's signing form can offer today, or null
- * for "any configured key". The DocuSign radio group and the PDF anchors come
- * from signers.ANCHORS: static packageBasic / packageSmart until signers.js
- * exports ANCHORS.packageFor(key) (then docusign.js / agreementPdf.js build
- * them from pricing.getPackages()). Never throws: without the module the two
- * original keys are assumed.
+ * for "any configured key". The plan radios and the PDF anchors come from
+ * signers.ANCHORS: ANCHORS.packageFor(n) (n = the 1-based row of the frozen
+ * price table, anchor \\gpk<n>\\) places any plan, so this answers null
+ * and Settings may add plans (§2.1). Never throws: a build whose signers
+ * module cannot place rows (or cannot be read) offers the two original keys.
  * @returns {string[]|null}
  */
 function signableKeys() {
   try {
     const { ANCHORS } = require('../services/contracts/signers');
     if (ANCHORS && typeof ANCHORS.packageFor === 'function') return null;
-    const keys = Object.keys(ANCHORS || {})
-      .filter((k) => /^package[A-Z]/.test(k) && typeof ANCHORS[k] === 'string')
-      .map((k) => k.slice('package'.length).toLowerCase());
-    return keys.length ? keys : ['basic', 'smart'];
+    return ['basic', 'smart'];
   } catch (err) {
     console.warn('[settings] could not read the signing anchors, assuming basic / smart:', err.message);
     return ['basic', 'smart'];
@@ -691,6 +717,28 @@ function validateAlarmInput(body, { sendWindows: storedSendWindows } = {}) {
       if (Object.keys(out).length) patch.install = out;
     }
   }
+  for (const [field, [allowed, message]] of Object.entries(ALARM_ENUMS)) {
+    if (b[field] == null || b[field] === '') continue;
+    if (!allowed.includes(b[field])) problems.push({ field, message });
+    else patch[field] = b[field];
+  }
+  for (const [field, spec] of Object.entries(ALARM_TEXTS)) {
+    if (b[field] === undefined) continue;
+    const r = alarmText(b[field], spec);
+    if (r.problem) problems.push({ field, message: r.problem });
+    else patch[field] = r.value;
+  }
+  if (b.offerDefaults != null) {
+    const r = offerDefaultsInput(b.offerDefaults);
+    if (r.problem) problems.push({ field: 'offerDefaults', message: r.problem });
+    else patch.offerDefaults = r.value;
+  }
+  if (b.numberPrefix != null) {
+    const v = str(b.numberPrefix, 20).toUpperCase();
+    if (!NUMBER_PREFIX_RE.test(v)) {
+      problems.push({ field: 'numberPrefix', message: 'Contract number prefix: a letter, then up to 7 letters or digits (e.g. GA).' });
+    } else patch.numberPrefix = v;
+  }
   if (b.sendWindows != null) {
     const hours = sendWindowsInput(b.sendWindows, storedSendWindows);
     if (hours.problems.length) problems.push(...hours.problems);
@@ -703,6 +751,141 @@ function validateAlarmInput(body, { sendWindows: storedSendWindows } = {}) {
   }
   return { patch, problems };
 }
+
+// Same rule as AlarmContract.NUMBER_PREFIX_RE (models/AlarmContract.js):
+// new contract numbers only, a stored number is never rewritten.
+const NUMBER_PREFIX_RE = /^[A-Z][A-Z0-9]{0,7}$/;
+
+/**
+ * One v3 text setting (pure): must be text; one line unless `multiline`
+ * (line breaks kept, \r\n → \n); at most `max` characters; not blank when
+ * `required`; only the DocuSign placeholders when `placeholders`.
+ * @returns {{value?: string, problem?: string}}
+ */
+function alarmText(raw, { label, max, multiline = false, required = false, placeholders = false }) {
+  if (raw !== null && typeof raw !== 'string') return { problem: `${label} must be text.` };
+  const v = multiline ? String(raw || '').replace(/\r\n?/g, '\n').trim() : String(raw || '').replace(/[\r\n\t]+/g, ' ').trim();
+  if (required && !v) return { problem: `${label} is required.` };
+  if (v.length > max) return { problem: `${label} must be at most ${max} characters.` };
+  if (placeholders) {
+    const unknown = [...v.matchAll(/\{\{\s*([^{}]*?)\s*\}\}/g)].map((m) => m[1]).filter((n) => !DOCUSIGN_PLACEHOLDERS.includes(n));
+    if (unknown.length) return { problem: `${label}: unknown placeholder {{${unknown[0]}}}. Use {{company}} or {{property}}.` };
+  }
+  return { value: v };
+}
+
+/**
+ * Settings → offerDefaults (§2.2, pure): the catalog plans pre-ticked in the
+ * send dialog. Enabled catalog keys only, at most MAX_OFFER_ROWS, duplicates
+ * dropped; [] = every enabled plan.
+ * @returns {{value?: string[], problem?: string}}
+ */
+function offerDefaultsInput(raw) {
+  if (!Array.isArray(raw) || raw.some((k) => typeof k !== 'string')) return { problem: 'Default plans must be a list of plan keys.' };
+  const keys = [...new Set(raw.map((k) => k.trim()).filter(Boolean))];
+  const enabled = new Set(pricing.getPackages({ includeDisabled: false }).map((p) => p.key));
+  const unknown = keys.filter((k) => !enabled.has(k));
+  if (unknown.length) return { problem: `Not an enabled plan: ${unknown.join(', ')}.` };
+  if (keys.length > MAX_OFFER_ROWS) return { problem: `Pre-tick at most ${MAX_OFFER_ROWS} plans.` };
+  return { value: keys };
+}
+
+// ---- Agreement & legal (docs/clients-portal-design.md §8.1) ------------------------
+
+// The terms version of the new agreement: contracts sent after it is
+// published carry it with legalRules = 2 (the send snapshots both).
+const AGREEMENT_TERMS_VERSION = '2026-12';
+// What the agreement prints about the company (brand values as printed,
+// defaults included) → label. alarm.privacyContact is checked with them.
+const LEGAL_BRAND_FIELDS = Object.freeze({
+  legalName: 'Legal name',
+  address: 'Business address',
+  phone: 'Phone',
+  email: 'Email',
+  monitoringCentreName: 'Monitoring centre name',
+  monitoringCentrePhone: 'Monitoring centre phone',
+});
+const LEGAL_LABELS = Object.freeze({ ...LEGAL_BRAND_FIELDS, privacyContact: 'Privacy contact', legalDetailsConfirmed: 'These details are correct' });
+
+/**
+ * The legal details the new agreement needs (pure; exported for tests).
+ * `missing` lists the blank fields (brand values as printed and
+ * alarm.privacyContact); `confirmed` = "These details are correct" was
+ * ticked (cleared whenever one of them changes); `canPublish` = both.
+ * @param {object} s Setting (document or plain)
+ * @returns {{missing: string[], labels: string[], confirmed: boolean, confirmedAt: Date|null, confirmedBy: string, canPublish: boolean}}
+ */
+function legalDetailsStatus(s) {
+  const brand = branding.brandFor(s);
+  const a = plain(s && s.alarm) || {};
+  const missing = Object.keys(LEGAL_BRAND_FIELDS).filter((k) => !str(brand[k], 300));
+  if (!str(a.privacyContact, 300)) missing.push('privacyContact');
+  const confirmed = Boolean(a.legalDetailsConfirmedAt);
+  return {
+    missing,
+    labels: missing.map((k) => LEGAL_LABELS[k]),
+    confirmed,
+    confirmedAt: a.legalDetailsConfirmedAt || null,
+    confirmedBy: a.legalDetailsConfirmedBy || '',
+    canPublish: missing.length === 0 && confirmed,
+  };
+}
+
+// The 409 publish / confirm answer: every field still needed, the
+// confirmation included.
+function brandIncomplete(res, legal, { needConfirmation = true } = {}) {
+  const fields = [...legal.missing, ...(needConfirmation && !legal.confirmed ? ['legalDetailsConfirmed'] : [])];
+  return res.status(409).json({
+    error: 'brand_incomplete',
+    message: `Complete the company's legal details first: ${fields.map((k) => LEGAL_LABELS[k]).join(', ')}.`,
+    fields,
+  });
+}
+
+// Who emails the signing links (§7.1): 'app' only while Alarm Monitoring
+// email (Resend) is configured, otherwise DocuSign does.
+function signingEmailView(a) {
+  const chosen = a && a.signingEmail === 'docusign' ? 'docusign' : 'app';
+  const emailReady = mailer.isConfiguredFor('monitoring');
+  const effective = chosen === 'app' && emailReady ? 'app' : 'docusign';
+  return {
+    signingEmail: chosen,
+    signingEmailEffective: effective,
+    signingEmailNote: chosen === 'app' && !emailReady ? 'Alarm Monitoring email (Resend) is not configured, so DocuSign emails the signing links.' : '',
+  };
+}
+
+// The contract number prefix and the next number, as the next contract gets it.
+function contractNumbering(a) {
+  const AlarmContract = require('../models/AlarmContract');
+  const prefix = AlarmContract.normalizeNumberPrefix(a.numberPrefix);
+  return { numberPrefix: prefix, nextContractNumber: AlarmContract.formatNumber((Number(a.contractSeq) || 0) + 1, new Date(), prefix) };
+}
+
+const approvalView = (v) => {
+  const x = plain(v) || {};
+  return {
+    published: Boolean(x.publishedAt),
+    termsVersion: x.termsVersion || '',
+    publishedAt: x.publishedAt || null,
+    publishedBy: x.publishedBy || '',
+    lawyerReviewed: Boolean(x.lawyerReviewed),
+    reviewedOn: x.reviewedOn || null,
+    note: x.note || '',
+  };
+};
+
+const pollView = (v) => {
+  const x = plain(v) || {};
+  return {
+    lastRunAt: x.lastRunAt || null,
+    lastOkAt: x.lastOkAt || null,
+    lastError: x.lastError || '',
+    lastErrorAt: x.lastErrorAt || null,
+    checked: Number(x.checked) || 0,
+    changed: Number(x.changed) || 0,
+  };
+};
 
 // Configured packages with today's quote and the Stripe linkage, in display
 // order. Includes disabled ones (flagged) so Settings can re-enable them; the
@@ -807,6 +990,26 @@ function alarmView(s, { logoVersion = '' } = {}) {
     // Live configuration problems the admin should see (e.g. a stored package
     // list the signing form cannot offer).
     warnings: signing.problems.map((p) => p.message),
+    // v3 (docs/clients-portal-design.md): monitoring setup (§4), signing
+    // emails (§7.1–7.3; the effective mode is what a send uses now),
+    // plans pre-ticked (§2.2, only plans still enabled), cancel policy (§3.3),
+    // agreement & legal (§8.1), DocuSign checks (§9).
+    codesSource: a.codesSource === 'generated' ? 'generated' : 'homeowner',
+    setupRemindersEnabled: a.setupRemindersEnabled !== false,
+    programCustomPanels: a.programCustomPanels === true,
+    ...signingEmailView(a),
+    signRemindersEnabled: a.signRemindersEnabled !== false,
+    docusignSubject: a.docusignSubject || '',
+    docusignBlurb: a.docusignBlurb || '',
+    offerDefaults: (Array.isArray(a.offerDefaults) ? a.offerDefaults : []).filter((k) => pricing.getPackages({ includeDisabled: false }).some((p) => p.key === k)),
+    cancelRefundPolicy: a.cancelRefundPolicy === 'unused_days' ? 'unused_days' : 'end_of_month',
+    falseAlarmFeeText: a.falseAlarmFeeText || '',
+    privacyContact: a.privacyContact || '',
+    ...contractNumbering(a),
+    agreementApproval: approvalView(a.agreementApproval),
+    agreementTermsVersion: AGREEMENT_TERMS_VERSION,
+    legal: legalDetailsStatus(s),
+    docusignPoll: pollView(a.docusignPoll),
   };
 }
 
@@ -874,6 +1077,9 @@ router.patch('/alarm', handle(async (req, res) => {
       });
     }
   }
+  // The agreement prints the privacy contact: a change needs a new
+  // "These details are correct" before publishing (§8.1).
+  if (patch.privacyContact !== undefined && patch.privacyContact !== (s.alarm.privacyContact || '')) clearLegalConfirmation(s);
   for (const [k, v] of Object.entries(patch)) {
     if (k === 'install') {
       s.alarm.install = s.alarm.install || {};
@@ -904,6 +1110,97 @@ for (const [path, field] of Object.entries(ALARM_TOGGLES)) {
   });
 }
 
+// ---- Agreement & legal (§8.1) ------------------------------------------------
+
+function clearLegalConfirmation(s) {
+  if (!s.alarm.legalDetailsConfirmedAt) return;
+  s.alarm.legalDetailsConfirmedAt = null;
+  s.alarm.legalDetailsConfirmedBy = '';
+}
+
+// "These details are correct": {confirmed: true} records who confirmed the
+// company's legal details (all of them filled in, else 409 brand_incomplete
+// {fields}); {confirmed: false} withdraws it. → the alarm view.
+router.post('/alarm/legal/confirm', handle(async (req, res) => {
+  const b = req.body || {};
+  if (typeof b.confirmed !== 'boolean') return validationResponse(res, [{ field: 'confirmed', message: 'confirmed must be true or false.' }]);
+  const s = await Setting.getSingleton();
+  s.alarm = s.alarm || {};
+  if (b.confirmed) {
+    const legal = legalDetailsStatus(s);
+    if (legal.missing.length) return brandIncomplete(res, legal, { needConfirmation: false });
+    s.alarm.legalDetailsConfirmedAt = new Date();
+    s.alarm.legalDetailsConfirmedBy = who(req);
+  } else {
+    clearLegalConfirmation(s);
+  }
+  await s.save();
+  console.log(`[settings] legal details ${b.confirmed ? 'confirmed' : 'unconfirmed'} by ${who(req) || 'admin'}`);
+  res.json(await alarmViewWithLogo(s));
+}));
+
+/**
+ * The lawyer review record of a publish body (pure; exported for tests):
+ * {lawyerReviewed: boolean, reviewedOn: 'YYYY-MM-DD' | null (not in the
+ * future), note: ≤ 1000}.
+ * @returns {{value: {lawyerReviewed: boolean, reviewedOn: Date|null, note: string}, problems: Array<{field: string, message: string}>}}
+ */
+function approvalInput(body, now = new Date()) {
+  const b = plain(body) || {};
+  const problems = [];
+  const value = { lawyerReviewed: false, reviewedOn: null, note: '' };
+  if (b.lawyerReviewed != null && typeof b.lawyerReviewed !== 'boolean') problems.push({ field: 'lawyerReviewed', message: 'lawyerReviewed must be true or false.' });
+  else value.lawyerReviewed = b.lawyerReviewed === true;
+  if (b.reviewedOn != null && b.reviewedOn !== '') {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(b.reviewedOn));
+    const d = m ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12)) : null;
+    if (!d || d.getUTCMonth() !== Number(m[2]) - 1) problems.push({ field: 'reviewedOn', message: 'The review date must be a date (YYYY-MM-DD).' });
+    else if (d.getTime() > now.getTime() + 24 * 60 * 60 * 1000) problems.push({ field: 'reviewedOn', message: 'The review date cannot be in the future.' });
+    else value.reviewedOn = d;
+  }
+  if (b.note != null) {
+    if (typeof b.note !== 'string') problems.push({ field: 'note', message: 'The note must be text.' });
+    else if (b.note.trim().length > 1000) problems.push({ field: 'note', message: 'The note must be at most 1000 characters.' });
+    else value.note = b.note.trim();
+  }
+  return { value, problems };
+}
+
+// Publish the new agreement (§8.1): needs every legal detail and the
+// confirmation (409 brand_incomplete {fields}), then the document templates
+// switch to the new agreement (templates.publishNewAgreement; 501 not_ready
+// while that module does not provide it) and agreementApproval {termsVersion,
+// publishedAt, publishedBy, lawyerReviewed, reviewedOn, note} is stored.
+// Contracts sent from then on carry termsVersion 2026-12 and legalRules 2.
+// Once published, the same call only updates the review record (never
+// re-installs the agreement over later edits). → the alarm view.
+router.post('/alarm/agreement/publish', handle(async (req, res) => {
+  const { value: review, problems } = approvalInput(req.body || {});
+  if (problems.length) return validationResponse(res, problems);
+  const s = await Setting.getSingleton();
+  s.alarm = s.alarm || {};
+  const current = approvalView(s.alarm.agreementApproval);
+  if (current.published) {
+    s.alarm.agreementApproval = { termsVersion: current.termsVersion, publishedAt: current.publishedAt, publishedBy: current.publishedBy, ...review };
+    await s.save();
+    console.log(`[settings] agreement review record updated by ${who(req) || 'admin'}`);
+    return res.json(await alarmViewWithLogo(s));
+  }
+  const legal = legalDetailsStatus(s);
+  if (!legal.canPublish) return brandIncomplete(res, legal);
+  const templates = deps.templates();
+  if (!templates || typeof templates.publishNewAgreement !== 'function') {
+    return res.status(501).json({ error: 'not_ready', message: 'Publishing the new agreement is not available in this version yet.' });
+  }
+  const result = await templates.publishNewAgreement({ by: who(req) });
+  const termsVersion = result && typeof result.termsVersion === 'string' && result.termsVersion ? result.termsVersion : AGREEMENT_TERMS_VERSION;
+  s.alarm.agreementApproval = { termsVersion, publishedAt: new Date(), publishedBy: who(req), ...review };
+  s.alarm.termsVersion = termsVersion;
+  await s.save();
+  console.log(`[settings] new agreement ${termsVersion} published by ${who(req) || 'admin'}${review.lawyerReviewed ? ' (lawyer reviewed)' : ''}`);
+  res.json(await alarmViewWithLogo(s));
+}));
+
 // ---- Branding ---------------------------------------------------------------
 
 router.patch('/alarm/brand', handle(async (req, res) => {
@@ -916,7 +1213,11 @@ router.patch('/alarm/brand', handle(async (req, res) => {
   const s = await Setting.getSingleton();
   s.alarm = s.alarm || {};
   s.alarm.brand = s.alarm.brand || {};
+  // A legal detail the agreement prints changed: confirm them again (§8.1).
+  const printedBefore = branding.brandFor(s);
   for (const [k, v] of Object.entries(brand)) s.alarm.brand[k] = v;
+  const printedAfter = branding.brandFor(s);
+  if (Object.keys(LEGAL_BRAND_FIELDS).some((k) => printedBefore[k] !== printedAfter[k])) clearLegalConfirmation(s);
   await s.save();
   console.log(`[settings] brand changed by ${who(req) || 'admin'}: ${Object.keys(brand).join(', ')}`);
   res.json(await alarmViewWithLogo(s));
@@ -1287,4 +1588,12 @@ module.exports.svgProblems = svgProblems;
 module.exports.packageRows = packageRows;
 module.exports.signableKeys = signableKeys;
 module.exports.signingInfo = signingInfo;
+// v3 (clients-portal-design §8.1, §7.1): legal details, publish review record, text settings
+module.exports.legalDetailsStatus = legalDetailsStatus;
+module.exports.approvalInput = approvalInput;
+module.exports.signingEmailView = signingEmailView;
+module.exports.alarmText = alarmText;
+module.exports.offerDefaultsInput = offerDefaultsInput;
+module.exports.AGREEMENT_TERMS_VERSION = AGREEMENT_TERMS_VERSION;
+module.exports.LEGAL_BRAND_FIELDS = LEGAL_BRAND_FIELDS;
 module.exports._deps = deps;

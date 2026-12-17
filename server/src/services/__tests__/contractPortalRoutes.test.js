@@ -243,10 +243,29 @@ t('protected responses are private, no-store', async () => {
   const r = await call('GET', `/contracts/${other}`);
   assert.strictEqual(r.headers.get('cache-control'), 'private, no-store');
 });
-t('forgot always answers 200 with the same body', async () => {
-  const a = await call('POST', '/auth/forgot', { body: { email: 'not-an-email' }, auth: false });
-  assert.strictEqual(a.status, 200);
-  assert.strictEqual(a.json.ok, true);
+t('forgot always answers 200 with the same body, naming the company from the brand settings', async () => {
+  const realGet = Setting.getSingleton;
+  const realFindOne = PortalUser.findOne;
+  const lookups = [];
+  Setting.getSingleton = async () => ({ alarm: { brand: { companyName: 'Example Alarms' } }, owner: {} });
+  // No account behind either address: the reply must not tell them apart.
+  PortalUser.findOne = async (q) => {
+    lookups.push(q);
+    return null;
+  };
+  try {
+    const a = await call('POST', '/auth/forgot', { body: { email: 'not-an-email' }, auth: false });
+    const b = await call('POST', '/auth/forgot', { body: { email: 'nobody@example.com' }, auth: false });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.strictEqual(a.status, 200);
+    assert.strictEqual(a.json.ok, true);
+    assert.deepStrictEqual(a.json, b.json);
+    assert.strictEqual(a.json.message, 'If Example Alarms has an account for that email, a reset link is on its way.');
+    assert.deepStrictEqual(lookups, [{ email: 'nobody@example.com' }], 'only a plausible address is looked up, after the reply');
+  } finally {
+    Setting.getSingleton = realGet;
+    PortalUser.findOne = realFindOne;
+  }
 });
 t('login without fields is a 400; token-info with no token is invalid', async () => {
   assert.strictEqual((await call('POST', '/auth/login', { body: {}, auth: false })).status, 400);

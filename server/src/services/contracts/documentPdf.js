@@ -1,12 +1,14 @@
-// PDF renderer for the generated homeowner documents (customer code sheet,
-// welcome packet): the template's plain-text markup (design §4.3) plus the
-// generated blocks, drawn with pdfkit in the Apex style — black header band
-// with the logo, bold headings with a short brand-colour rule, tinted
-// callouts, label/value grids, tables with a header rule and light rows,
-// bordered cards, footer with the brand line and "Page x of y".
+// PDF renderer for the generated homeowner documents (code sheet, welcome
+// packet, proof of monitoring): the template's plain-text markup (design
+// §4.3, §8.5) plus the generated blocks, drawn with pdfkit in the brand
+// colours — dark header band with the logo and a brand-colour accent bar,
+// headings with vector icons in a brand-colour disc, tinted callouts,
+// label/value grids, tables with a header rule and light rows, cards, footer
+// with the brand line and "Page x of y". Helvetica only, no image assets
+// beyond the logo (the icons are drawn as paths).
 //
-// Owner: S2a (tests: contractTemplates.test.js). Callers: templates.js
-// (renderDocument) and S2b's contractDocuments.js through it.
+// Owner: S3 (tests: contractTemplates.test.js, contractDocuments.test.js).
+// Callers: templates.js (renderDocument) and contractDocuments.js through it.
 //
 // Invariants:
 //  - parseMarkup is pure and never throws; renderDocumentPdf never throws on
@@ -29,6 +31,9 @@
 //
 // Markup (one construct per line, blank line = paragraph break):
 //   # Heading            ## Subheading          plain text = paragraph
+//   # [icon:bell] Heading / ## [icon:key] Subheading — heading with an icon
+//     (ICON_NAMES: check bell alert shield calendar flame house key user
+//     people cancel lock phone info; an unknown name prints no icon)
 //   - bullet             1. numbered step       > callout box
 //   Term :: description  (consecutive rows form one definition table)
 //   ---  page break      [[tag]]  generated block (see BLOCK_RENDERERS)
@@ -100,6 +105,15 @@ function splitTitle(s) {
   return { title: text.slice(0, i).trim(), text: text.slice(i + 4).trim() };
 }
 
+// "[icon:bell] Title" → { text: 'Title', icon: 'bell' } (no icon key without one).
+const ICON_RE = /^\[icon:([a-z-]+)\]\s*/i;
+function withIcon(raw) {
+  const t = String(raw || '').trim();
+  const m = ICON_RE.exec(t);
+  if (!m) return { text: t };
+  return { text: t.slice(m[0].length).trim(), icon: m[1].toLowerCase() };
+}
+
 /**
  * Parse the markup into renderable items (pure, never throws).
  * @param {string} bodyText rendered template body (placeholders already substituted)
@@ -146,13 +160,13 @@ function parseMarkup(bodyText) {
     }
     if ((m = /^##\s+(.+)$/.exec(trimmed))) {
       flushPara();
-      out.push({ type: 'subheading', text: m[1].trim() });
+      out.push({ type: 'subheading', ...withIcon(m[1]) });
       prev = 'subheading';
       continue;
     }
     if ((m = /^#\s+(.+)$/.exec(trimmed))) {
       flushPara();
-      out.push({ type: 'heading', text: m[1].trim() });
+      out.push({ type: 'heading', ...withIcon(m[1]) });
       prev = 'heading';
       continue;
     }
@@ -346,23 +360,89 @@ const cellText = (v) => (v == null ? '' : String(v));
 // Markup renderers
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Icons: simple line glyphs on a 24-unit grid (stroke 2, round caps), drawn
+// as vector paths in the text colour for the brand colour, on a brand-colour
+// disc. No font or image is needed, so they print sharp at any size.
+// ---------------------------------------------------------------------------
+
+const ICONS = Object.freeze({
+  check: [{ d: 'M5.5 12.5 L10 17 L18.5 7.5' }],
+  bell: [{ d: 'M6.5 16.5 V11 C6.5 7.7 9 5.2 12 5.2 C15 5.2 17.5 7.7 17.5 11 V16.5 L19 18.2 H5 Z' }, { d: 'M10 20.3 C10.4 21.2 11.1 21.6 12 21.6 C12.9 21.6 13.6 21.2 14 20.3' }, { d: 'M12 3 V5.2' }],
+  alert: [{ d: 'M12 3.5 L21.5 20 H2.5 Z' }, { d: 'M12 9.5 V14' }, { circle: [12, 17.2, 1.15], fill: true }],
+  shield: [{ d: 'M12 2.8 L19.5 5.6 V11.5 C19.5 16.2 16.4 19.6 12 21.2 C7.6 19.6 4.5 16.2 4.5 11.5 V5.6 Z' }, { d: 'M8.8 12 L11.2 14.4 L15.4 9.8' }],
+  calendar: [{ rect: [4, 5.5, 16, 15, 2] }, { d: 'M4 10.2 H20' }, { d: 'M8.5 3.5 V7.2' }, { d: 'M15.5 3.5 V7.2' }],
+  flame: [{ d: 'M12 2.8 C13.2 6.5 17.5 8.6 17.5 14 C17.5 17.4 15 20.6 12 20.6 C9 20.6 6.5 17.4 6.5 14 C6.5 11.2 8.2 9.6 9.4 7.8 C10.2 9.6 10.7 10.6 11.2 11.6 C12.6 9.8 12.8 6.2 12 2.8 Z' }],
+  house: [{ d: 'M3.5 11.2 L12 4 L20.5 11.2' }, { d: 'M6 9.5 V20 H18 V9.5' }, { d: 'M10 20 V14.5 H14 V20' }],
+  key: [{ circle: [8, 12, 4] }, { d: 'M12 12 H20.5' }, { d: 'M17.5 12 V15' }, { d: 'M20.5 12 V14.3' }],
+  user: [{ circle: [12, 8, 3.8] }, { d: 'M4.8 20.5 C5.6 16.3 8.4 14.2 12 14.2 C15.6 14.2 18.4 16.3 19.2 20.5' }],
+  people: [{ circle: [9, 8.5, 3.3] }, { d: 'M2.8 20 C3.5 16.4 5.8 14.6 9 14.6 C12.2 14.6 14.5 16.4 15.2 20' }, { circle: [16.8, 9.2, 2.6] }, { d: 'M16.6 14.6 C19 14.8 20.6 16.4 21.2 19.4' }],
+  cancel: [{ circle: [12, 12, 8.8] }, { d: 'M8.8 8.8 L15.2 15.2' }, { d: 'M15.2 8.8 L8.8 15.2' }],
+  lock: [{ rect: [5, 10.8, 14, 10, 2] }, { d: 'M8 10.8 V8 C8 5.6 9.8 3.8 12 3.8 C14.2 3.8 16 5.6 16 8 V10.8' }, { circle: [12, 15.6, 1.3], fill: true }],
+  phone: [{ d: 'M6.6 3.6 H9.4 L10.9 8 L8.9 9.4 C10 11.9 12.1 14 14.6 15.1 L16 13.1 L20.4 14.6 V17.4 C20.4 19 19.1 20.4 17.5 20.3 C10.2 19.8 4.2 13.8 3.7 6.5 C3.6 4.9 5 3.6 6.6 3.6 Z' }],
+  info: [{ circle: [12, 12, 8.8] }, { d: 'M12 11 V16.3' }, { circle: [12, 7.9, 1.2], fill: true }],
+});
+const ICON_NAMES = Object.freeze(Object.keys(ICONS));
+
+/** Draw icon `name` on a brand-colour disc of diameter `size` at (x, y); false for an unknown name. */
+function drawIcon(R, name, { x, y, size }) {
+  const { doc, th } = R;
+  const icon = ICONS[name];
+  if (!icon) return false;
+  const r = size / 2;
+  const ink = th.onPrimary;
+  doc.save();
+  doc.circle(x + r, y + r, r).fill(th.primary);
+  const s = (size * 0.64) / 24;
+  const off = (size - 24 * s) / 2;
+  doc.translate(x + off, y + off).scale(s);
+  doc.lineWidth(2.1).lineCap('round').lineJoin('round');
+  for (const part of icon) {
+    if (part.circle) {
+      const [cx, cy, cr] = part.circle;
+      if (part.fill) doc.circle(cx, cy, cr).fill(ink);
+      else doc.circle(cx, cy, cr).stroke(ink);
+    } else if (part.rect) {
+      const [rx, ry, rw, rh, rr] = part.rect;
+      doc.roundedRect(rx, ry, rw, rh, rr || 0).stroke(ink);
+    } else if (part.d) {
+      doc.path(part.d).stroke(ink);
+    }
+  }
+  doc.restore();
+  return true;
+}
+
 // Keeps the heading with what follows: it needs room for itself plus a
-// couple of lines, or it moves to the next page.
-function heading(R, text) {
+// couple of lines, or it moves to the next page. With an icon the text moves
+// right of a 24pt disc centred on the first line.
+function heading(R, text, icon) {
   const { doc, th } = R;
   ensureSpace(doc, 110);
   if (!atTop(doc)) doc.y += 4;
-  txt(doc, text, { x: MARGIN, y: doc.y, width: contentWidth(doc), font: BOLD, size: 15, color: th.ink, lineGap: 1 });
-  doc.rect(MARGIN, doc.y + 2, 36, 2.5).fill(th.primary);
+  const d = 24;
+  const has = Boolean(icon && ICONS[icon]);
+  const x = has ? MARGIN + d + 10 : MARGIN;
+  const y = doc.y;
+  if (has) drawIcon(R, icon, { x: MARGIN, y: y - 4, size: d });
+  txt(doc, text, { x, y, width: contentWidth(doc) - (x - MARGIN), font: BOLD, size: 15, color: th.ink, lineGap: 1 });
+  if (has) doc.y = Math.max(doc.y, y + d - 6);
+  doc.rect(x, doc.y + 2, 36, 2.5).fill(th.primary);
   doc.y += 12;
 }
 
-function subheading(R, text) {
+function subheading(R, text, icon) {
   const { doc, th } = R;
   ensureSpace(doc, 70);
-  if (!atTop(doc)) doc.y += 4;
-  txt(doc, text, { x: MARGIN, y: doc.y, width: contentWidth(doc), font: BOLD, size: 11.5, color: th.ink, lineGap: 1 });
-  doc.y += 6;
+  if (!atTop(doc)) doc.y += R.compact ? 2 : 4;
+  const d = 18;
+  const has = Boolean(icon && ICONS[icon]);
+  const x = has ? MARGIN + d + 8 : MARGIN;
+  const y = doc.y;
+  if (has) drawIcon(R, icon, { x: MARGIN, y: y - 3, size: d });
+  txt(doc, text, { x, y, width: contentWidth(doc) - (x - MARGIN), font: BOLD, size: 11.5, color: th.ink, lineGap: 1 });
+  if (has) doc.y = Math.max(doc.y, y + d - 4);
+  doc.y += R.compact ? 4 : 6;
 }
 
 function paragraph(R, text, { bold = false } = {}) {
@@ -396,15 +476,18 @@ function bullets(R, items) {
   const { doc, th } = R;
   const x = MARGIN + 16;
   const w = contentWidth(doc) - 16;
+  // Compact documents (the one-page code sheet) use smaller, closer lines.
+  const size = R.compact ? 9.5 : 10.5;
+  const gap = R.compact ? 3 : 6;
   for (const item of items) {
-    const h = titledHeight(R, item, { width: w });
+    const h = titledHeight(R, item, { width: w, titleSize: size + 0.5, size });
     ensureSpace(doc, Math.min(h, 48));
     const y = doc.y;
-    doc.rect(MARGIN + 1, y + 3.5, 5, 5).fill(th.primary);
-    titledText(R, item, { x, width: w });
-    doc.y = Math.max(doc.y, y + 12) + 6;
+    doc.rect(MARGIN + 1, y + (R.compact ? 3 : 3.5), 5, 5).fill(th.primary);
+    titledText(R, item, { x, width: w, titleSize: size + 0.5, size });
+    doc.y = Math.max(doc.y, y + 12) + gap;
   }
-  doc.y += 6;
+  doc.y += gap;
 }
 
 function steps(R, items) {
@@ -534,7 +617,7 @@ function grid(R, data) {
   for (let i = 0; i < rows.length; i += 2) {
     const cells = rows.slice(i, i + 2);
     const rowH =
-      Math.max(...cells.map((c) => heightOf(doc, c.value || '—', { width: colW, font: BOLD, size: 11, lineGap: 1 }))) + 12 + 6;
+      Math.max(...cells.map((c) => heightOf(doc, c.value || '—', { width: colW, font: BOLD, size: 11, lineGap: 1 }))) + 12 + (R.compact ? 3 : 6);
     ensureSpace(doc, rowH);
     const y = doc.y;
     cells.forEach((c, j) => {
@@ -554,14 +637,15 @@ function codewords(R, data) {
   if (!items.length) return notAvailable(R, 'no code words');
   const perRow = items.length > 3 ? 2 : items.length;
   const gap = 20;
-  const pad = 14;
+  const pad = R.compact ? 11 : 14;
+  const valueSize = R.compact ? 17 : 20;
   const w = contentWidth(doc);
   const cardW = (w - gap * (perRow - 1)) / perRow;
   const innerW = cardW - 2 * pad;
   for (let i = 0; i < items.length; i += perRow) {
     const chunk = items.slice(i, i + perRow);
     const heights = chunk.map((it) => {
-      const hv = heightOf(doc, it.value || '—', { width: innerW, font: BOLD, size: 20, lineGap: 1 });
+      const hv = heightOf(doc, it.value || '—', { width: innerW, font: BOLD, size: valueSize, lineGap: 1 });
       const hn = it.note ? heightOf(doc, it.note, { width: innerW, size: 9 }) + 5 : 0;
       return pad + 11 + 5 + hv + 3 + hn + pad;
     });
@@ -573,10 +657,10 @@ function codewords(R, data) {
       const x = MARGIN + j * (cardW + gap);
       doc.roundedRect(x, y, cardW, cardH, 6).fill(th.tint);
       txt(doc, it.label, { x: x + pad, y: y + pad, width: innerW, font: BOLD, size: 9.5, color: th.labelOnTint, single: true, lineGap: 0 });
-      txt(doc, it.value || '—', { x: x + pad, y: y + pad + 16, width: innerW, font: BOLD, size: 20, color: th.ink, lineGap: 1 });
+      txt(doc, it.value || '—', { x: x + pad, y: y + pad + 16, width: innerW, font: BOLD, size: valueSize, color: th.ink, lineGap: 1 });
       if (it.note) txt(doc, it.note, { x: x + pad, y: doc.y + 5, width: innerW, size: 9, color: th.muted });
     });
-    doc.y = y + cardH + 12;
+    doc.y = y + cardH + (R.compact ? 8 : 12);
   }
 }
 
@@ -605,6 +689,9 @@ function table(R, data, opts = {}) {
   const widths = fr.map((f) => Math.floor(w * f));
   const xs = widths.map((_, i) => MARGIN + widths.slice(0, i).reduce((a, b) => a + b, 0));
   const padX = 6;
+  // Compact (the one-page code sheet): closer rows, same type sizes.
+  const padTop = R.compact ? 4 : 6;
+  const padRow = R.compact ? 8 : 11;
   const cellOpts = (i) => (boldCols.has(columns[i].toLowerCase()) ? { font: BOLD, size: 12 } : { font: FONT, size: 10.5 });
 
   const drawHeader = () => {
@@ -612,20 +699,20 @@ function table(R, data, opts = {}) {
     columns.forEach((c, i) => {
       txt(doc, c, { x: xs[i] + padX, y: y + 4, width: widths[i] - padX * 2, font: BOLD, size: 8.5, color: th.muted, single: true, lineGap: 0 });
     });
-    doc.y = y + 20;
+    doc.y = y + (R.compact ? 17 : 20);
     doc.moveTo(MARGIN, doc.y).lineTo(MARGIN + w, doc.y).lineWidth(0.75).strokeColor(th.ruleDark).stroke();
   };
 
   ensureSpace(doc, 60);
   drawHeader();
   if (!rows.length) {
-    txt(doc, 'None', { x: MARGIN + padX, y: doc.y + 8, width: w, size: 10.5, color: th.muted });
+    txt(doc, cellText(data.empty) || 'None', { x: MARGIN + padX, y: doc.y + 8, width: w - padX * 2, size: 10.5, color: th.muted });
     doc.y += 8;
   }
   const pageH = maxY(doc) - doc.page.margins.top;
   rows.forEach((row, r) => {
     const cells = columns.map((_, i) => cellText(row[i]));
-    const rowH = Math.max(...cells.map((c, i) => heightOf(doc, c || ' ', { width: widths[i] - padX * 2, ...cellOpts(i), lineGap: 1.5 }))) + 11;
+    const rowH = Math.max(...cells.map((c, i) => heightOf(doc, c || ' ', { width: widths[i] - padX * 2, ...cellOpts(i), lineGap: 1.5 }))) + padRow;
     if (doc.y + Math.min(rowH, pageH) > maxY(doc)) {
       doc.addPage();
       drawHeader();
@@ -633,7 +720,7 @@ function table(R, data, opts = {}) {
     const y = doc.y;
     if (r % 2 === 1) doc.rect(MARGIN, y, w, Math.min(rowH, maxY(doc) - y)).fill(th.altRow);
     cells.forEach((c, i) => {
-      txt(doc, c, { x: xs[i] + padX, y: y + 6, width: widths[i] - padX * 2, ...cellOpts(i), color: th.ink, lineGap: 1.5 });
+      txt(doc, c, { x: xs[i] + padX, y: y + padTop, width: widths[i] - padX * 2, ...cellOpts(i), color: th.ink, lineGap: 1.5 });
     });
     doc.y = y + rowH;
     doc.moveTo(MARGIN, doc.y).lineTo(MARGIN + w, doc.y).lineWidth(0.5).strokeColor(th.rule).stroke();
@@ -680,11 +767,15 @@ function emergencybar(R, data) {
   const text = data && data.text ? String(data.text) : '';
   if (!text) return notAvailable(R, 'no emergency line');
   const w = contentWidth(doc);
-  const h = Math.max(36, heightOf(doc, text, { width: w - 28, font: BOLD, size: 11 }) + 24);
+  const padY = R.compact ? 8 : 12;
+  // Three numbers (emergency, monitoring centre, company) shrink to one line
+  // before they wrap.
+  const size = fitSize(doc, text, { width: w - 28, font: BOLD, sizes: [11, 10, 9] });
+  const h = Math.max(R.compact ? 28 : 36, heightOf(doc, text, { width: w - 28, font: BOLD, size }) + padY * 2);
   ensureSpace(doc, h);
   const y = doc.y;
   doc.roundedRect(MARGIN, y, w, h, 6).fill(th.tint);
-  txt(doc, text, { x: MARGIN + 14, y: y + 12, width: w - 28, font: BOLD, size: 11, color: th.ink, align: 'center' });
+  txt(doc, text, { x: MARGIN + 14, y: y + padY, width: w - 28, font: BOLD, size, color: th.ink, align: 'center' });
   doc.y = y + h + 12;
 }
 
@@ -721,6 +812,118 @@ function coverInline(R, data) {
   doc.y = y + h + 16;
 }
 
+// Dark "CONFIDENTIAL" band with a lock icon ([[confidential]], code sheet).
+function confidential(R, data) {
+  const { doc, th } = R;
+  const text = clean(data && data.text).trim() || 'CONFIDENTIAL';
+  const note = clean(data && data.note).trim();
+  const w = contentWidth(doc);
+  const pad = R.compact ? 11 : 14;
+  const d = R.compact ? 24 : 26;
+  const textX = MARGIN + pad + d + 12;
+  const textW = w - (textX - MARGIN) - pad;
+  const hT = heightOf(doc, text, { width: textW, font: BOLD, size: 13, lineGap: 1 });
+  const hN = note ? heightOf(doc, note, { width: textW, size: 9, lineGap: 1.5 }) + 3 : 0;
+  const h = Math.max(d, hT + hN) + pad * 2;
+  ensureSpace(doc, h);
+  const y = doc.y;
+  trace(R, 'confidential', y, h);
+  doc.rect(MARGIN, y, w, h).fill(th.dark);
+  doc.rect(MARGIN, y, 4, h).fill(th.primary);
+  drawIcon(R, 'lock', { x: MARGIN + pad, y: y + (h - d) / 2, size: d });
+  const ty = y + (h - (hT + hN)) / 2;
+  txt(doc, text, { x: textX, y: ty, width: textW, font: BOLD, size: 13, color: th.onDark, lineGap: 1 });
+  if (note) txt(doc, note, { x: textX, y: ty + hT + 3, width: textW, size: 9, color: th.onDarkMuted, lineGap: 1.5 });
+  doc.y = y + h + (R.compact ? 12 : 16);
+}
+
+// Who to call ([[contactcard]]): up to three cards side by side; the
+// emphasised one (the emergency number) is dark.
+function contactcard(R, data) {
+  const { doc, th } = R;
+  const cards = (data && Array.isArray(data.cards) ? data.cards : []).filter((c) => c && (c.label || c.value));
+  if (!cards.length) return notAvailable(R, 'no contacts');
+  const perRow = Math.min(3, cards.length);
+  const gap = 12;
+  const pad = 13;
+  const w = contentWidth(doc);
+  const cardW = (w - gap * (perRow - 1)) / perRow;
+  const innerW = cardW - pad * 2 - 3;
+  for (let i = 0; i < cards.length; i += perRow) {
+    const chunk = cards.slice(i, i + perRow);
+    const sizes = chunk.map((c) => fitSize(doc, c.value || '—', { width: innerW, font: BOLD, sizes: [17, 15, 13, 11.5] }));
+    const heights = chunk.map((c, j) => {
+      const hl = heightOf(doc, cellText(c.label).toUpperCase(), { width: innerW, font: BOLD, size: 8, lineGap: 0.5 });
+      const hv = heightOf(doc, c.value || '—', { width: innerW, font: BOLD, size: sizes[j], lineGap: 1 });
+      const hn = c.note ? heightOf(doc, c.note, { width: innerW, size: 8.5, lineGap: 1.5 }) + 6 : 0;
+      return pad + hl + 5 + hv + hn + pad;
+    });
+    ensureSpace(doc, Math.max(...heights));
+    const y = doc.y;
+    const cardH = Math.min(Math.max(...heights), maxY(doc) - y);
+    trace(R, 'contactcard', y, cardH);
+    chunk.forEach((c, j) => {
+      const x = MARGIN + j * (cardW + gap);
+      const dark = Boolean(c.emphasis);
+      if (dark) doc.roundedRect(x, y, cardW, cardH, 6).fill(th.dark);
+      else {
+        doc.roundedRect(x, y, cardW, cardH, 6).fill(th.tint);
+        doc.rect(x, y + 8, 3, cardH - 16).fill(th.primary);
+      }
+      const tx = x + pad + 3;
+      txt(doc, cellText(c.label).toUpperCase(), { x: tx, y: y + pad, width: innerW, font: BOLD, size: 8, color: dark ? th.primary : th.labelOnTint, lineGap: 0.5 });
+      txt(doc, c.value || '—', { x: tx, y: doc.y + 5, width: innerW, font: BOLD, size: sizes[j], color: dark ? th.onDark : th.ink, lineGap: 1 });
+      if (c.note) txt(doc, c.note, { x: tx, y: doc.y + 6, width: innerW, size: 8.5, color: dark ? th.onDarkMuted : th.ink, lineGap: 1.5 });
+    });
+    doc.y = y + cardH + 12;
+  }
+}
+
+// Company letterhead ([[letterhead]], proof of monitoring).
+function letterhead(R, data) {
+  const { doc, th } = R;
+  const name = clean(data && data.name).trim();
+  const lines = (data && Array.isArray(data.lines) ? data.lines : []).map(cellText).filter(Boolean);
+  if (!name && !lines.length) return notAvailable(R, 'no letterhead');
+  const w = contentWidth(doc);
+  ensureSpace(doc, 36 + lines.length * 14);
+  if (name) txt(doc, name, { x: MARGIN, y: doc.y, width: w, font: BOLD, size: 15, color: th.ink, lineGap: 1 });
+  doc.y += 3;
+  for (const l of lines) txt(doc, l, { x: MARGIN, y: doc.y, width: w, size: 9.5, color: th.muted, lineGap: 1.5 });
+  doc.rect(MARGIN, doc.y + 8, 36, 2.5).fill(th.primary);
+  doc.y += 26;
+}
+
+// Proof card ([[proof]]): label / value rows on a tinted card.
+function proof(R, data) {
+  const { doc, th } = R;
+  const rows = normalizeRows(data && data.rows);
+  if (!rows.length) return notAvailable(R, 'no details');
+  const w = contentWidth(doc);
+  const pad = 16;
+  const innerW = w - pad * 2 - 4;
+  const labelW = Math.round(innerW * 0.36);
+  const valueW = innerW - labelW;
+  const heights = rows.map(
+    (r) => Math.max(heightOf(doc, r.label, { width: labelW - 10, size: 9.5, lineGap: 1.5 }), heightOf(doc, r.value || '—', { width: valueW, font: BOLD, size: 11, lineGap: 1.5 })) + 14
+  );
+  const h = heights.reduce((a, b) => a + b, 0) + pad * 2 - 14;
+  ensureSpace(doc, h);
+  const y = doc.y;
+  trace(R, 'proof', y, h);
+  doc.rect(MARGIN, y, w, h).fill(th.tint);
+  doc.rect(MARGIN, y, 4, h).fill(th.primary);
+  let cy = y + pad;
+  rows.forEach((r, i) => {
+    const x = MARGIN + 4 + pad;
+    if (i > 0) doc.rect(x, cy - 7, innerW, 0.6).fill(mix(th.primary, '#FFFFFF', 0.55));
+    txt(doc, r.label, { x, y: cy, width: labelW - 10, size: 9.5, color: th.labelOnTint, lineGap: 1.5 });
+    txt(doc, r.value || '—', { x: x + labelW, y: cy, width: valueW, font: BOLD, size: 11, color: th.ink, lineGap: 1.5 });
+    cy += heights[i];
+  });
+  doc.y = y + h + 16;
+}
+
 const BLOCK_RENDERERS = Object.freeze({
   cover: coverInline,
   account: grid,
@@ -732,6 +935,10 @@ const BLOCK_RENDERERS = Object.freeze({
   whotocall,
   emergencybar,
   signoff,
+  confidential,
+  contactcard,
+  letterhead,
+  proof,
 });
 
 function renderBlock(R, tag) {
@@ -752,9 +959,9 @@ function renderItem(R, item) {
   const { doc } = R;
   switch (item.type) {
     case 'heading':
-      return heading(R, item.text);
+      return heading(R, item.text, item.icon);
     case 'subheading':
-      return subheading(R, item.text);
+      return subheading(R, item.text, item.icon);
     case 'paragraph':
       return paragraph(R, item.text, { bold: item.bold });
     case 'bullets':
@@ -803,8 +1010,40 @@ function drawCover(R) {
   }
   txt(doc, title, { x: MARGIN, y: titleY, width: w, font: BOLD, size: titleSize, color: th.onDark, align: 'center', lineGap: 1 });
   if (subtitle) txt(doc, subtitle, { x: MARGIN, y: titleY + titleH + 8, width: w, size: 13, color: th.primary, align: 'center' });
+  doc.rect(0, bandH, pw, 4).fill(th.primary);
   doc.x = MARGIN;
-  doc.y = bandH + 36;
+  doc.y = bandH + 30;
+  coverCard(R, normalizeRows(data.rows));
+}
+
+// The household summary under the cover band: label / value pairs in two
+// columns on a light card (Household, Property, Monitoring account, Plan …).
+function coverCard(R, rows) {
+  const { doc, th } = R;
+  if (!rows.length) return;
+  const w = contentWidth(doc);
+  const pad = 16;
+  const gap = 20;
+  const colW = (w - pad * 2 - 4 - gap) / 2;
+  const pairs = [];
+  for (let i = 0; i < rows.length; i += 2) pairs.push(rows.slice(i, i + 2));
+  const heights = pairs.map((cells) => Math.max(...cells.map((c) => heightOf(doc, c.value || '—', { width: colW, font: BOLD, size: 11, lineGap: 1.2 }))) + 13);
+  const h = pad * 2 + heights.reduce((a, b) => a + b, 0) + (pairs.length - 1) * 10;
+  ensureSpace(doc, h);
+  const y = doc.y;
+  trace(R, 'cover', y, h);
+  doc.rect(MARGIN, y, w, h).fill('#F4F4F2');
+  doc.rect(MARGIN, y, 4, h).fill(th.primary);
+  let cy = y + pad;
+  pairs.forEach((cells, i) => {
+    cells.forEach((c, j) => {
+      const x = MARGIN + 4 + pad + j * (colW + gap);
+      txt(doc, c.label.toUpperCase(), { x, y: cy, width: colW, font: BOLD, size: 7.5, color: th.muted, single: true, lineGap: 0 });
+      txt(doc, c.value || '—', { x, y: cy + 12, width: colW, font: BOLD, size: 11, color: th.ink, lineGap: 1.2 });
+    });
+    cy += heights[i] + 10;
+  });
+  doc.y = y + h + 22;
 }
 
 function drawHeader(R, { first }) {
@@ -812,6 +1051,7 @@ function drawHeader(R, { first }) {
   const pw = doc.page.width;
   const w = contentWidth(doc);
   doc.rect(0, 0, pw, HEADER_H).fill(th.dark);
+  doc.rect(0, HEADER_H, pw, 3).fill(th.primary);
   const logoW = 120;
   const logoH = 42;
   const drew = drawLogo(R, { x: MARGIN, y: (HEADER_H - logoH) / 2, w: logoW, h: logoH });
@@ -872,11 +1112,12 @@ function drawChrome(R, hasCover) {
 
 /**
  * Render a document.
- * @param {{template?: {title?: string, subtitle?: string, headerNote?: string, cover?: boolean},
+ * @param {{template?: {title?: string, subtitle?: string, headerNote?: string, cover?: boolean, compact?: boolean},
  *   bodyText?: string, brand?: object, logo?: Buffer|null, blocks?: object,
  *   meta?: {number?: string, generatedAt?: Date, title?: string, compress?: boolean, trace?: object[]}}} args
  *   template fields are already rendered (placeholders substituted); bodyText
  *   is the rendered markup; blocks = { [tag]: data } (§4.3 shapes);
+ *   template.compact = tighter spacing (the code sheet, meant to fit one page);
  *   meta.trace (tests) collects the boxes drawn.
  * @returns {Promise<Buffer>} starts with "%PDF"
  */
@@ -888,6 +1129,7 @@ function renderDocumentPdf({ template = {}, bodyText = '', brand = {}, logo = nu
       subtitle: clean(template && template.subtitle),
       headerNote: clean(template && template.headerNote),
       cover: Boolean(template && template.cover),
+      compact: Boolean(template && template.compact),
     };
     const b = { ...BRAND_DEFAULTS, ...(brand || {}) };
     const doc = new PDFDocument({
@@ -899,7 +1141,8 @@ function renderDocumentPdf({ template = {}, bodyText = '', brand = {}, logo = nu
         Title: tpl.title || meta.title || 'Document',
         Author: b.companyName || '',
         Subject: meta.number ? String(meta.number) : '',
-        Creator: 'Genius Appointment Assistant',
+        // Homeowner documents name the company, never this app (the "Genius" strings fix).
+        Creator: b.companyName || '',
       },
     });
     const chunks = [];
@@ -907,7 +1150,17 @@ function renderDocumentPdf({ template = {}, bodyText = '', brand = {}, logo = nu
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
     try {
-      const R = { doc, th, brand: b, logo: Buffer.isBuffer(logo) ? logo : null, logoImage: undefined, blocks: blocks || {}, template: tpl, trace: Array.isArray(meta.trace) ? meta.trace : null };
+      const R = {
+        doc,
+        th,
+        brand: b,
+        logo: Buffer.isBuffer(logo) ? logo : null,
+        logoImage: undefined,
+        blocks: blocks || {},
+        template: tpl,
+        compact: tpl.compact,
+        trace: Array.isArray(meta.trace) ? meta.trace : null,
+      };
       const items = parseMarkup(bodyText);
       let start = 0;
       if (items[0] && items[0].type === 'block' && items[0].tag === 'cover') start = 1;
@@ -931,6 +1184,8 @@ module.exports = {
   HEADER_H,
   COVER_H,
   BLOCK_RENDERERS,
+  ICON_NAMES,
+  drawIcon,
   parseMarkup,
   splitTitle,
   renderDocumentPdf,
@@ -945,5 +1200,29 @@ module.exports = {
   fitLines,
   footerLine,
   // test seams
-  _renderers: { heading, subheading, paragraph, bullets, steps, callout, splitText, definitions, grid, codewords, table, whotocall, emergencybar, signoff, coverInline, drawCover, drawHeader, drawFooter },
+  _renderers: {
+    heading,
+    subheading,
+    paragraph,
+    bullets,
+    steps,
+    callout,
+    splitText,
+    definitions,
+    grid,
+    codewords,
+    table,
+    whotocall,
+    emergencybar,
+    signoff,
+    coverInline,
+    coverCard,
+    confidential,
+    contactcard,
+    letterhead,
+    proof,
+    drawCover,
+    drawHeader,
+    drawFooter,
+  },
 };

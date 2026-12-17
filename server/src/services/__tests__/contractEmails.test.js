@@ -12,8 +12,8 @@ const emails = require('../contracts/emails');
 
 const TZ = 'America/Toronto';
 const setting = {
-  owner: { name: 'Genius', email: 'genius@treasurehill.com', phone: '416 561 4327' },
-  alarm: { paymentRemindersEnabled: true, autoSendInvoices: true, sendFailedPaymentEmails: true, contractsCcEmail: 'contracts@treasurehill.com' },
+  owner: { name: 'Genius', email: 'owner@example.com', phone: '416-555-0100' },
+  alarm: { paymentRemindersEnabled: true, autoSendInvoices: true, sendFailedPaymentEmails: true, contractsCcEmail: 'contracts@example.com' },
 };
 const contract = {
   _id: '64b000000000000000000001',
@@ -23,7 +23,7 @@ const contract = {
   status: 'awaiting_payment',
   package: 'smart',
   pricing: { unitCents: 3299, taxBps: 1300, taxCents: 429, totalCents: 3728, currency: 'cad' },
-  property: { projectName: 'Sereno', lotNumber: '0006', address: '12 Main St, Vaughan', model: 'A3END A' },
+  property: { projectName: 'Example Heights', lotNumber: '0006', address: '12 Main St, Anytown', model: 'The Maple' },
   purchasers: [
     { role: 'buyer', name: 'Jane Doe', email: 'jane@example.com' },
     { role: 'coBuyer', name: 'John Doe', email: 'john@example.com' },
@@ -79,7 +79,8 @@ t('welcome: package, HST breakdown, create-password button with fragment link', 
   assert.ok(r.html.includes('/portal/set-password#t=RAWTOKEN'));
   assert.ok(txt.includes('7 days'));
   assert.ok(txt.includes('attached'));
-  assert.ok(txt.includes('Apex Surveillance · 1-844-420-APEX (2739) · Info@apexsurveillance.com · apexsurveillance.com'), 'brand footer');
+  assert.ok(txt.includes('Apex Surveillance 1-844-420-APEX (2739) · Info@apexsurveillance.com · apexsurveillance.com'), 'brand footer');
+  assert.ok(txt.includes('You are receiving this email about your alarm monitoring agreement with Apex Surveillance. Agreement GA-2026-00042'), 'locked footer line');
   assert.ok(txt.includes('Regards, Apex Surveillance'));
   assert.ok(!txt.includes('Genius'), 'no Genius wording in a homeowner email');
 });
@@ -118,21 +119,56 @@ t('welcome_packet: attachment wording, account number, brand support line', () =
   assert.ok(txt.includes('1-844-420-APEX (2739)') && txt.includes('Info@apexsurveillance.com'));
   assert.ok(!textOf(emails.welcomePacketEmail(ctx({})).html).includes('account number is'));
 });
-t('brandLayout: header line, contact line, regards and footer from the brand; minimal for alerts', () => {
-  const brand = emails.resolveBrand({ alarm: { brand: { companyName: 'Acme Alarms', phone: '555-0100', email: 'hi@acme.test', website: 'acme.test', primaryColor: 'nope' } } });
+t('brandLayout (§6.1): preheader, header name, contact line, regards, footer with legal name, address and the locked line; minimal for alerts', () => {
+  const brand = emails.resolveBrand({
+    alarm: { brand: { companyName: 'Acme Alarms', legalName: 'Acme Alarms Inc.', address: '1 Example Road, Anytown, ON A1A 1A1', phone: '555-0100', email: 'hi@acme.test', website: 'acme.test', primaryColor: 'nope' } },
+  });
   assert.strictEqual(brand.primaryColor, '#F5A800', 'bad colour falls back');
   assert.strictEqual(brand.monitoringCentreName, 'Apex Monitoring', 'blank fields keep the defaults');
   const html = emails.brandLayout('<p>body</p>', { brand, contract });
+  assert.ok(/^<div[^>]*><div style="display:none;[^"]*">body<\/div>/.test(html), 'hidden preheader from the body');
+  assert.ok(html.includes('width="600"'), '600 px table layout');
   const txt = textOf(html);
-  assert.ok(txt.startsWith(' Acme Alarms body'), txt);
+  assert.ok(txt.startsWith(' body Acme Alarms body'), txt);
   assert.ok(txt.includes('contact us at 555-0100 or hi@acme.test'));
   assert.ok(txt.includes('Regards, Acme Alarms'));
-  assert.ok(txt.includes('Agreement GA-2026-00042 · Acme Alarms · 555-0100 · hi@acme.test · acme.test'));
+  assert.ok(
+    txt.includes('Acme Alarms Inc. 1 Example Road, Anytown, ON A1A 1A1 555-0100 · hi@acme.test · acme.test You are receiving this email about your alarm monitoring agreement with Acme Alarms Inc. Agreement GA-2026-00042'),
+    txt
+  );
+  assert.ok(!txt.includes('Inc..'), 'no double period after a legal name ending in one');
+  const text = emails.textLayout('<p>body</p>', { brand, contract });
+  assert.ok(text.includes('--\nAcme Alarms Inc.\n1 Example Road, Anytown, ON A1A 1A1\n555-0100 · hi@acme.test · acme.test\nYou are receiving this email about your alarm monitoring agreement with Acme Alarms Inc.\nAgreement GA-2026-00042'), text);
   const min = textOf(emails.brandLayout('<p>alert</p>', { brand, minimal: true }));
-  assert.ok(!min.includes('Regards') && min.includes('Acme Alarms · 555-0100'));
+  assert.ok(!min.includes('Regards') && min.includes('Internal alert from the Acme Alarms alarm monitoring system.'));
+  assert.ok(!min.includes('You are receiving this email'), 'staff alerts are not about the reader\'s agreement');
+  // a header logo only from an https URL; otherwise the company name
+  const withLogo = emails.brandLayout('<p>x</p>', { brand, logo: { url: 'https://portal.example.com/api/brand/logo', width: 160, height: 40 } });
+  assert.ok(withLogo.includes('<img src="https://portal.example.com/api/brand/logo"') && withLogo.includes('alt="Acme Alarms"'));
+  assert.ok(!emails.brandLayout('<p>x</p>', { brand, logo: { url: 'http://portal.example.com/logo.png', width: 1, height: 1 } }).includes('<img'));
   // buttons use the brand colour with a readable text colour
   assert.ok(emails.buttonHtml('https://x', 'Go', brand).includes('background:#F5A800;color:#111111;'));
   assert.ok(emails.buttonHtml('https://x', 'Go', { ...brand, primaryColor: '#1F4E79' }).includes('color:#FFFFFF;'));
+});
+t('layout details: phone numbers never break at a hyphen; fact labels never wrap; a long fact value reads left-aligned', () => {
+  const brand = emails.resolveBrand({ alarm: { brand: { companyName: 'Acme Alarms', phone: '1-844-555-0100', email: 'hi@acme.test' } } });
+  const html = emails.brandLayout('<p>body</p>', { brand, contract });
+  const phoneLinks = [...html.matchAll(/<a href="tel:[^"]*"[^>]*style="([^"]*)"/g)].map((m) => m[1]);
+  assert.strictEqual(phoneLinks.length, 2, 'the contact line and the footer');
+  assert.ok(phoneLinks.every((s) => s.includes('white-space:nowrap;')));
+  // without a usable tel: link the number is still kept whole
+  assert.ok(emails.brandLayout('<p>x</p>', { brand: { ...brand, phoneHref: 'javascript:alert(1)', phoneDigits: '' }, contract }).includes('<span style="white-space:nowrap;">1-844-555-0100</span>'));
+  const short = emails.factHtml('Monitoring ends', 'January 13, 2027', { bold: true });
+  assert.ok(short.includes('white-space:nowrap;">Monitoring ends</td>'));
+  assert.ok(short.includes('align="right"') && short.includes('text-align:right;'));
+  const long = emails.factHtml('Refund', 'The month you already paid for is not refunded; you are not charged again');
+  assert.ok(long.includes('align="left"') && long.includes('text-align:left;'));
+  assert.strictEqual(emails.factHtml('Refund', 'x'.repeat(60), { text: true }), `Refund: ${'x'.repeat(60)}<br>`, 'the text part is unchanged');
+  // the default emails keep the number on one line in running text too
+  const { DEFAULTS } = require('../contracts/templateDefaults');
+  for (const key of ['email_sign_reminder', 'email_request_received', 'email_cancel_requested', 'email_security_notice']) {
+    assert.ok(DEFAULTS[key].body.includes('<span style="white-space:nowrap;">{{brand.phone}}</span>'), key);
+  }
 });
 t('tax label and rate follow the contract snapshot, then Settings', () => {
   assert.deepStrictEqual(emails.taxInfo(contract, setting), { label: 'HST', rate: '13%' });
@@ -152,7 +188,8 @@ t('welcome log-in variant has no password wording', () => {
   const txt = textOf(r.html);
   assert.ok(txt.includes('Log in and set up payment'));
   assert.ok(!txt.includes('Create your password'));
-  assert.ok(txt.includes('Dear Jane Doe and John Doe,'), 'defaults to every purchaser name');
+  // defaults to the purchasers the email goes to (No Mail has no address), a shared surname once
+  assert.ok(txt.includes('Dear Jane and John Doe,'), txt);
 });
 t('nudge links to the portal pay page, never Checkout', () => {
   const r = emails.paymentSetupNudgeEmail(ctx({}));
@@ -233,6 +270,120 @@ t('user-supplied names are escaped', () => {
   assert.ok(!r.html.includes('<script>'));
 });
 
+group('§6.3 kinds');
+const templatesMod = require('../contracts/templates');
+const sampleFor = (kind) => templatesMod.sampleData(kind, { contract });
+const NEW_KINDS = ['sign_request', 'sign_reminder', 'agreement_copy', 'setup_reminder', 'setup_received', 'request_received', 'cancel_requested', 'monitoring_started', 'payment_action', 'security_notice'];
+t('every kind (old and new) renders with https / mailto / tel links only, a plain text part, under 100 KB', () => {
+  const saved = env.appUrl;
+  env.appUrl = 'https://portal.example.com';
+  try {
+    for (const k of emails.EMAIL_KINDS) {
+      const r = emails.BUILDERS[k]({ contract: { ...contract, alarm: { accountNumber: 'AK00042' } }, setting, tz: TZ, data: sampleFor(k) });
+      const hrefs = [...r.html.matchAll(/href="([^"]*)"/g)].map((m) => m[1]);
+      for (const h of hrefs) assert.match(h, /^(https:\/\/|mailto:|tel:)/, `${k}: ${h}`);
+      assert.ok(r.text && !/<[a-z][^>]*>/i.test(r.text), `${k} text part`);
+      assert.ok(!/undefined|\[object|{{/.test(r.subject + r.html + r.text), `${k} leaks`);
+      assert.ok(Buffer.byteLength(r.html) < 100 * 1024, `${k} size`);
+    }
+  } finally {
+    env.appUrl = saved;
+  }
+});
+t('bookkeeping for the new kinds: builders, labels, personal (one recipient), toggles, milestone events', () => {
+  for (const k of NEW_KINDS) {
+    assert.ok(emails.EMAIL_KINDS.includes(k) && typeof emails.BUILDERS[k] === 'function', k);
+    assert.ok(emails.KIND_LABEL[k], `${k} label`);
+  }
+  for (const k of ['sign_request', 'sign_reminder', 'agreement_copy', 'setup_reminder', 'security_notice']) assert.ok(emails.PERSONAL_LINK_KINDS.has(k), `${k} is personal`);
+  for (const k of ['setup_received', 'request_received', 'cancel_requested', 'monitoring_started', 'payment_action']) assert.ok(!emails.PERSONAL_LINK_KINDS.has(k), `${k} goes to the household`);
+  const off = (k) => ({ alarm: { ...setting.alarm, [k]: false } });
+  assert.strictEqual(emails.isKindEnabled('sign_reminder', off('signRemindersEnabled'), contract), false);
+  assert.strictEqual(emails.isKindEnabled('setup_reminder', off('setupRemindersEnabled'), contract), false);
+  assert.strictEqual(emails.isKindEnabled('payment_action', off('sendFailedPaymentEmails'), contract), false);
+  const allOff = { alarm: { signRemindersEnabled: false, setupRemindersEnabled: false, sendFailedPaymentEmails: false, paymentRemindersEnabled: false, autoSendInvoices: false } };
+  for (const k of ['sign_request', 'agreement_copy', 'setup_received', 'request_received', 'cancel_requested', 'monitoring_started', 'security_notice']) {
+    assert.strictEqual(emails.isKindEnabled(k, allOff, contract), true, `${k} always sends`);
+  }
+  assert.deepStrictEqual(
+    ['sign_request', 'sign_reminder', 'agreement_copy', 'security_notice', 'monitoring_started'].map((k) => emails.EVENT_TYPE_FOR_KIND[k]),
+    ['sign_request_sent', 'sign_request_sent', 'copy_sent', 'security_notice_sent', undefined]
+  );
+  // a personal kind goes to one address, no CC, no internal BCC
+  const r = emails.resolveRecipients({ contract, kind: 'security_notice', setting });
+  assert.deepStrictEqual([r.to, r.cc, r.bcc], ['jane@example.com', '', '']);
+  const household = emails.resolveRecipients({ contract, kind: 'cancel_requested', setting });
+  assert.deepStrictEqual([household.to, household.cc, household.bcc], ['jane@example.com', 'john@example.com', 'contracts@example.com']);
+});
+t('sign_request / sign_reminder: the signer by name, the personal sign link, the expiry, no forwarding', () => {
+  const data = { signUrl: 'https://portal.example.com/portal/sign#t=SIGNTOKEN', signerName: 'John Doe', expiresAt: new Date('2027-01-15T15:00:00Z') };
+  const r = emails.signRequestEmail(ctx(data));
+  const txt = textOf(r.html);
+  assert.match(r.subject, /review and sign/);
+  assert.ok(txt.includes('Dear John Doe,'), txt);
+  assert.ok(r.html.includes('href="https://portal.example.com/portal/sign#t=SIGNTOKEN"'));
+  assert.ok(txt.includes('January 15, 2027') && /do not forward/i.test(txt));
+  assert.ok(txt.includes('$37.28 a month including HST'));
+  const again = emails.signReminderEmail(ctx({ ...data, reminderNumber: 2 }));
+  assert.match(again.subject, /^Reminder: /);
+  assert.ok(again.html.includes('#t=SIGNTOKEN'));
+  // the stored copy never keeps the token
+  assert.ok(!emails.redactTokens(r.html).includes('SIGNTOKEN') && !emails.redactTokens(again.html).includes('SIGNTOKEN'));
+});
+t('setup_reminder points to the portal setup page (never codes in the email); setup_received never lists what was sent', () => {
+  const link = emails.setPasswordUrl('SETUPTOKEN', 'invite', { next: `/setup?contract=${contract._id}` });
+  assert.ok(link.includes('/portal/set-password?next=') && link.endsWith('#t=SETUPTOKEN'), link);
+  const r = emails.setupReminderEmail(ctx({ reminderNumber: 1, hasPassword: false, actionUrl: link, recipientName: 'Jane Doe' }));
+  const txt = textOf(r.html);
+  assert.ok(txt.includes('emergency contacts') && txt.includes('Create your password'));
+  assert.ok(!emails.redactTokens(r.html).includes('SETUPTOKEN'));
+  const loggedIn = emails.setupReminderEmail(ctx({ reminderNumber: 2, hasPassword: true, recipientName: 'Jane Doe' }));
+  assert.ok(loggedIn.html.includes(`/portal/setup?contract=${contract._id}`), 'with a password: straight to the setup page');
+  const got = emails.setupReceivedEmail(ctx({ submittedAt: new Date('2026-12-12T15:00:00Z'), confirmed: false }));
+  const gotTxt = textOf(got.html);
+  assert.ok(gotTxt.includes('December 12, 2026') && gotTxt.includes('never send codes or contact details by email'));
+});
+t('request_received, cancel_requested, monitoring_started, payment_action, security_notice carry their data', () => {
+  const req = textOf(emails.requestReceivedEmail(ctx({ requestType: 'question', requestLabel: 'A question about my account' })).html);
+  assert.ok(req.includes('A question about my account') && req.includes('911'));
+  const cancel = emails.cancelRequestedEmail(ctx({ requestedAt: new Date('2026-12-14T15:00:00Z'), effectiveAt: new Date('2027-01-13T15:00:00Z'), refundRule: 'end_of_month' }));
+  const cTxt = textOf(cancel.html);
+  assert.ok(cTxt.includes('December 14, 2026') && cTxt.includes('January 13, 2027') && cTxt.includes('will not call police or fire services'));
+  const live = textOf(emails.monitoringStartedEmail({ contract: { ...contract, alarm: { accountNumber: 'AK00042' } }, setting, tz: TZ, data: { startedAt: new Date('2026-12-13T15:00:00Z') } }).html);
+  assert.ok(live.includes('December 13, 2026') && live.includes('AK00042') && live.includes('Apex Monitoring'));
+  const action = emails.paymentActionEmail(ctx({ amountCents: 3728, dueAt: new Date('2026-12-20T15:00:00Z'), invoiceUrl: 'https://invoice.stripe.com/i/abc' }));
+  assert.ok(action.html.includes('href="https://invoice.stripe.com/i/abc"') && textOf(action.html).includes('$37.28') && textOf(action.html).includes('December 20, 2026'));
+  for (const [what, words] of [['codes', 'codes'], ['contacts', 'emergency contacts'], ['password', 'password'], ['sign_out_all', 'signed out']]) {
+    const n = textOf(emails.securityNoticeEmail(ctx({ what, at: new Date('2026-12-14T15:05:00Z'), recipientName: 'Jane Doe' })).html);
+    assert.ok(n.toLowerCase().includes(words) && n.includes('December 14, 2026'), `${what}: ${n.slice(0, 200)}`);
+    assert.ok(!/Blue Kettle|\b\d{4}\b PIN/.test(n));
+  }
+});
+t('§6.2 minimal alerts: title, account number and link only (no property, names or phones)', () => {
+  const c = { ...contract, alarm: { accountNumber: 'AK00042' }, purchasers: [{ name: 'Jane Doe', email: 'jane@example.com', phone: '416-555-0101' }] };
+  const full = textOf(emails.adminAlertEmail({ contract: c, setting, tz: TZ, data: { title: 'Setup submitted', lines: ['Jane Doe, 416-555-0101'], alertKind: 'setup' } }).html);
+  assert.ok(full.includes('12 Main St, Anytown'), 'a normal alert names the property');
+  const r = emails.adminAlertEmail({ contract: c, setting, tz: TZ, data: { title: 'Setup submitted', lines: ['Jane Doe, 416-555-0101'], alertKind: 'setup', minimal: true } });
+  const txt = textOf(r.html);
+  assert.ok(txt.includes('Setup submitted') && txt.includes('AK00042'), txt);
+  assert.ok(r.html.includes(`/contracts/${contract._id}`), 'the link to the contract');
+  for (const s of ['12 Main St', 'Jane Doe', '416-555-0101', 'jane@example.com']) assert.ok(!txt.includes(s) && !r.text.includes(s), `minimal alert leaks "${s}"`);
+});
+t('redactTokens scrubs every link token kind (set-password, reset, pay, sign, setup) and token queries', () => {
+  const html = [
+    emails.setPasswordUrl('A1', 'invite'),
+    emails.setPasswordUrl('B2', 'reset'),
+    `${emails.payUrl('c')}#t=C3`,
+    emails.signUrl('D4'),
+    emails.setPasswordUrl('E5', 'invite', { next: '/setup?contract=c' }),
+    'https://x/y?token=F6&z=1',
+    'https://x/y?t=G7',
+  ].join(' ');
+  const out = emails.redactTokens(html);
+  for (const tok of ['A1', 'B2', 'C3', 'D4', 'E5', 'F6', 'G7']) assert.ok(!out.includes(tok), tok);
+  assert.ok(out.includes('next=%2Fsetup%3Fcontract%3Dc'), 'the next path stays');
+});
+
 group('gates + recipients (pure)');
 t('isKindEnabled honours the global and per-contract toggles', () => {
   const off = (k, v) => ({ alarm: { ...setting.alarm, [k]: v } });
@@ -249,7 +400,7 @@ t('default recipients: primary To, co-buyers CC, internal BCC', () => {
   const r = emails.resolveRecipients({ contract, kind: 'receipt', setting });
   assert.strictEqual(r.to, 'jane@example.com');
   assert.strictEqual(r.cc, 'john@example.com');
-  assert.strictEqual(r.bcc, 'contracts@treasurehill.com');
+  assert.strictEqual(r.bcc, 'contracts@example.com');
   assert.deepStrictEqual(r.recipients.map((x) => x.role), ['buyer', 'coBuyer']);
 });
 t('shared inbox gets one copy', () => {
@@ -266,17 +417,17 @@ t('personal-link kinds go to one person with no BCC', () => {
   assert.strictEqual(emails.resolveRecipients({ contract: null, kind: 'password_reset', to: 'a@x.com', setting }).bcc, '');
 });
 t('admin alerts go to contractsCcEmail, falling back to the owner', () => {
-  assert.strictEqual(emails.resolveRecipients({ contract, kind: 'admin_alert', setting }).to, 'contracts@treasurehill.com');
+  assert.strictEqual(emails.resolveRecipients({ contract, kind: 'admin_alert', setting }).to, 'contracts@example.com');
   const noCc = { ...setting, alarm: { ...setting.alarm, contractsCcEmail: '' } };
   const r = emails.resolveRecipients({ contract, kind: 'admin_alert', setting: noCc });
-  assert.strictEqual(r.to, 'genius@treasurehill.com');
+  assert.strictEqual(r.to, 'owner@example.com');
   assert.strictEqual(r.bcc, '');
 });
 t('adminAlertRecipient names the address and where it comes from (the alarm settings view shows it)', () => {
-  assert.deepStrictEqual(emails.adminAlertRecipient(setting), { address: 'contracts@treasurehill.com', source: 'contracts_inbox' });
+  assert.deepStrictEqual(emails.adminAlertRecipient(setting), { address: 'contracts@example.com', source: 'contracts_inbox' });
   assert.deepStrictEqual(emails.adminAlertRecipient({ ...setting, alarm: { contractsCcEmail: '  Ops@Apex.Test ' } }), { address: 'ops@apex.test', source: 'contracts_inbox' });
   const noCc = { ...setting, alarm: { ...setting.alarm, contractsCcEmail: '' } };
-  assert.deepStrictEqual(emails.adminAlertRecipient(noCc), { address: 'genius@treasurehill.com', source: 'owner' });
+  assert.deepStrictEqual(emails.adminAlertRecipient(noCc), { address: 'owner@example.com', source: 'owner' });
   assert.deepStrictEqual(emails.adminAlertRecipient({ alarm: {}, owner: { email: '' } }), { address: '', source: 'none' });
   assert.deepStrictEqual(emails.adminAlertRecipient(null), { address: '', source: 'none' });
   // resolveRecipients uses exactly that address; an explicit `to` still wins.
@@ -350,7 +501,7 @@ t('sends, logs MessageLog with sendGroup and a ContractEvent', async () => {
   assert.deepStrictEqual(r, { ok: true, messageId: '<m1@x>' });
   assert.strictEqual(calls.sent[0].to, 'jane@example.com');
   assert.strictEqual(calls.sent[0].cc, 'john@example.com');
-  assert.strictEqual(calls.sent[0].bcc, 'contracts@treasurehill.com');
+  assert.strictEqual(calls.sent[0].bcc, 'contracts@example.com');
   const log = calls.logs[0];
   assert.strictEqual(log.sendGroup, `contract:${contract._id}:receipt`);
   assert.strictEqual(log.type, 'email');
@@ -445,7 +596,7 @@ t('pay_link and welcome_packet send through the same path with their event types
   const r2 = await emails.sendContractEmail({ contract, kind: 'welcome_packet', attachments: [{ filename: 'packet.pdf', content: Buffer.from('%PDF'), contentType: 'application/pdf' }] });
   assert.strictEqual(r2.ok, true);
   assert.strictEqual(calls.sent[1].attachments[0].filename, 'packet.pdf');
-  assert.strictEqual(calls.sent[1].bcc, 'contracts@treasurehill.com');
+  assert.strictEqual(calls.sent[1].bcc, 'contracts@example.com');
   assert.strictEqual(calls.events[1].type, 'welcome_packet_sent');
 });
 t('test sends: [Test] subject, no internal BCC, test sendGroup, plain email_sent event flagged as a test', async () => {
@@ -469,7 +620,7 @@ t('test sends: [Test] subject, no internal BCC, test sendGroup, plain email_sent
   assert.strictEqual(calls.events[0].actorName, 'sara');
   // a real send is unchanged
   await emails.sendContractEmail({ contract, kind: 'upcoming_payment' });
-  assert.strictEqual(calls.sent[2].bcc, 'contracts@treasurehill.com');
+  assert.strictEqual(calls.sent[2].bcc, 'contracts@example.com');
   assert.ok(!calls.sent[2].subject.startsWith('[Test]'));
   assert.strictEqual(calls.logs[2].sendGroup, `contract:${contract._id}:upcoming_payment`);
   assert.strictEqual(calls.logs[2].isReminder, true);
@@ -499,13 +650,13 @@ t('through the real mailer: SMTP configured + Resend unset → skipped, SMTP nev
   let smtpAsked = 0;
   const resendRequests = [];
   try {
-    Object.assign(env.smtp, { host: 'smtp.treasurehill.test', from: 'mariyama@treasurehill.test', configured: true });
+    Object.assign(env.smtp, { host: 'smtp.example.test', from: 'office@example.test', configured: true });
     Object.assign(env.resend, { apiKey: '', from: '', configured: false });
     mailer._deps.smtpTransport = () => {
       smtpAsked += 1;
       return { sendMail: async (m) => smtpSent.push(m) && { messageId: '<smtp@x>' }, verify: async () => true };
     };
-    mailer._deps.getSetting = async () => ({ ...setting, emailFromName: 'Mariyam Amir - Treasure Hill' });
+    mailer._deps.getSetting = async () => ({ ...setting, emailFromName: 'Office Example' });
     resend._deps.request = async (opts) => {
       resendRequests.push(opts);
       return { status: 200, data: { id: 'em_contract' } };
@@ -535,7 +686,7 @@ t('through the real mailer: SMTP configured + Resend unset → skipped, SMTP nev
 t('RESEND_API_KEY set but RESEND_FROM blank, env.resend.from built the old way (SMTP_FROM standing in): skipped, never posted to Resend as the appointments mailbox', async () => {
   const mailer = require('../mailer');
   const resend = require('../resend');
-  const mailbox = 'Mariyam Amir - Treasure Hill <mariyama@treasurehill.test>';
+  const mailbox = 'Office Example <office@example.test>';
   const savedEnv = { smtp: { ...env.smtp }, resend: { ...env.resend } };
   const savedProcessEnv = { RESEND_FROM: process.env.RESEND_FROM, SMTP_FROM: process.env.SMTP_FROM };
   const savedMailer = { ...mailer._deps };
@@ -545,13 +696,13 @@ t('RESEND_API_KEY set but RESEND_FROM blank, env.resend.from built the old way (
   try {
     delete process.env.RESEND_FROM;
     process.env.SMTP_FROM = mailbox;
-    Object.assign(env.smtp, { host: 'smtp.treasurehill.test', from: mailbox, configured: true });
+    Object.assign(env.smtp, { host: 'smtp.example.test', from: mailbox, configured: true });
     Object.assign(env.resend, { apiKey: 're_test_key', from: mailbox, configured: true });
     mailer._deps.smtpTransport = () => {
       smtpAsked += 1;
       return null;
     };
-    mailer._deps.getSetting = async () => ({ ...setting, emailFromName: 'Mariyam Amir - Treasure Hill' });
+    mailer._deps.getSetting = async () => ({ ...setting, emailFromName: 'Office Example' });
     resend._deps.request = async (opts) => {
       resendRequests.push(opts);
       return { status: 200, data: { id: 'em_wrong_sender' } };
@@ -579,9 +730,42 @@ t('sendAdminAlert works without a contract', async () => {
   const calls = stub();
   const r = await emails.sendAdminAlert({ alertKind: 'catalog_mismatch', title: 'Stripe catalog mismatch', lines: ['basic price differs'] });
   assert.strictEqual(r.ok, true);
-  assert.strictEqual(calls.sent[0].to, 'contracts@treasurehill.com');
+  assert.strictEqual(calls.sent[0].to, 'contracts@example.com');
   assert.strictEqual(calls.logs[0].sendGroup, 'contract:none:admin_alert');
   assert.strictEqual(calls.events.length, 0);
+});
+
+t('agreement_copy without the signed copy attached is skipped (the email says it is attached); a test send is not', async () => {
+  const calls = stub();
+  const none = await emails.sendContractEmail({ contract, kind: 'agreement_copy', data: { recipientName: 'Jane Doe' } });
+  assert.deepStrictEqual(none, { ok: false, skipped: 'no_attachment' });
+  assert.strictEqual(calls.sent.length, 0);
+  const pdf = Buffer.from('%PDF-1.4 copy');
+  const ok = await emails.sendContractEmail({ contract, kind: 'agreement_copy', data: { recipientName: 'Jane Doe' }, attachments: [{ filename: 'agreement.pdf', content: pdf }] });
+  assert.strictEqual(ok.ok, true);
+  assert.deepStrictEqual([calls.sent[0].to, calls.sent[0].cc, calls.sent[0].bcc], ['jane@example.com', undefined, undefined], 'one person, no copies');
+  assert.strictEqual(calls.events[0].type, 'copy_sent');
+  const test = await emails.sendContractEmail({ contract, kind: 'agreement_copy', to: 'me@example.com', test: true, force: true });
+  assert.strictEqual(test.ok, true);
+});
+t('a test send of an unsaved draft renders the draft in the shell and flags the event', async () => {
+  const calls = stub();
+  const r = await emails.sendContractEmail({
+    contract,
+    kind: 'payment_nudge',
+    to: 'me@example.com',
+    test: true,
+    force: true,
+    draft: { subject: 'Draft {{recipient.firstName}}', body: '<p>Draft {{account.number}}</p>' },
+  });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(calls.sent[0].subject, '[Test] Draft Jane and John');
+  assert.ok(textOf(calls.sent[0].html).includes('Regards, Apex Surveillance'));
+  assert.deepStrictEqual([calls.events[0].type, calls.events[0].meta.test, calls.events[0].meta.draft], ['email_sent', true, true]);
+  // a draft is only ever a test
+  const real = await emails.sendContractEmail({ contract, kind: 'payment_nudge', force: true, draft: { subject: 'Draft', body: '<p>x</p>' } });
+  assert.strictEqual(real.ok, true);
+  assert.ok(!calls.sent[1].subject.startsWith('Draft'), 'the draft is ignored outside a test');
 });
 
 module.exports = done();

@@ -7,7 +7,10 @@ const { pickPhrase } = require('./wordlist');
 // phrase the homeowner gives the monitoring centre, one 4-digit PIN per panel
 // user and a duress PIN. Design: docs/alarm-monitoring-v2-design.md §4.1/§4.6.
 //
-// Owner: S2b (tests: contractCodes.test.js).
+// Owner: S2b (tests: contractCodes.test.js). Monitoring setup (S4,
+// docs/clients-portal-design.md §4): codes the homeowner or staff type in are
+// stored by replaceCodes (same box, same invariants); codesFlags tells the
+// portal what is set without revealing anything.
 //
 // Invariants:
 //  - the values live ONLY in AlarmSecret.box, encrypted with secretBox
@@ -134,17 +137,24 @@ function randomPin(rng) {
 /**
  * Pure given rng: a passcode phrase, a distinct duress phrase, one strong PIN
  * per user and a duress PIN, all PINs distinct.
- * @param {{purchasers?: object[], users?: object[], rng?: (max: number) => number}} [a]
+ * `exclude` (any iterable of 4-digit strings, e.g. setupRules.excludeSetFor(c))
+ * lists PINs a stranger could guess from the household — the last 4 digits
+ * of a purchaser's or contact's phone, the street number — and a draw that
+ * hits one is redrawn (docs/clients-portal-design.md §4.2).
+ * @param {{purchasers?: object[], users?: object[], rng?: (max: number) => number, exclude?: Iterable<string>}} [a]
  * @returns {{passcode: string, duressPhrase: string, duressPin: string,
  *   pins: Array<{name: string, type: 'main'|'user', pin: string, purchaserIndex: number|null}>}}
  */
-function generateCodes({ purchasers = [], users = [], rng = crypto.randomInt } = {}) {
+function generateCodes({ purchasers = [], users = [], rng = crypto.randomInt, exclude = [] } = {}) {
   const holders = usersFor({ purchasers, users });
+  const banned = new Set(
+    (exclude && typeof exclude[Symbol.iterator] === 'function' ? [...exclude] : []).map(String).filter((p) => /^\d{4}$/.test(p))
+  );
   const taken = new Set();
   const nextPin = () => {
     for (let i = 0; i < MAX_PIN_TRIES; i += 1) {
       const pin = randomPin(rng);
-      if (isWeakPin(pin) || taken.has(pin)) continue;
+      if (isWeakPin(pin) || taken.has(pin) || banned.has(pin)) continue;
       taken.add(pin);
       return pin;
     }
@@ -162,12 +172,26 @@ function generateCodes({ purchasers = [], users = [], rng = crypto.randomInt } =
   return { passcode, duressPhrase, duressPin, pins };
 }
 
-// Shape check before anything is encrypted: a caller bug must not store junk.
-function assertCodesShape(codes) {
+/**
+ * Shape check before anything is encrypted: a caller bug must not store junk.
+ * The user-facing rules (phrase length, excluded PINs …) are
+ * setupRules.validateCodes; this is the last line of defence.
+ * pinsRequired false = a custom monitoring-only client whose panel is not
+ * programmed by us (setupRules: no PINs, no duress PIN): pins must be empty.
+ * @param {object} codes
+ * @param {{pinsRequired?: boolean}} [opts]
+ * @throws validation_failed {field}
+ */
+function assertCodesShape(codes, { pinsRequired = true } = {}) {
   const bad = (f) => contractError('validation_failed', `codes.${f} is invalid`, { field: f });
   if (!codes || typeof codes !== 'object') throw contractError('validation_failed', 'codes are required');
   for (const f of ['passcode', 'duressPhrase']) {
     if (typeof codes[f] !== 'string' || !codes[f].trim() || codes[f].length > 60) throw bad(f);
+  }
+  if (!pinsRequired) {
+    if (codes.pins != null && (!Array.isArray(codes.pins) || codes.pins.length)) throw bad('pins');
+    if (codes.duressPin != null && String(codes.duressPin) !== '') throw bad('duressPin');
+    return;
   }
   if (isWeakPin(codes.duressPin)) throw bad('duressPin');
   if (!Array.isArray(codes.pins) || !codes.pins.length || codes.pins.length > 10) throw bad('pins');
@@ -184,8 +208,8 @@ function assertCodesShape(codes) {
 const stored = (codes) => ({
   passcode: codes.passcode.trim(),
   duressPhrase: codes.duressPhrase.trim(),
-  duressPin: String(codes.duressPin),
-  pins: codes.pins.map((p) => ({
+  duressPin: codes.duressPin == null ? '' : String(codes.duressPin),
+  pins: (Array.isArray(codes.pins) ? codes.pins : []).map((p) => ({
     name: p.name.trim(),
     type: p.type,
     pin: String(p.pin),
@@ -221,20 +245,27 @@ const VIA_LABEL = Object.freeze({
 
 // The bookkeeping fields saveCodes touches: read before, restored on failure.
 const CONTRACT_CODE_FIELDS =
-  'number lot project alarm.codesVersion alarm.codesGeneratedAt alarm.codesViewedAt alarm.codesViewedBy alarm.documents.codeSheet alarm.documents.codeSheetGeneratedAt';
+  'number lot project alarm.codesVersion alarm.codesGeneratedAt alarm.codesViewedAt alarm.codesViewedBy alarm.codesSource alarm.documents.codeSheet alarm.documents.codeSheetGeneratedAt';
+
+// Who may set the current codes (alarm.codesSource, §4.1).
+const CODES_SOURCES = Object.freeze(['generated', 'homeowner', 'staff']);
 
 /**
  * Encrypt `codes` into AlarmSecret (version = contract.alarm.codesVersion + 1,
  * compare-and-set on the old version so two regenerates can't interleave) and
- * stamp the contract. A regenerate also invalidates the stored code sheet
+ * stamp the contract, including alarm.codesSource (`source`, default
+ * 'generated': every caller of saveCodes stores drawn codes; typed-in codes go
+ * through replaceCodes). A regenerate also invalidates the stored code sheet
  * (alarm.documents.codeSheet* cleared in the same CAS, the ContractDocument
  * row deleted after the box is written). Logs codes_generated (first version)
  * or codes_regenerated — never the values.
  * @param {string|object} contract id or lean contract
+ * @param {object} codes
+ * @param {{actor?: string, actorName?: string, regenerate?: boolean, source?: 'generated'|'homeowner'|'staff'}} [opts]
  * @returns {Promise<{version: number}>}
  * @throws not_found | validation_failed | invalid_state (lost the version race)
  */
-async function saveCodes(contract, codes, { actor = 'system', actorName = '', regenerate = false } = {}) {
+async function saveCodes(contract, codes, { actor = 'system', actorName = '', regenerate = false, source = 'generated' } = {}) {
   assertCodesShape(codes);
   const AlarmContract = deps.AlarmContract();
   const AlarmSecret = deps.AlarmSecret();
@@ -248,12 +279,19 @@ async function saveCodes(contract, codes, { actor = 'system', actorName = '', re
   const docs = alarm.documents || {};
   const invalidatesSheet = current > 0; // a sheet can only exist once codes do
 
-  const set = { 'alarm.codesVersion': version, 'alarm.codesGeneratedAt': now, 'alarm.codesViewedAt': null, 'alarm.codesViewedBy': '' };
+  const set = {
+    'alarm.codesVersion': version,
+    'alarm.codesGeneratedAt': now,
+    'alarm.codesViewedAt': null,
+    'alarm.codesViewedBy': '',
+    'alarm.codesSource': CODES_SOURCES.includes(source) ? source : 'generated',
+  };
   const restore = {
     'alarm.codesVersion': current,
     'alarm.codesGeneratedAt': alarm.codesGeneratedAt || null,
     'alarm.codesViewedAt': alarm.codesViewedAt || null,
     'alarm.codesViewedBy': alarm.codesViewedBy || '',
+    'alarm.codesSource': alarm.codesSource || '',
   };
   if (invalidatesSheet) {
     set['alarm.documents.codeSheet'] = null;
@@ -311,6 +349,141 @@ async function saveCodes(contract, codes, { actor = 'system', actorName = '', re
     meta,
   });
   return { version };
+}
+
+/**
+ * Store codes a person typed in (monitoring setup, §4.3 / §4.4): the
+ * homeowner in the portal or staff on the contract page. Same box and
+ * bookkeeping rules as saveCodes, except that it always replaces (version + 1,
+ * compare-and-set on the version it read), records who set them
+ * (alarm.codesSource) and when (alarm.setup.codesUpdatedAt), keeps the PIN
+ * holders as alarm.users, and always withdraws a stored code sheet: sheets are
+ * generated on demand now (§4.6), so any stored one is a legacy copy of older
+ * codes. The caller runs setupRules.validateCodes first; this only checks the
+ * shape. A failed box write restores every field it changed. Logs
+ * setup_codes_saved { version, source, users, ...meta } — never a value.
+ * @param {string|object} contract id or lean contract
+ * @param {{passcode: string, duressPhrase: string, duressPin?: string, pins?: object[]}} codes
+ * @param {{actor?: string, actorName?: string, source: 'homeowner'|'staff', pinsRequired?: boolean, meta?: object}} opts
+ *   pinsRequired false = no keypad PINs for this client (custom monitoring-only)
+ * @returns {Promise<{version: number, codeSheetWithdrawn: boolean}>}
+ * @throws not_found | validation_failed | invalid_state (lost the version race)
+ */
+async function replaceCodes(contract, codes, { actor = 'system', actorName = '', source, pinsRequired = true, meta = {} } = {}) {
+  if (!['homeowner', 'staff'].includes(source)) throw contractError('validation_failed', 'source must be homeowner or staff', { field: 'source' });
+  assertCodesShape(codes, { pinsRequired });
+  const AlarmContract = deps.AlarmContract();
+  const AlarmSecret = deps.AlarmSecret();
+  const c = await AlarmContract.findById(idOf(contract))
+    .select(`${CONTRACT_CODE_FIELDS} alarm.users alarm.setup.codesUpdatedAt`)
+    .lean();
+  if (!c) throw contractError('not_found', 'Contract not found');
+  const alarm = c.alarm || {};
+  const docs = alarm.documents || {};
+  const current = alarm.codesVersion || 0;
+  const version = current + 1;
+  const now = deps.now();
+  const value = stored(codes);
+  const holders = value.pins.map((p) => ({ name: p.name, type: p.type, purchaserIndex: p.purchaserIndex }));
+
+  const set = {
+    'alarm.codesVersion': version,
+    'alarm.codesGeneratedAt': now,
+    'alarm.codesViewedAt': null,
+    'alarm.codesViewedBy': '',
+    'alarm.codesSource': source,
+    'alarm.setup.codesUpdatedAt': now,
+    'alarm.documents.codeSheet': null,
+    'alarm.documents.codeSheetGeneratedAt': null,
+  };
+  const restore = {
+    'alarm.codesVersion': current,
+    'alarm.codesGeneratedAt': alarm.codesGeneratedAt || null,
+    'alarm.codesViewedAt': alarm.codesViewedAt || null,
+    'alarm.codesViewedBy': alarm.codesViewedBy || '',
+    'alarm.codesSource': alarm.codesSource || '',
+    'alarm.setup.codesUpdatedAt': (alarm.setup && alarm.setup.codesUpdatedAt) || null,
+    'alarm.documents.codeSheet': docs.codeSheet || null,
+    'alarm.documents.codeSheetGeneratedAt': docs.codeSheetGeneratedAt || null,
+  };
+  // The PIN holders follow the PINs, so a later staff regenerate draws for
+  // the same people. Monitoring-only codes have no PINs: the list stays.
+  if (holders.length) {
+    set['alarm.users'] = holders;
+    restore['alarm.users'] = Array.isArray(alarm.users) ? alarm.users : [];
+  }
+
+  const r = await AlarmContract.updateOne(
+    { _id: c._id, $or: [{ 'alarm.codesVersion': current }, ...(current === 0 ? [{ 'alarm.codesVersion': null }, { 'alarm.codesVersion': { $exists: false } }] : [])] },
+    { $set: set }
+  );
+  if (!r.matchedCount && !r.modifiedCount) throw contractError('invalid_state', 'The codes changed meanwhile; reload and try again');
+
+  try {
+    const box = secretBox.encrypt(JSON.stringify(value));
+    await AlarmSecret.findOneAndUpdate(
+      { contract: c._id },
+      { $set: { box, version, createdBy: actorName || actor }, $setOnInsert: { contract: c._id } },
+      { upsert: true, new: true }
+    );
+  } catch (err) {
+    await AlarmContract.updateOne({ _id: c._id, 'alarm.codesVersion': version }, { $set: restore }).catch(() => {});
+    throw err;
+  }
+
+  // A stored sheet (legacy, or made before this change) prints the old codes.
+  let sheetDeleted = false;
+  try {
+    const d = await deps.ContractDocument().deleteOne({ contract: c._id, kind: 'code_sheet' });
+    sheetDeleted = Boolean(d && d.deletedCount);
+  } catch (err) {
+    console.warn('[contracts] stale code sheet not deleted', String(c._id), err.message);
+  }
+  const codeSheetWithdrawn = Boolean(docs.codeSheet) || sheetDeleted;
+
+  const n = value.pins.length;
+  const what = n ? `${n} keypad PIN${n === 1 ? '' : 's'} + duress PIN` : 'code words only, no keypad PINs';
+  const who = source === 'homeowner' ? 'by the homeowner' : 'by staff';
+  await deps.logContractEvent({
+    contract: c,
+    type: 'setup_codes_saved',
+    actor,
+    actorName,
+    message: `Monitoring codes ${current > 0 ? 'changed' : 'set'} ${who} (${what})${codeSheetWithdrawn ? '; the stored code sheet was withdrawn' : ''}`,
+    meta: { ...(meta || {}), version, source, users: n, replaced: current > 0, ...(codeSheetWithdrawn ? { codeSheetInvalidated: true } : {}) },
+  });
+  return { version, codeSheetWithdrawn };
+}
+
+/**
+ * What may be said about the stored codes without revealing them (§4.3
+ * GET …/setup, the staff setup view): which parts are set and the PIN
+ * holders' names and types. Not audited, because no value leaves this
+ * function. An unreadable box (APP_ENCRYPTION_KEY changed) reports set with
+ * unreadable: true so the screens ask for new codes.
+ * @param {string|object} contract id or lean contract
+ * @returns {Promise<{set: boolean, version: number, updatedAt: (Date|null), hasPasscode: boolean,
+ *   hasDuressPhrase: boolean, hasDuressPin: boolean, pins: Array<{name: string, type: 'main'|'user'}>, unreadable: boolean}>}
+ */
+async function codesFlags(contract) {
+  const none = { set: false, version: 0, updatedAt: null, hasPasscode: false, hasDuressPhrase: false, hasDuressPin: false, pins: [], unreadable: false };
+  const secret = await deps.AlarmSecret().findOne({ contract: idOf(contract) }).lean();
+  if (!secret || !secret.box) return none;
+  const base = { ...none, set: true, version: secret.version || 1, updatedAt: secret.updatedAt || secret.createdAt || null };
+  let codes;
+  try {
+    codes = JSON.parse(secretBox.decrypt(secret.box));
+  } catch {
+    return { ...base, unreadable: true };
+  }
+  const pins = Array.isArray(codes && codes.pins) ? codes.pins : [];
+  return {
+    ...base,
+    hasPasscode: Boolean(codes && codes.passcode),
+    hasDuressPhrase: Boolean(codes && codes.duressPhrase),
+    hasDuressPin: Boolean(codes && codes.duressPin),
+    pins: pins.map((p) => ({ name: String((p && p.name) || ''), type: p && p.type === 'main' ? 'main' : 'user' })),
+  };
 }
 
 /**
@@ -384,14 +557,19 @@ async function revealCodes(contract, { actor = 'system', actorName = '', audit =
  */
 async function generateAndSave(contract, { regenerate = false, actor = 'system', actorName = '', rng } = {}) {
   const AlarmContract = deps.AlarmContract();
-  const c = await AlarmContract.findById(idOf(contract)).select('number lot project purchasers alarm.users alarm.codesVersion').lean();
+  const c = await AlarmContract.findById(idOf(contract))
+    .select('number lot project property purchasers alarm.users alarm.codesVersion alarm.callList')
+    .lean();
   if (!c) throw contractError('not_found', 'Contract not found');
   const version = (c.alarm && c.alarm.codesVersion) || 0;
   if (version > 0 && !regenerate) {
     throw contractError('invalid_state', 'This contract already has panel codes. Confirm regenerate to replace them (the printed code sheet becomes invalid).');
   }
   const users = c.alarm && Array.isArray(c.alarm.users) && c.alarm.users.length ? c.alarm.users : [];
-  const generated = generateCodes({ purchasers: c.purchasers || [], users, ...(rng ? { rng } : {}) });
+  // No PIN a stranger could guess from the household (phone endings, the
+  // street number): §4.2. Lazy: setupRules reaches back here for isWeakPin.
+  const exclude = require('./setupRules').excludeSetFor(c);
+  const generated = generateCodes({ purchasers: c.purchasers || [], users, exclude, ...(rng ? { rng } : {}) });
   const saved = await saveCodes(c, generated, { actor, actorName, regenerate: Boolean(regenerate) });
   if (!users.length) {
     await AlarmContract.updateOne(
@@ -402,18 +580,47 @@ async function generateAndSave(contract, { regenerate = false, actor = 'system',
   return { codes: generated, version: saved.version };
 }
 
+/**
+ * Copy one contract's encrypted codes to another — a restart for the same
+ * household that keeps its setup (docs/clients-portal-design.md §3.6). The
+ * sealed box is copied byte for byte (secretBox binds no associated data, so
+ * it opens under any contract) into AlarmSecret {contract: toId, version: 1}.
+ * Never touches the code sheet or either contract: the caller sets the new
+ * contract's alarm.codesVersion = 1, codesGeneratedAt and codesSource, and
+ * deletes the copy again if it gives up (AlarmSecret.deleteOne({contract: toId})).
+ * @param {string|object} fromId source contract (id or doc)
+ * @param {string|object} toId destination contract (id or doc)
+ * @param {{createdBy?: string}} [opts]
+ * @returns {Promise<{copied: boolean, version?: number}>} copied false when the source has no codes
+ */
+async function copySecret(fromId, toId, { createdBy = '' } = {}) {
+  const AlarmSecret = deps.AlarmSecret();
+  const from = await AlarmSecret.findOne({ contract: idOf(fromId) }).lean();
+  if (!from || !from.box) return { copied: false };
+  await AlarmSecret.findOneAndUpdate(
+    { contract: idOf(toId) },
+    { $set: { box: from.box, version: 1, createdBy: createdBy || from.createdBy || '' }, $setOnInsert: { contract: idOf(toId) } },
+    { upsert: true, new: true }
+  );
+  return { copied: true, version: 1 };
+}
+
 module.exports = {
   secretBox,
   isWeakPin,
   usersFor,
   generateCodes,
+  copySecret,
   saveCodes,
+  replaceCodes,
+  codesFlags,
   revealCodes,
   auditCodesViewed,
   generateAndSave,
   // pure, exported for tests
   assertCodesShape,
   USER_TYPES,
+  CODES_SOURCES,
   PERSON_ACTORS,
   VIA_LABEL,
   CONTRACT_CODE_FIELDS,

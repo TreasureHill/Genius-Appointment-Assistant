@@ -204,8 +204,9 @@ function statusFor(module, setting) {
 
 /**
  * "Test" buttons in Settings: verify the module's own provider. Never throws.
+ * `restricted` is true for a send-only Resend key (works; domains not checked).
  * @param {'appointments'|'monitoring'} module
- * @returns {Promise<{ok: boolean, message: string, provider: 'smtp'|'resend'|''}>}
+ * @returns {Promise<{ok: boolean, message: string, provider: 'smtp'|'resend'|'', restricted?: boolean}>}
  */
 async function verifyFor(module) {
   let m;
@@ -218,7 +219,11 @@ async function verifyFor(module) {
   if (!isConfiguredFor(m)) return { ok: false, message: NOT_CONFIGURED[m], provider };
   try {
     const r = m === 'monitoring' ? await deps.resend().verifyResend() : await verifySmtp();
-    return { ok: Boolean(r && r.ok), message: String((r && r.message) || ''), provider };
+    const out = { ok: Boolean(r && r.ok), message: String((r && r.message) || ''), provider };
+    // A send-only Resend key works but cannot list domains: say so, so the
+    // Settings test shows it as working with the domain check skipped.
+    if (r && r.restricted) out.restricted = true;
+    return out;
   } catch (err) {
     return { ok: false, message: (err && err.message) || String(err), provider };
   }

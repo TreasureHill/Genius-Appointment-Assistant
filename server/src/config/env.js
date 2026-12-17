@@ -111,6 +111,12 @@ const env = {
     jwtSecret: process.env.PORTAL_JWT_SECRET || '',
     jwtSecretDerived: false,
   },
+  // App-delivered signing links (/portal/sign#t=…, docs/clients-portal-design.md
+  // §7.2). Always derived from JWT_SECRET (below) and different from both the
+  // admin and the portal secret, so a signing link can never open a session.
+  sign: {
+    jwtSecret: '',
+  },
   // Printed on receipts / upcoming-invoice emails. Also set it in Stripe's
   // invoice settings.
   hst: {
@@ -182,6 +188,10 @@ if (!env.portal.jwtSecret) {
   env.portal.jwtSecret = crypto.createHmac('sha256', env.jwtSecret).update('portal').digest('hex');
   env.portal.jwtSecretDerived = true;
 }
+// Signing-link secret: HMAC(jwtSecret, 'sign'), the same idea as the portal
+// secret. Rotating JWT_SECRET invalidates every signing link in flight (staff
+// Resend issues new ones).
+env.sign.jwtSecret = crypto.createHmac('sha256', env.jwtSecret).update('sign').digest('hex');
 if (!env.encryptionKey) {
   env.encryptionKey = crypto.createHmac('sha256', env.jwtSecret).update('secretbox').digest('hex');
   env.encryptionKeyDerived = true;

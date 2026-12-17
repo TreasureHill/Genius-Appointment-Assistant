@@ -125,40 +125,59 @@ const SETTING = { alarm: { brand: {}, install: { installerName: 'Taylor Tech', p
 // ===========================================================================
 group('block builders (pure)');
 
-t('code sheet: account rows exactly as the printed sheet', () => {
+t('code sheet: account rows exactly as the printed sheet (two grid rows: who, which account, where, whom to call)', () => {
   const b = contractDocuments.buildCodeSheetBlocks({ contract: sampleContract(), setting: SETTING, codes: CODES });
   assert.deepStrictEqual(b.account.rows, [
     ['Account holder', 'Jordan and Sam Rivera'],
     ['Monitoring account', 'AK84501'],
-    ['Service address', '12 Maple Lane, King City, ON L7B 0S6'],
-    ['Phone', '555-0100'],
-    ['Email', 'jordan@example.com'],
-    ['Installed on', 'December 13, 2026'],
-    ['Installed by', 'Taylor Tech'],
+    ['Property', '12 Maple Lane, King City, ON L7B 0S6'],
+    ['Monitoring centre phone', '1-844-420-APEX (2739)'],
   ]);
+  assert.deepStrictEqual(b.confidential, {
+    text: 'CONFIDENTIAL — keep in a safe place',
+    note: 'Do not email, text or photograph this sheet. Shred old copies when your codes change.',
+  });
 });
-t('code sheet: code words, user codes with the duress row, numbered call list, emergency bar', () => {
+t('code sheet: code words, user codes with the duress row, numbered call list with keys, emergency bar', () => {
   const b = contractDocuments.buildCodeSheetBlocks({ contract: sampleContract(), setting: SETTING, codes: CODES });
   assert.deepStrictEqual(b.codewords.items, [
-    { label: 'Passcode', value: 'Blue Kettle', note: 'Give this when the monitoring centre calls you.' },
-    { label: 'Duress phrase', value: 'Paper Lantern', note: 'Give this instead, only if someone is forcing you. The operator will quietly send police.' },
+    { label: 'Passcode (disarm phrase)', value: 'Blue Kettle', note: 'Give this when the monitoring centre calls you.' },
+    { label: 'Duress word', value: 'Paper Lantern', note: 'Say this instead only if you are being forced.' },
   ]);
   assert.deepStrictEqual(b.usercodes.columns, ['User', 'PIN', 'Type']);
   assert.deepStrictEqual(b.usercodes.rows, [
     ['Jordan Rivera', '2580', 'Main user'],
     ['Sam Rivera', '1593', 'User'],
-    ['Duress', '7391', 'Disarms normally and silently alerts the monitoring centre'],
+    ['Duress PIN', '7391', 'Disarms and silently alerts the monitoring centre'],
   ]);
-  assert.deepStrictEqual(b.calllist.columns, ['#', 'Name', 'Relationship', 'Phone']);
+  assert.strictEqual(b.usercodes.empty, 'No keypad codes are on file with us.');
+  assert.deepStrictEqual(b.calllist.columns, ['#', 'Name', 'Relationship', 'Phone', 'Has a key']);
+  assert.strictEqual(b.calllist.widths.length, 5);
   assert.deepStrictEqual(b.calllist.rows, [
-    ['1', 'Jordan Rivera', '', '555-0100'],
-    ['2', 'Pat Rivera', 'Parent', '555-0199'],
+    ['1', 'Jordan Rivera', '', '555-0100', ''],
+    ['2', 'Pat Rivera', 'Parent', '555-0199', ''],
   ]);
-  assert.strictEqual(b.emergencybar.text, 'Emergency 911   |   Apex 1-844-420-APEX (2739)');
+  assert.strictEqual(b.emergencybar.text, 'Emergency 911   |   Apex Surveillance 1-844-420-APEX (2739)');
+  // keyholders say so; without a passcode the spoken words block goes
+  const c = sampleContract();
+  c.alarm.callList[1].hasKeys = true;
+  const keyed = contractDocuments.buildCodeSheetBlocks({ contract: c, setting: SETTING, codes: { ...CODES, passcode: '', duressPhrase: '' } });
+  assert.strictEqual(keyed.calllist.rows[1][4], 'Yes');
+  assert.strictEqual(keyed.codewords, undefined);
+  assert.strictEqual(keyed.usercodes.rows.length, 3, 'PINs stay');
 });
-t('welcome packet: cover, kv, system, who-to-call, sign-off — and never the codes', () => {
+t('welcome packet: cover with the summary card, kv, system, contact cards, sign-off — and never the codes', () => {
   const b = contractDocuments.buildWelcomePacketBlocks({ contract: sampleContract(), setting: SETTING });
-  assert.deepStrictEqual(b.cover, { title: 'Welcome to Apex Surveillance', subtitle: 'Prepared for Jordan and Sam Rivera' });
+  assert.deepStrictEqual(b.cover, {
+    title: 'Welcome to Apex Surveillance',
+    subtitle: 'Prepared for Jordan and Sam Rivera',
+    rows: [
+      ['Household', 'Jordan and Sam Rivera'],
+      ['Property', '12 Maple Lane, King City, ON L7B 0S6'],
+      ['Monitoring account', 'AK84501'],
+      ['Monitoring starts', 'Once your system is connected and tested'],
+    ],
+  });
   assert.deepStrictEqual(b.kv.rows, [
     ['Service address', '12 Maple Lane, King City, ON L7B 0S6'],
     ['Monitoring account', 'AK84501'],
@@ -172,26 +191,46 @@ t('welcome packet: cover, kv, system, who-to-call, sign-off — and never the co
     ['Sensors', '30 sensors'],
     ['Connection', 'Wi-Fi and cellular'],
   ]);
-  assert.deepStrictEqual(b.whotocall.cards, [
-    { label: 'Emergency', value: '911', note: 'Fire, medical or a crime in progress' },
-    { label: 'Apex Surveillance', value: '1-844-420-APEX (2739)', note: 'Service, questions and changes to your account. Info@apexsurveillance.com' },
+  // no monitoring centre phone on file: emergency + the company
+  assert.deepStrictEqual(b.contactcard.cards, [
+    { label: 'Emergency', value: '911', note: 'Police, fire or ambulance. Call first in any emergency.', emphasis: true },
+    { label: 'Apex Surveillance', value: '1-844-420-APEX (2739)', note: 'About an alarm, a system test, service, billing or changes to your account.\nInfo@apexsurveillance.com' },
   ]);
+  // the older who-to-call block still feeds stored templates that use it
+  assert.deepStrictEqual(b.whotocall.cards[0], { label: 'Emergency', value: '911', note: 'Fire, medical or a crime in progress' });
   assert.deepStrictEqual(b.signoff.lines, ['Welcome aboard,', 'The Apex Surveillance team']);
   assert.strictEqual(b.codewords, undefined);
   assert.strictEqual(b.usercodes, undefined);
   assert.ok(!JSON.stringify(b).includes('2580'));
+  assert.ok(!JSON.stringify(b).includes('Blue Kettle'));
 });
-t('brand overrides flow into who-to-call, emergency bar, cover and sign-off', () => {
+t('brand overrides flow into the contact cards, emergency bar, cover and sign-off; a centre phone adds its own card', () => {
   const setting = {
     alarm: { brand: { companyName: 'Northstar Security', phone: '1-800-555-0100', email: 'help@northstar.example', emergencyNumber: '112', monitoringCentreName: 'Northstar Centre' } },
   };
   const b = contractDocuments.buildWelcomePacketBlocks({ contract: sampleContract(), setting });
   assert.strictEqual(b.cover.title, 'Welcome to Northstar Security');
-  assert.strictEqual(b.whotocall.cards[0].value, '112');
-  assert.deepStrictEqual(b.whotocall.cards[1], { label: 'Northstar Security', value: '1-800-555-0100', note: 'Service, questions and changes to your account. help@northstar.example' });
-  assert.strictEqual(b.emergencybar.text, 'Emergency 112   |   Northstar 1-800-555-0100');
+  assert.strictEqual(b.contactcard.cards[0].value, '112');
+  assert.deepStrictEqual(b.contactcard.cards[1], {
+    label: 'Northstar Security',
+    value: '1-800-555-0100',
+    note: 'About an alarm, a system test, service, billing or changes to your account.\nhelp@northstar.example',
+  });
+  assert.strictEqual(b.emergencybar.text, 'Emergency 112   |   Northstar Security 1-800-555-0100');
   assert.deepStrictEqual(b.signoff.lines, ['Welcome aboard,', 'The Northstar Security team']);
   assert.strictEqual(b.kv.rows[4][1], 'Northstar Centre');
+  const centre = { alarm: { brand: { ...setting.alarm.brand, monitoringCentrePhone: '1-800-555-0123', officeHours: 'Mon-Fri 9 a.m. to 5 p.m.' } } };
+  const withCentre = contractDocuments.buildWelcomePacketBlocks({ contract: sampleContract(), setting: centre });
+  assert.deepStrictEqual(withCentre.contactcard.cards.map((x) => [x.label, x.value]), [
+    ['Emergency', '112'],
+    ['Northstar Centre', '1-800-555-0123'],
+    ['Northstar Security', '1-800-555-0100'],
+  ]);
+  assert.ok(withCentre.contactcard.cards[2].note.startsWith('Service, billing and changes to your account.'));
+  assert.ok(withCentre.contactcard.cards[2].note.endsWith('Office hours: Mon-Fri 9 a.m. to 5 p.m.'));
+  assert.strictEqual(withCentre.emergencybar.text, 'Emergency 112   |   Northstar Centre 1-800-555-0123   |   Northstar Security 1-800-555-0100');
+  const sheet = contractDocuments.buildCodeSheetBlocks({ contract: sampleContract(), setting: centre, codes: CODES });
+  assert.deepStrictEqual(sheet.account.rows[3], ['Monitoring centre phone', '1-800-555-0123']);
   // Blank brand fields fall back to the Apex defaults (same as the schema).
   assert.strictEqual(contractDocuments.brandOf({ alarm: { brand: { phone: '  ' } } }).phone, '1-844-420-APEX (2739)');
   assert.strictEqual(contractDocuments.brandOf(null).companyName, 'Apex Surveillance');
@@ -205,22 +244,20 @@ t('blanks preview the completion-time defaults: call list from purchasers, syste
   c.alarm.installedOn = null;
   const b = contractDocuments.buildCodeSheetBlocks({ contract: c, setting: SETTING, codes: CODES });
   assert.deepStrictEqual(b.calllist.rows, [
-    ['1', 'Jordan Rivera', '', '555-0100'],
-    ['2', 'Sam Rivera', '', '555-0101'],
+    ['1', 'Jordan Rivera', '', '555-0100', ''],
+    ['2', 'Sam Rivera', '', '555-0101', ''],
   ]);
   assert.deepStrictEqual(b.system.rows, [
     ['Main panel', 'Qolsys IQ Panel 4'],
     ['Secondary keypads', '1 IQ Remote'],
     ['Connection', 'Wi-Fi and cellular'],
   ]);
-  // No "Monitoring account —" / "Installed on —" on a customer-facing sheet:
-  // unknown values vanish; the installer default applies (status installed).
+  // No "Monitoring account —" on a customer-facing sheet: unknown values
+  // vanish; the installer default applies (status installed).
   assert.deepStrictEqual(b.account.rows, [
     ['Account holder', 'Jordan and Sam Rivera'],
-    ['Service address', '12 Maple Lane, King City, ON L7B 0S6'],
-    ['Phone', '555-0100'],
-    ['Email', 'jordan@example.com'],
-    ['Installed by', 'Taylor Tech'],
+    ['Property', '12 Maple Lane, King City, ON L7B 0S6'],
+    ['Monitoring centre phone', '1-844-420-APEX (2739)'],
   ]);
   assert.deepStrictEqual(b.kv.rows, [
     ['Service address', '12 Maple Lane, King City, ON L7B 0S6'],
@@ -234,7 +271,14 @@ t('blanks preview the completion-time defaults: call list from purchasers, syste
     ['Service address', '12 Maple Lane, King City, ON L7B 0S6'],
     ['Monitored by', 'Apex Monitoring'],
   ]);
-  assert.ok(!pending.account.rows.some(([k]) => k === 'Installed by'));
+  assert.ok(!pending.kv.rows.some(([k]) => k === 'Installed by'));
+  // A custom client brings its own system: the builder install defaults stay out.
+  const custom = sampleContract({ lot: null, clientType: 'custom' });
+  custom.alarm.system = { panelModel: '', keypads: '', sensors: '', connection: '', appName: '' };
+  custom.alarm.installedBy = '';
+  const own = contractDocuments.buildWelcomePacketBlocks({ contract: custom, setting: SETTING });
+  assert.deepStrictEqual(own.system.rows, []);
+  assert.ok(!own.kv.rows.some(([k]) => k === 'Installed by'));
 });
 t('homeownerName, fmtDateOnly, shortBrandName, isPdfImage', () => {
   assert.strictEqual(contractDocuments.homeownerName([{ name: 'Jordan Example' }]), 'Jordan Example');
@@ -366,9 +410,9 @@ t('renderCodeSheet for a person is an audited reveal (via code_sheet); passes bl
     },
   };
   await withDeps(contractDocuments, renderDeps(rec, { codesMod }), async () => {
-    const pdf = await contractDocuments.renderCodeSheet('c1', { actor: 'user', actorName: 'mariyam' });
+    const pdf = await contractDocuments.renderCodeSheet('c1', { actor: 'user', actorName: 'office.example' });
     assert.strictEqual(pdf, PDF);
-    assert.deepStrictEqual(revealCalls, [{ actor: 'user', actorName: 'mariyam', audit: true, via: 'code_sheet' }]);
+    assert.deepStrictEqual(revealCalls, [{ actor: 'user', actorName: 'office.example', audit: true, via: 'code_sheet' }]);
     // An unattended system render is not a reveal to anyone.
     await contractDocuments.renderCodeSheet('c1', { actor: 'system' });
     assert.deepStrictEqual(revealCalls[1], { actor: 'system', actorName: '', audit: false, via: 'code_sheet' });
@@ -377,20 +421,112 @@ t('renderCodeSheet for a person is an audited reveal (via code_sheet); passes bl
     revealCalls.length = 0;
     rec.events.length = 0;
     rec.renders.length = 0;
-    await contractDocuments.renderCodeSheet('c1', { actor: 'user', actorName: 'mariyam' });
+    await contractDocuments.renderCodeSheet('c1', { actor: 'user', actorName: 'office.example' });
     assert.strictEqual(rec.renders.length, 1);
     assert.strictEqual(rec.renders[0].key, 'code_sheet');
     const args = rec.renders[0].args;
     assert.strictEqual(args.contract.number, 'GA-2026-00042');
     assert.strictEqual(args.codes, CODES);
     assert.ok(Buffer.isBuffer(args.logo));
-    assert.deepStrictEqual(args.blocks.usercodes.rows[2][0], 'Duress');
+    assert.deepStrictEqual(args.blocks.usercodes.rows[2][0], 'Duress PIN');
+    assert.strictEqual(args.blocks.codewords.items[0].value, 'Blue Kettle');
     assert.strictEqual(rec.events.length, 1);
     assert.strictEqual(rec.events[0].type, 'document_generated');
     assert.deepStrictEqual(rec.events[0].meta, { kind: 'code_sheet', stored: false });
     noCodeValuesIn(rec.events);
     noCodeValuesIn(rec.updates);
   });
+});
+t('renderCodeSheet verbal:false (§4.6 ?verbal=0): the PINs stay, the passcode and duress word are never drawn; the audit says so', async () => {
+  const rec = makeRec();
+  const revealCalls = [];
+  const codesMod = {
+    revealCodes: async (id, o) => {
+      revealCalls.push(o);
+      return CODES;
+    },
+  };
+  await withDeps(contractDocuments, renderDeps(rec, { codesMod }), async () => {
+    await contractDocuments.renderCodeSheet('c1', { actor: 'homeowner', actorName: 'jordan@example.com', verbal: false });
+    assert.strictEqual(revealCalls.length, 1, 'still an audited reveal (the PINs are printed)');
+    const args = rec.renders[0].args;
+    assert.strictEqual(args.codes.passcode, '');
+    assert.strictEqual(args.codes.duressPhrase, '');
+    assert.strictEqual(args.codes.duressPin, '7391');
+    assert.deepStrictEqual(args.codes.pins, CODES.pins);
+    assert.strictEqual(CODES.passcode, 'Blue Kettle', 'the revealed object is not changed in place');
+    assert.strictEqual(args.blocks.codewords, undefined);
+    assert.strictEqual(args.blocks.usercodes.rows[2][1], '7391');
+    assert.ok(!JSON.stringify(args.blocks).includes('Blue Kettle') && !JSON.stringify(args.blocks).includes('Paper Lantern'));
+    assert.deepStrictEqual(rec.events[0].meta, { kind: 'code_sheet', stored: false, verbal: false });
+    // the welcome packet has no spoken words to leave out
+    await contractDocuments.renderWelcomePacket('c1', { verbal: false });
+    assert.deepStrictEqual(rec.events[1].meta, { kind: 'welcome_packet', stored: false });
+  });
+});
+t('the rendered documents see the completion-time defaults (call list from purchasers, install defaults) without changing the contract', async () => {
+  const rec = makeRec();
+  const contract = sampleContract();
+  contract.alarm.callList = [];
+  contract.alarm.system = { panelModel: '', keypads: '', sensors: '', connection: '', appName: '' };
+  await withDeps(contractDocuments, renderDeps(rec, { contract }), async () => {
+    await contractDocuments.renderWelcomePacket('c1');
+    const args = rec.renders[0].args;
+    assert.deepStrictEqual(args.contract.alarm.callList.map((r) => r.name), ['Jordan Rivera', 'Sam Rivera']);
+    assert.strictEqual(args.contract.alarm.system.panelModel, 'Qolsys IQ Panel 4');
+    assert.deepStrictEqual(args.blocks.system.rows[0], ['Main panel', 'Qolsys IQ Panel 4']);
+    assert.deepStrictEqual(contract.alarm.callList, [], 'the stored contract is untouched');
+    assert.strictEqual(contract.alarm.system.panelModel, '');
+  });
+  const filled = contractDocuments.withCompletionDefaults(sampleContract({ alarm: { ...sampleContract().alarm, callList: [] } }), SETTING);
+  assert.strictEqual(filled.alarm.callList.length, 2);
+});
+t('renderProofOfMonitoring: only for a current, monitored contract with an account and a start date; never stored; logged', async () => {
+  const live = () => sampleContract({ monitoringStartedAt: DAY('2026-12-13'), isCurrent: true });
+  const rec = makeRec();
+  await withDeps(contractDocuments, renderDeps(rec, { contract: live() }), async () => {
+    const pdf = await contractDocuments.renderProofOfMonitoring('c1', { actor: 'user', actorName: 'office.example' });
+    assert.strictEqual(pdf, PDF);
+    assert.strictEqual(rec.renders[0].key, 'proof_of_monitoring');
+    const args = rec.renders[0].args;
+    assert.strictEqual(args.codes, null);
+    assert.ok(Buffer.isBuffer(args.logo));
+    assert.deepStrictEqual(args.blocks.proof.rows, [
+      ['Account holder', 'Jordan and Sam Rivera'],
+      ['Property monitored', '12 Maple Lane, King City, ON L7B 0S6'],
+      ['Monitoring account', 'AK84501'],
+      ['Monitored since', 'December 13, 2026'],
+      ['Status today', 'Active: monitored 24 hours a day, 7 days a week'],
+      ['Monitoring centre', 'Apex Monitoring'],
+    ]);
+    noCodeValuesIn(args.blocks);
+    assert.deepStrictEqual(rec.events.map((e) => [e.type, e.actorName, e.meta]), [['document_generated', 'office.example', { kind: 'proof_of_monitoring', stored: false }]]);
+    assert.strictEqual(rec.docs.length, 0, 'never stored');
+    await contractDocuments.renderProofOfMonitoring('c1', { log: false });
+    assert.strictEqual(rec.events.length, 1);
+  });
+  // past due is still monitored, and the letter never says so
+  const late = live();
+  late.status = 'past_due';
+  const lateRec = makeRec();
+  await withDeps(contractDocuments, renderDeps(lateRec, { contract: late }), async () => {
+    await contractDocuments.renderProofOfMonitoring('c1');
+    assert.deepStrictEqual(lateRec.renders[0].args.blocks.proof.rows[4], ['Status today', 'Active: monitored 24 hours a day, 7 days a week']);
+  });
+  const refused = [
+    [{ status: 'canceled' }, /only available for an active, monitored contract/],
+    [{ status: 'awaiting_payment' }, /only available for an active, monitored contract/],
+    [{ isCurrent: false }, /only available for an active, monitored contract/],
+    [{ monitoringStartedAt: null }, /Mark monitoring live/],
+    [{ alarm: { ...sampleContract().alarm, accountNumber: '' } }, /Assign the monitoring account number/],
+  ];
+  for (const [patch, re] of refused) {
+    const r = makeRec();
+    await withDeps(contractDocuments, renderDeps(r, { contract: { ...live(), ...patch } }), async () => {
+      await assert.rejects(contractDocuments.renderProofOfMonitoring('c1'), (e) => e.code === 'invalid_state' && re.test(e.message), JSON.stringify(patch));
+      assert.strictEqual(r.renders.length + r.events.length, 0, 'nothing rendered or logged');
+    });
+  }
 });
 t('renderWelcomePacket passes codes:null; code sheet without codes or without an account number → invalid_state', async () => {
   const rec = makeRec();
@@ -464,7 +600,7 @@ t('templates module missing or incomplete → not_available (503), nothing logge
 t('storeGeneratedDocument upserts the singleton, points alarm.documents at it, one event; rejects non-PDFs', async () => {
   const rec = makeRec();
   await withDeps(contractDocuments, renderDeps(rec), async () => {
-    const doc = await contractDocuments.storeGeneratedDocument('c1', 'welcome_packet', PDF, { actor: 'user', actorName: 'mariyam' });
+    const doc = await contractDocuments.storeGeneratedDocument('c1', 'welcome_packet', PDF, { actor: 'user', actorName: 'staff.example' });
     assert.strictEqual(doc._id, 'doc-welcome_packet');
     assert.deepStrictEqual(rec.docs[0].filter, { contract: 'c1', envelopeId: '', kind: 'welcome_packet', singleton: true });
     const set = rec.docs[0].update.$set;
@@ -472,7 +608,7 @@ t('storeGeneratedDocument upserts the singleton, points alarm.documents at it, o
     assert.strictEqual(set.filename, 'GA-2026-00042-welcome-packet.pdf');
     assert.strictEqual(set.sha256, crypto.createHash('sha256').update(PDF).digest('hex'));
     assert.strictEqual(set.size, PDF.length);
-    assert.strictEqual(set.uploadedBy, 'mariyam');
+    assert.strictEqual(set.uploadedBy, 'staff.example');
     const ptr = rec.updates.find((u) => u.update.$set && u.update.$set['alarm.documents.welcomePacket']);
     assert.strictEqual(ptr.update.$set['alarm.documents.welcomePacket'], 'doc-welcome_packet');
     assert.ok(ptr.update.$set['alarm.documents.welcomePacketGeneratedAt'] instanceof Date);
@@ -488,13 +624,23 @@ t('storeGeneratedDocument upserts the singleton, points alarm.documents at it, o
 t('generateDocument store:true → exactly one document_generated (stored:true); store:false → preview event only', async () => {
   const rec = makeRec();
   await withDeps(contractDocuments, renderDeps(rec), async () => {
-    const r = await contractDocuments.generateDocument('c1', 'code_sheet', { actor: 'user', store: true });
+    const r = await contractDocuments.generateDocument('c1', 'welcome_packet', { actor: 'user', store: true });
     assert.strictEqual(r.buffer, PDF);
-    assert.strictEqual(r.document._id, 'doc-code_sheet');
+    assert.strictEqual(r.document._id, 'doc-welcome_packet');
     assert.deepStrictEqual(rec.events.map((e) => e.meta.stored), [true]);
-    const r2 = await contractDocuments.generateDocument('c1', 'code_sheet', { actor: 'user', store: false });
+    const r2 = await contractDocuments.generateDocument('c1', 'welcome_packet', { actor: 'user', store: false });
     assert.strictEqual(r2.document, null);
     assert.deepStrictEqual(rec.events.map((e) => e.meta.stored), [true, false]);
+  });
+});
+t('a code sheet is generated on demand and never stored, even when asked to store it (§4.6); each generation is still logged', async () => {
+  const rec = makeRec();
+  await withDeps(contractDocuments, renderDeps(rec), async () => {
+    const r = await contractDocuments.generateDocument('c1', 'code_sheet', { actor: 'user', store: true });
+    assert.strictEqual(r.buffer, PDF);
+    assert.strictEqual(r.document, null);
+    assert.strictEqual(rec.docs.length, 0, 'no ContractDocument written');
+    assert.deepStrictEqual(rec.events.map((e) => e.meta.stored), [false]);
   });
 });
 
@@ -503,7 +649,7 @@ const { secretBox } = require('../contracts/codes');
 t('a stored code sheet is a secretBox of the PDF: no PDF bytes in `data`, plaintext size + sha256, encrypted:true; the welcome packet stays plain', async () => {
   const rec = makeRec();
   await withDeps(contractDocuments, renderDeps(rec), async () => {
-    await contractDocuments.storeGeneratedDocument('c1', 'code_sheet', PDF, { actor: 'user', actorName: 'mariyam' });
+    await contractDocuments.storeGeneratedDocument('c1', 'code_sheet', PDF, { actor: 'user', actorName: 'staff.example' });
     const set = rec.docs[0].update.$set;
     assert.strictEqual(set.encrypted, true);
     assert.ok(Buffer.isBuffer(set.data));
@@ -636,7 +782,7 @@ t('attempts are bounded: at the cap nothing is sent and the caller learns why', 
     assert.deepStrictEqual(await contractDocuments.sendWelcomePacket('c1', {}), { ok: false, skipped: 'too_many_attempts', attempts: contractDocuments.MAX_WELCOME_PACKET_ATTEMPTS });
     assert.strictEqual(rec.emails.length, 0);
     // staff force-send still works and confirms
-    const r = await contractDocuments.sendWelcomePacket('c1', { actor: 'user', actorName: 'mariyam', force: true });
+    const r = await contractDocuments.sendWelcomePacket('c1', { actor: 'user', actorName: 'staff.example', force: true });
     assert.strictEqual(r.ok, true);
     assert.ok(contract.alarm.documents.welcomePacketSentAt instanceof Date);
   });
@@ -650,7 +796,7 @@ t('already sent → skipped already_sent and no email; force re-sends and refres
   await withDeps(contractDocuments, deps, async () => {
     assert.deepStrictEqual(await contractDocuments.sendWelcomePacket('c1', {}), { ok: false, skipped: 'already_sent' });
     assert.strictEqual(rec.emails.length, 0);
-    const r = await contractDocuments.sendWelcomePacket('c1', { actor: 'user', actorName: 'mariyam', force: true });
+    const r = await contractDocuments.sendWelcomePacket('c1', { actor: 'user', actorName: 'staff.example', force: true });
     assert.deepStrictEqual(r, { ok: true, messageId: 'm2' });
     assert.strictEqual(rec.emails.length, 1);
     assert.strictEqual(rec.emails[0].force, true);
@@ -894,7 +1040,17 @@ t('runOnce without Resend: no welcome email or packet pass at all (nothing claim
   mailer.isConfiguredFor = (m) => (m === 'monitoring' ? false : saved.isConfiguredFor(m));
   try {
     const s = await w.runOnce({ now: new Date('2026-12-14T15:00:00Z') });
-    assert.deepStrictEqual(s, { invited: 0, inviteFailed: 0, tailsRetried: 0, packetsSent: 0, packetsFailed: 0, failed: 0, emailSkipped: 'resend_not_configured' });
+    assert.deepStrictEqual(s, {
+      invited: 0,
+      inviteFailed: 0,
+      tailsRetried: 0,
+      packetsSent: 0,
+      packetsFailed: 0,
+      copiesSent: 0,
+      copyAlerts: 0,
+      failed: 0,
+      emailSkipped: 'resend_not_configured',
+    });
     assert.strictEqual(calls.length, 0);
     assert.strictEqual(queries.length, 1, 'only the paper-tail query (step 2)');
     assert.deepStrictEqual(queries[0]['envelope.completionDoneAt'], null);
@@ -910,15 +1066,28 @@ t('runOnce without Resend: no welcome email or packet pass at all (nothing claim
 // ===========================================================================
 group('onContractCompleted (completion tail)');
 
+// The completion tail's model stub: findById + the setup-status write.
+const tailModel = (contract, writes = []) => ({
+  findById: () => q(contract),
+  updateOne: async (filter, update) => {
+    writes.push({ filter, update });
+    return { matchedCount: 1, modifiedCount: 1 };
+  },
+});
 t('runs assign → defaults → codes (version 0) in order, never throws, reports what it did', async () => {
   const calls = [];
+  const writes = [];
   const contract = sampleContract({ alarm: { ...sampleContract().alarm, codesVersion: 0 } });
   await withDeps(
     contractDocuments,
     {
       dbReady: () => true,
       getSetting: async () => SETTING,
-      AlarmContract: () => ({ findById: () => q(contract) }),
+      AlarmContract: () => tailModel(contract, writes),
+      excludeSetFor: (c) => {
+        calls.push(['exclude', String(c._id)]);
+        return new Set(['0100', '12']);
+      },
       alarmAccount: () => ({
         assignAccountNumber: async (id, o) => {
           calls.push(['assign', id, o.actor]);
@@ -931,7 +1100,7 @@ t('runs assign → defaults → codes (version 0) in order, never throws, report
       }),
       codes: () => ({
         generateCodes: (a) => {
-          calls.push(['generate', a.purchasers.length, a.users.length]);
+          calls.push(['generate', a.purchasers.length, a.users.length, [...a.exclude].join(',')]);
           return CODES;
         },
         saveCodes: async (id, c, o) => {
@@ -942,13 +1111,47 @@ t('runs assign → defaults → codes (version 0) in order, never throws, report
     },
     async () => {
       const r = await contractDocuments.onContractCompleted('c1', { actor: 'docusign', actorName: '' });
-      assert.deepStrictEqual(r, { ok: true, accountNumber: 'AK84501', filled: ['alarm.users'], codesGenerated: true });
+      assert.deepStrictEqual(r, { ok: true, accountNumber: 'AK84501', filled: ['alarm.users'], codesGenerated: true, setupStarted: true });
       assert.deepStrictEqual(calls, [
         ['assign', 'c1', 'docusign'],
         ['defaults', 'c1', true],
-        ['generate', 2, 2],
+        ['exclude', String(contract._id)],
+        ['generate', 2, 2, '0100,12'],
         ['save', 'c1', true, 'docusign'],
       ]);
+      // §4.1: setup starts as not_started, only when no status was set yet
+      // (a restart's copied setup or needs_confirmation is never moved back).
+      assert.deepStrictEqual(writes, [
+        { filter: { _id: 'c1', 'alarm.setup.status': { $in: ['', null] } }, update: { $set: { 'alarm.setup.status': 'not_started' } } },
+      ]);
+    }
+  );
+});
+t("codesMode 'homeowner' (snapshot of Settings at send): no codes are generated, the homeowner chooses them in the portal", async () => {
+  const calls = [];
+  const contract = sampleContract({ alarm: { ...sampleContract().alarm, codesVersion: 0, codesMode: 'homeowner' } });
+  await withDeps(
+    contractDocuments,
+    {
+      dbReady: () => true,
+      getSetting: async () => SETTING,
+      AlarmContract: () => tailModel(contract),
+      alarmAccount: () => ({
+        assignAccountNumber: async () => ({ accountNumber: 'AK84501' }),
+        ensureAlarmDefaults: async () => ({ filled: [] }),
+      }),
+      codes: () => ({
+        generateCodes: () => calls.push('generate'),
+        saveCodes: async () => calls.push('save'),
+      }),
+    },
+    async () => {
+      const r = await contractDocuments.onContractCompleted('c1', { actor: 'docusign' });
+      assert.strictEqual(r.ok, true);
+      assert.strictEqual(r.codesGenerated, false);
+      assert.strictEqual(r.codesSkipped, 'homeowner');
+      assert.strictEqual(r.setupStarted, true);
+      assert.deepStrictEqual(calls, []);
     }
   );
 });
@@ -963,7 +1166,7 @@ t('existing codes are kept; a failing step is warned about and reported, the oth
       {
         dbReady: () => true,
         getSetting: async () => SETTING,
-        AlarmContract: () => ({ findById: () => q(sampleContract()) }), // codesVersion 1
+        AlarmContract: () => tailModel(sampleContract()), // codesVersion 1
         alarmAccount: () => ({
           assignAccountNumber: async () => {
             throw new Error('counter broken');
@@ -986,7 +1189,7 @@ t('existing codes are kept; a failing step is warned about and reported, the oth
       },
       async () => {
         const r = await contractDocuments.onContractCompleted('c1', {});
-        assert.deepStrictEqual(r, { ok: false, accountNumber: '', filled: [], codesGenerated: false });
+        assert.deepStrictEqual(r, { ok: false, accountNumber: '', filled: [], codesGenerated: false, setupStarted: true });
         assert.deepStrictEqual(calls, ['defaults']);
         assert.ok(warnings.some((w) => /counter broken/.test(w)));
       }
@@ -1021,7 +1224,7 @@ t('full body → dotted $set, change list; status → installed stamps today whe
     {
       system: { panelModel: ' Qolsys IQ Panel 4 ', keypads: '1 IQ Remote', sensors: '30 sensors', connection: 'Wi-Fi and cellular', appName: 'Alarm.com app', notes: 'Line 1\nLine 2' },
       users: [{ name: 'Jordan Rivera', type: 'main', purchaserIndex: 0 }, { name: 'Sam Rivera' }],
-      callList: [{ name: 'Pat Rivera', relationship: 'Parent', phone: '555-0199' }],
+      callList: [{ name: 'Pat Rivera', relationship: 'Parent', phone: '416-555-0199' }],
       installationStatus: 'installed',
       installedBy: 'Taylor Tech',
       installNotes: 'Garage keypad',
@@ -1041,7 +1244,7 @@ t('full body → dotted $set, change list; status → installed stamps today whe
       { name: 'Jordan Rivera', type: 'main', purchaserIndex: 0 },
       { name: 'Sam Rivera', type: 'user', purchaserIndex: null },
     ],
-    'alarm.callList': [{ name: 'Pat Rivera', relationship: 'Parent', phone: '555-0199' }],
+    'alarm.callList': [{ name: 'Pat Rivera', relationship: 'Parent', phone: '416-555-0199', email: '', hasKeys: false }],
     'alarm.installationStatus': 'installed',
     'alarm.installedOn': DAY('2026-12-14'),
     'alarm.installedBy': 'Taylor Tech',
@@ -1075,6 +1278,29 @@ t('only the keys present are touched; an explicit installedOn wins; empty lists 
   assert.deepStrictEqual(clean(null).set, {});
   assert.deepStrictEqual(clean([1, 2]).set, {});
   assert.deepStrictEqual(clean({ installedOn: '' }).set, { 'alarm.installedOn': null });
+});
+t('call list: the setup rules (§4.2), email / hasKeys kept from the stored contact, a submitted setup pends a sync', () => {
+  const stored = { alarm: { callList: [{ name: 'Pat Rivera', relationship: 'Parent', phone: '416-555-0199', email: 'pat@example.com', hasKeys: true }] } };
+  // An older screen sends name / relationship / phone only: nothing is lost.
+  const kept = clean({ callList: [{ name: ' pat rivera ', relationship: 'Parent', phone: '416-555-0199' }, { name: 'Jane Example', phone: '+1 416 555 0100' }] }, stored);
+  assert.deepStrictEqual(kept.set, {
+    'alarm.callList': [
+      { name: 'pat rivera', relationship: 'Parent', phone: '416-555-0199', email: 'pat@example.com', hasKeys: true },
+      { name: 'Jane Example', relationship: '', phone: '+1 416 555 0100', email: '', hasKeys: false },
+    ],
+  });
+  // Sent explicitly, they win (emails are stored lower-case).
+  const explicit = clean({ callList: [{ name: 'Pat Rivera', phone: '4165550199', email: 'Pat@Example.com', hasKeys: false }] }, stored);
+  assert.deepStrictEqual(explicit.set['alarm.callList'], [{ name: 'Pat Rivera', relationship: '', phone: '4165550199', email: 'pat@example.com', hasKeys: false }]);
+  const submitted = clean({ callList: [{ name: 'Pat Rivera', phone: '416-555-0199' }] }, { alarm: { ...stored.alarm, setup: { status: 'submitted' } } });
+  assert.strictEqual(submitted.set['alarm.setup.pendingSync'], true);
+  assert.strictEqual(clean({ callList: [] }, { alarm: { setup: { status: 'in_progress' } } }).set['alarm.setup.pendingSync'], undefined);
+  // After the retention purge (§4.7) the list can only stay empty.
+  const purged = { alarm: { setup: { purgedAt: new Date('2026-12-01T00:00:00Z') } } };
+  assert.throws(() => clean({ callList: [{ name: 'Pat Rivera', phone: '416-555-0199' }] }, purged), (e) => e.code === 'validation_failed' && e.field === 'callList');
+  assert.deepStrictEqual(clean({ callList: [] }, purged).set, { 'alarm.callList': [] });
+  // The setup screens' messages, numbered by row.
+  assert.throws(() => clean({ callList: [{ name: 'A', phone: '555-0199' }] }), (e) => e.field === 'callList.0.phone' && e.message === 'Call list entry 1: Enter a 10-digit phone number');
 });
 t('rejects bad shapes with the offending field', () => {
   const cases = [
@@ -1112,6 +1338,12 @@ t('rejects bad shapes with the offending field', () => {
     [{ callList: [{ name: 'A', phone: '' }] }, 'callList.0.phone'],
     [{ callList: [{ name: 'A', phone: '1'.repeat(41) }] }, 'callList.0.phone'],
     [{ callList: [{ name: 'A', phone: '1', relationship: 'r'.repeat(81) }] }, 'callList.0.relationship'],
+    [{ callList: [{ name: 'A', phone: '416-555-0199', relationship: 'r'.repeat(41) }] }, 'callList.0.relationship'],
+    [{ callList: [{ name: 'A', phone: '555-0199' }] }, 'callList.0.phone'],
+    [{ callList: [{ name: 'A', phone: '416-555-0199', email: 'not-an-email' }] }, 'callList.0.email'],
+    [{ callList: [{ name: 'A', phone: '416-555-0199', email: 5 }] }, 'callList.0.email'],
+    [{ callList: [{ name: 'A', phone: '416-555-0199', hasKeys: 'yes' }] }, 'callList.0.hasKeys'],
+    [{ callList: [['A', '416-555-0199']] }, 'callList.0'],
     [{ installationStatus: 'done' }, 'installationStatus'],
     [{ installedOn: '2026-02-31' }, 'installedOn'],
     [{ installedOn: 'yesterday' }, 'installedOn'],

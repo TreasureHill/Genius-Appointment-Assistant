@@ -171,5 +171,29 @@ t('isMissed: attempted open with money owing, or uncollectible', () => {
   assert.strictEqual(billing.isMissed({ status: 'uncollectible', amountRemainingCents: 0 }), false);
   assert.strictEqual(billing.isMissed({ status: 'paid', attempted: true, amountRemainingCents: 0 }), false);
 });
+t('the events to tick on the Stripe endpoint: refunds and payment_action_required included (clients-portal-design §3.1, §6.3); any other type is ignored before Stripe is called', async () => {
+  // Settings shows this list (stripe.webhookEvents); the Stripe endpoint must send every one.
+  assert.deepStrictEqual([...billing.HANDLED_EVENTS].sort(), [
+    'charge.refunded',
+    'checkout.session.completed',
+    'checkout.session.expired',
+    'customer.subscription.created',
+    'customer.subscription.deleted',
+    'customer.subscription.paused',
+    'customer.subscription.resumed',
+    'customer.subscription.updated',
+    'invoice.finalized',
+    'invoice.marked_uncollectible',
+    'invoice.paid',
+    'invoice.payment_action_required',
+    'invoice.payment_failed',
+    'invoice.voided',
+    'refund.failed',
+    'refund.updated',
+  ]);
+  for (const type of ['refund.created', 'charge.succeeded', 'customer.created', undefined]) {
+    assert.deepStrictEqual(await billing.applyStripeEvent({ type, data: { object: { id: 're_example' } } }), { ignored: 'unhandled_type' }, String(type));
+  }
+});
 
 module.exports = done();

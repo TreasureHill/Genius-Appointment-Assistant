@@ -297,7 +297,7 @@ t('runOnce does nothing without Resend, even with SMTP configured (no fallback, 
   const { runOnce } = require('../../workers/paymentReminderWorker');
   const saved = { smtp: { ...env.smtp }, resend: { ...env.resend } };
   try {
-    Object.assign(env.smtp, { host: 'smtp.treasurehill.test', from: 'mariyama@treasurehill.test', configured: true });
+    Object.assign(env.smtp, { host: 'smtp.example.test', from: 'reminders@example.test', configured: true });
     Object.assign(env.resend, { apiKey: '', from: '', configured: false });
     assert.deepStrictEqual(await runOnce({ now: new Date('2026-12-15T15:00:00Z') }), { skipped: 'resend_not_configured' });
   } finally {
@@ -402,7 +402,7 @@ t('runOnce: the worker gate is the monitoring email hours; the appointment windo
       queries.push(q);
       return { limit: () => ({ lean: async () => [] }) };
     };
-    const idle = { reminders: 0, cardNotices: 0, failedNotices: 0, nudges: 0, failed: 0 };
+    const idle = { reminders: 0, cardNotices: 0, failedNotices: 0, nudges: 0, setupReminders: 0, cancelAlerts: 0, failed: 0 };
     for (const sendWindows of [narrow, wide]) {
       doc.schedule.sendWindows = sendWindows;
       queries.length = 0;
@@ -645,6 +645,340 @@ t('afterBillingWrite fires the hook once, after the activated milestone, without
     LotEvent.create = saved.leCreate;
     billing._hooks.onActivated = saved.hook;
   }
+});
+
+
+group('worker: setup reminders (docs/clients-portal-design.md §4.5)');
+const worker = require('../../workers/paymentReminderWorker');
+const FEATURE_AT = D('2026-05-01T12:00:00Z');
+const setupContract = (over = {}) => ({
+  _id: '64b000000000000000000021',
+  number: 'GA-2026-00021',
+  status: 'active',
+  isCurrent: true,
+  signedAt: D('2026-06-01T15:00:00Z'),
+  billing: { firstPaidAt: D('2026-06-03T15:00:00Z'), startedAt: D('2026-06-03T14:59:00Z') },
+  ...over,
+  alarm: { setup: { status: 'not_started', reminderCount: 0, lastReminderAt: null, ...((over.alarm && over.alarm.setup) || {}) } },
+});
+t('the worker and the setup routes agree on which setup statuses get reminders', () => {
+  const contractSetup = require('../../routes/contractSetup');
+  assert.deepStrictEqual([...worker.SETUP_REMINDER_SETUP_STATUSES], [...contractSetup.setup.REMINDER_STATUSES]);
+  assert.deepStrictEqual([...worker.SETUP_REMINDER_DAYS], [2, 5]);
+  assert.deepStrictEqual([...worker.SETUP_REMINDER_CONTRACT_STATUSES], ['active', 'past_due', 'unpaid']);
+});
+t('setupReminderAnchor: activation (first payment, else the subscription start), or the signature when the payment came first', () => {
+  assert.strictEqual(worker.setupReminderAnchor(setupContract()).toISOString(), '2026-06-03T15:00:00.000Z');
+  const noPayment = setupContract({ billing: { firstPaidAt: null, startedAt: D('2026-06-04T10:00:00Z') } });
+  assert.strictEqual(worker.setupReminderAnchor(noPayment).toISOString(), '2026-06-04T10:00:00.000Z', 'subscription start');
+  const paidFirst = setupContract({ billing: { firstPaidAt: D('2026-05-20T15:00:00Z') } });
+  assert.strictEqual(worker.setupReminderAnchor(paidFirst).toISOString(), '2026-06-01T15:00:00.000Z', 'paid before signing: the signature');
+  assert.strictEqual(worker.setupReminderAnchor(setupContract({ billing: {} })).toISOString(), '2026-06-01T15:00:00.000Z');
+  assert.strictEqual(worker.setupReminderAnchor({ billing: {}, signedAt: null }), null);
+  assert.strictEqual(worker.setupReminderAnchor(null), null);
+});
+t('setupReminderDue: 2 and 5 days after activation, at most two, never too close together', () => {
+  const due = (c, iso, extra = {}) => worker.setupReminderDue(c, { now: D(iso), featureStartedAt: FEATURE_AT, ...extra });
+  const c = setupContract();
+  assert.strictEqual(due(c, '2026-06-05T14:59:00Z'), 0, 'not two days yet');
+  assert.strictEqual(due(c, '2026-06-05T15:00:00Z'), 1);
+  const once = setupContract({ alarm: { setup: { reminderCount: 1, lastReminderAt: D('2026-06-05T15:23:00Z') } } });
+  assert.strictEqual(due(once, '2026-06-08T14:59:00Z'), 0, 'the second waits for day 5');
+  assert.strictEqual(due(once, '2026-06-08T15:00:00Z'), 2);
+  const twice = setupContract({ alarm: { setup: { reminderCount: 2, lastReminderAt: D('2026-06-08T15:23:00Z') } } });
+  assert.strictEqual(due(twice, '2026-07-01T15:00:00Z'), 0, 'max 2');
+  // Eligible late (an old activation): the first goes now, the second only
+  // after the gap, never on the next hourly run.
+  const late = setupContract({ alarm: { setup: { reminderCount: 1, lastReminderAt: D('2026-06-20T14:23:00Z') } } });
+  assert.strictEqual(due(late, '2026-06-20T15:23:00Z'), 0);
+  assert.strictEqual(due(late, '2026-06-22T14:23:00Z'), 2);
+  // A reminder staff sent from the contract page counts for the gap.
+  const staffSent = setupContract({ alarm: { setup: { reminderCount: 0, lastReminderAt: D('2026-06-04T16:00:00Z') } } });
+  assert.strictEqual(due(staffSent, '2026-06-05T15:00:00Z'), 0);
+  assert.strictEqual(due(staffSent, '2026-06-06T16:00:00Z'), 1);
+  // Payment before signing: counted from the signature.
+  const paidFirst = setupContract({ billing: { firstPaidAt: D('2026-05-20T15:00:00Z') } });
+  assert.strictEqual(due(paidFirst, '2026-06-03T14:59:00Z'), 0);
+  assert.strictEqual(due(paidFirst, '2026-06-03T15:00:00Z'), 1);
+});
+t('setupReminderDue: only explicit open statuses, signed after setup went live, paid and running, current, not purged', () => {
+  const now = D('2026-06-10T15:00:00Z');
+  const due = (c, featureStartedAt = FEATURE_AT) => worker.setupReminderDue(c, { now, featureStartedAt });
+  for (const status of ['not_started', 'in_progress', 'needs_confirmation']) {
+    assert.strictEqual(due(setupContract({ alarm: { setup: { status } } })), 1, status);
+  }
+  for (const status of ['', 'legacy', 'submitted', undefined]) {
+    assert.strictEqual(due(setupContract({ alarm: { setup: { status } } })), 0, `setup ${status}`);
+  }
+  for (const status of ['active', 'past_due', 'unpaid']) assert.strictEqual(due(setupContract({ status })), 1, status);
+  for (const status of ['awaiting_payment', 'sent', 'draft', 'canceled', 'voided', 'declined']) {
+    assert.strictEqual(due(setupContract({ status })), 0, `no setup reminder while ${status}`);
+  }
+  assert.strictEqual(due(setupContract({ isCurrent: false })), 0, 'replaced');
+  assert.strictEqual(due(setupContract({ alarm: { setup: { purgedAt: D('2026-06-09T00:00:00Z') } } })), 0, 'purged');
+  assert.strictEqual(due(setupContract(), null), 0, 'setup never went live: no reminders at all');
+  assert.strictEqual(due(setupContract(), D('2026-06-02T00:00:00Z')), 0, 'signed before setup went live (legacy)');
+  assert.strictEqual(due(setupContract({ signedAt: null })), 0, 'no signature date');
+  assert.strictEqual(due(setupContract(), '2026-06-01T15:00:00.000Z'), 1, 'signed exactly when it went live');
+});
+t('sendSetupReminder: maps the per-account results onto the claim outcome', async () => {
+  const calls = [];
+  const fake = (r) => ({
+    sendSetupReminders: async (c, o) => {
+      calls.push({ id: c._id, ...o });
+      return r;
+    },
+  });
+  const c = setupContract();
+  assert.deepStrictEqual(
+    await worker.sendSetupReminder(c, 2, { setup: fake({ sent: 1, results: [{ email: 'jane@example.com', ok: true }, { email: 'kim@example.com', ok: false, error: 'x' }] }) }),
+    { ok: true, sent: 1 }
+  );
+  assert.deepStrictEqual(calls[0], { id: c._id, reminderNumber: 2, actor: 'reminder_worker' });
+  assert.deepStrictEqual(await worker.sendSetupReminder(c, 1, { setup: fake({ sent: 0, results: [] }) }), { ok: false, skipped: 'no_recipient' });
+  assert.deepStrictEqual(
+    await worker.sendSetupReminder(c, 1, { setup: fake({ sent: 0, results: [{ email: 'jane@example.com', ok: false, error: 'disabled', skipped: 'disabled' }] }) }),
+    { ok: false, skipped: 'disabled' }
+  );
+  assert.deepStrictEqual(
+    await worker.sendSetupReminder(c, 1, {
+      setup: fake({ sent: 0, results: [{ email: 'jane@example.com', ok: false, error: 'disabled', skipped: 'disabled' }, { email: 'kim@example.com', ok: false, error: 'provider down' }] }),
+    }),
+    { ok: false, error: 'provider down' },
+    'mixed: the real failure is reported and the slot is given back'
+  );
+  assert.deepStrictEqual(await worker.sendSetupReminder(c, 1, { setup: fake(null) }), { ok: false, skipped: 'no_recipient' });
+});
+
+// A stubbed database for runOnce: AlarmContract.find answers by pass (the
+// query's distinctive key), claims and reverts are recorded.
+function workerHarness({ setupContracts = [], cancelContracts = [], alarm = {}, lastAlerts = {} } = {}) {
+  const env = require('../../config/env');
+  const Setting = require('../../models/Setting');
+  const AlarmContract = require('../../models/AlarmContract');
+  const ContractEvent = require('../../models/ContractEvent');
+  const contractSetup = require('../../routes/contractSetup');
+  const eventLogger = require('../contracts/eventLogger');
+  const saved = {
+    resend: { ...env.resend },
+    getSingleton: Setting.getSingleton,
+    find: AlarmContract.find,
+    findOneAndUpdate: AlarmContract.findOneAndUpdate,
+    updateOne: AlarmContract.updateOne,
+    eventFindOne: ContractEvent.findOne,
+    sendSetupReminders: contractSetup.setup.sendSetupReminders,
+    sendAdminAlert: emailsMod.sendAdminAlert,
+    logContractEvent: eventLogger.logContractEvent,
+  };
+  const h = { queries: [], claims: [], reverts: [], reminders: [], alerts: [], events: [], eventQueries: [], reminderResult: () => ({ sent: 1, results: [{ email: 'jane@example.com', ok: true }] }), alertResult: () => ({ ok: true }) };
+  Object.assign(env.resend, { apiKey: 're_test_key', from: 'no-reply@apex.test', configured: true });
+  Setting.getSingleton = async () => ({ schedule: { timezone: TZ }, alarm: { sendWindows: monHours, paymentRemindersEnabled: false, sendFailedPaymentEmails: false, maxPaymentSetupNudges: 0, ...alarm } });
+  AlarmContract.find = (q) => {
+    h.queries.push(q);
+    const rows = q['alarm.setup.status'] ? setupContracts : q['cancelRequest.requestedAt'] ? cancelContracts : [];
+    return { limit: () => ({ lean: async () => rows }) };
+  };
+  AlarmContract.findOneAndUpdate = (filter, update) => {
+    h.claims.push({ filter, update });
+    const c = setupContracts.find((x) => x._id === filter._id);
+    const set = update.$set;
+    return {
+      lean: async () =>
+        c && { ...c, alarm: { ...c.alarm, setup: { ...c.alarm.setup, reminderCount: set['alarm.setup.reminderCount'], lastReminderAt: set['alarm.setup.lastReminderAt'] } } },
+    };
+  };
+  AlarmContract.updateOne = async (filter, update) => {
+    h.reverts.push({ filter, update });
+    return { modifiedCount: 1 };
+  };
+  ContractEvent.findOne = (filter) => {
+    h.eventQueries.push(filter);
+    const at = lastAlerts[filter.contract] || null;
+    return { sort: () => ({ select: () => ({ lean: async () => (at ? { createdAt: at } : null) }) }) };
+  };
+  contractSetup.setup.sendSetupReminders = async (c, o) => {
+    h.reminders.push({ id: c._id, reminderCount: c.alarm.setup.reminderCount, ...o });
+    return h.reminderResult(c);
+  };
+  emailsMod.sendAdminAlert = async (a) => {
+    h.alerts.push(a);
+    return h.alertResult(a);
+  };
+  eventLogger.logContractEvent = async (ev) => {
+    h.events.push(ev);
+    return ev;
+  };
+  h.restore = () => {
+    Object.assign(env.resend, saved.resend);
+    Setting.getSingleton = saved.getSingleton;
+    AlarmContract.find = saved.find;
+    AlarmContract.findOneAndUpdate = saved.findOneAndUpdate;
+    AlarmContract.updateOne = saved.updateOne;
+    ContractEvent.findOne = saved.eventFindOne;
+    contractSetup.setup.sendSetupReminders = saved.sendSetupReminders;
+    emailsMod.sendAdminAlert = saved.sendAdminAlert;
+    eventLogger.logContractEvent = saved.logContractEvent;
+  };
+  return h;
+}
+const quietly = async (fn) => {
+  const real = console.log;
+  console.log = () => {};
+  try {
+    return await fn();
+  } finally {
+    console.log = real;
+  }
+};
+
+t('runOnce: a due setup reminder is claimed on the counter and sent; a failed one gives the slot back; not-due ones are never claimed', async () => {
+  const now = D('2026-06-10T14:23:00Z'); // Wed 10:23 in Toronto, inside the monitoring hours
+  const due = setupContract();
+  const tooSoon = setupContract({ _id: '64b000000000000000000022', alarm: { setup: { reminderCount: 1, lastReminderAt: D('2026-06-09T14:23:00Z') } } });
+  const failing = setupContract({ _id: '64b000000000000000000023', alarm: { setup: { status: 'in_progress', reminderCount: 1, lastReminderAt: D('2026-06-05T15:23:00Z') } } });
+  const legacy = setupContract({ _id: '64b000000000000000000024', alarm: { setup: { status: 'legacy' } } });
+  const h = workerHarness({ setupContracts: [due, tooSoon, failing, legacy], alarm: { setupFeatureStartedAt: FEATURE_AT } });
+  h.reminderResult = (c) => (c._id === failing._id ? { sent: 0, results: [{ email: 'jane@example.com', ok: false, error: 'provider down' }] } : { sent: 1, results: [{ email: 'jane@example.com', ok: true }] });
+  let r;
+  try {
+    r = await quietly(() => worker.runOnce({ now }));
+  } finally {
+    h.restore();
+  }
+  assert.deepStrictEqual(r, { reminders: 0, cardNotices: 0, failedNotices: 0, nudges: 0, setupReminders: 1, cancelAlerts: 0, failed: 1, skipped: 'reminders_disabled' });
+  const q = h.queries.find((x) => x['alarm.setup.status']);
+  assert.deepStrictEqual(q, {
+    isCurrent: true,
+    status: { $in: ['active', 'past_due', 'unpaid'] },
+    'alarm.setup.status': { $in: ['not_started', 'in_progress', 'needs_confirmation'] },
+    'alarm.setup.reminderCount': { $not: { $gte: 2 } },
+    'alarm.setup.purgedAt': null,
+    signedAt: { $gte: FEATURE_AT, $lte: D('2026-06-08T14:23:00Z') },
+  });
+  assert.deepStrictEqual(h.claims.map((x) => x.filter._id), [due._id, failing._id], 'only due contracts are claimed');
+  assert.deepStrictEqual(h.claims[0].filter, {
+    _id: due._id,
+    status: { $in: ['active', 'past_due', 'unpaid'] },
+    'alarm.setup.status': { $in: ['not_started', 'in_progress', 'needs_confirmation'] },
+    'alarm.setup.reminderCount': { $in: [0, null] },
+    'alarm.setup.lastReminderAt': null,
+  });
+  assert.deepStrictEqual(h.claims[0].update, { $set: { 'alarm.setup.reminderCount': 1, 'alarm.setup.lastReminderAt': now } });
+  assert.strictEqual(h.claims[1].filter['alarm.setup.reminderCount'], 1);
+  assert.deepStrictEqual(h.claims[1].filter['alarm.setup.lastReminderAt'], D('2026-06-05T15:23:00Z'));
+  assert.deepStrictEqual(
+    h.reminders.map((x) => [x.id, x.reminderNumber, x.actor, x.reminderCount]),
+    [
+      [due._id, 1, 'reminder_worker', 1],
+      [failing._id, 2, 'reminder_worker', 2],
+    ],
+    'sent with the claimed state'
+  );
+  assert.deepStrictEqual(h.reverts, [
+    {
+      filter: { _id: failing._id, 'alarm.setup.reminderCount': 2, 'alarm.setup.lastReminderAt': now },
+      update: { $set: { 'alarm.setup.reminderCount': 1, 'alarm.setup.lastReminderAt': D('2026-06-05T15:23:00Z') } },
+    },
+  ]);
+});
+t('runOnce: no setup reminders while switched off or before setup went live (no query at all)', async () => {
+  for (const alarm of [{ setupRemindersEnabled: false, setupFeatureStartedAt: FEATURE_AT }, { setupFeatureStartedAt: null }, {}]) {
+    const h = workerHarness({ setupContracts: [setupContract()], alarm });
+    try {
+      await quietly(() => worker.runOnce({ now: D('2026-06-10T14:23:00Z') }));
+    } finally {
+      h.restore();
+    }
+    assert.ok(!h.queries.some((x) => x['alarm.setup.status']), JSON.stringify(alarm));
+    assert.strictEqual(h.reminders.length, 0);
+  }
+});
+
+group('worker: open cancellation requests (docs/clients-portal-design.md §3.5)');
+t('addBusinessDays: Monday to Friday in the schedule timezone, same wall-clock time; a weekend start counts from Monday 00:00', () => {
+  const add = (iso, n = 1, tz = TZ) => worker.addBusinessDays(D(iso), n, tz).toISOString();
+  assert.strictEqual(add('2026-06-08T14:00:00Z'), '2026-06-09T14:00:00.000Z', 'Mon 10:00 → Tue 10:00');
+  assert.strictEqual(add('2026-06-12T20:00:00Z'), '2026-06-15T20:00:00.000Z', 'Fri 16:00 → Mon 16:00');
+  assert.strictEqual(add('2026-06-13T14:00:00Z'), '2026-06-16T04:00:00.000Z', 'Sat → Tue 00:00 (all of Monday)');
+  assert.strictEqual(add('2026-06-14T23:00:00Z'), '2026-06-16T04:00:00.000Z', 'Sun 19:00 → Tue 00:00');
+  assert.strictEqual(add('2026-06-13T02:30:00Z'), '2026-06-16T02:30:00.000Z', 'Fri 22:30 in Toronto (already Saturday in UTC) → Mon 22:30');
+  assert.strictEqual(add('2026-06-11T14:00:00Z', 2), '2026-06-15T14:00:00.000Z', 'Thu + 2 → Mon');
+  assert.strictEqual(add('2026-06-08T14:00:42Z'), '2026-06-09T14:00:42.000Z', 'seconds kept');
+  assert.strictEqual(add('2026-10-30T14:00:00Z'), '2026-11-02T15:00:00.000Z', 'across the fall-back change: Fri 10:00 EDT → Mon 10:00 EST');
+  assert.strictEqual(add('2026-06-10T14:00:00Z', 0), '2026-06-10T14:00:00.000Z');
+  assert.strictEqual(add('2026-06-13T14:00:00Z', 0), '2026-06-15T04:00:00.000Z', 'zero from a Saturday: Monday 00:00');
+  assert.strictEqual(add('2026-06-12T20:00:00Z', 1, 'UTC'), '2026-06-15T20:00:00.000Z');
+  assert.strictEqual(worker.addBusinessDays(null, 1, TZ), null);
+  assert.strictEqual(worker.addBusinessDays('garbage', 1, TZ), null);
+});
+const cancelContract = (over = {}) => ({
+  _id: '64b000000000000000000031',
+  number: 'GA-2026-00031',
+  status: 'active',
+  isCurrent: true,
+  lot: 'l1',
+  project: 'p1',
+  ...over,
+  cancelRequest: { requestedAt: D('2026-06-08T14:00:00Z'), effectiveAt: D('2026-06-30T14:00:00Z'), effective: 'period_end', by: 'jane@example.com', handledAt: null, ...(over.cancelRequest || {}) },
+});
+t('cancelAlertDue: one business day after the request, then once a calendar day until staff handle it', () => {
+  const due = (c, iso, lastAlertAt = null) => worker.cancelAlertDue(c, { now: D(iso), tz: TZ, lastAlertAt });
+  const c = cancelContract();
+  assert.strictEqual(due(c, '2026-06-09T13:59:00Z'), false, 'not one business day yet');
+  assert.strictEqual(due(c, '2026-06-09T14:00:00Z'), true);
+  assert.strictEqual(due(c, '2026-06-09T20:23:00Z', D('2026-06-09T14:23:00Z')), false, 'already alerted today');
+  assert.strictEqual(due(c, '2026-06-10T12:23:00Z', D('2026-06-09T14:23:00Z')), true, 'the next day');
+  // "Today" is the Toronto calendar day.
+  assert.strictEqual(due(c, '2026-06-10T03:59:00Z', D('2026-06-09T14:23:00Z')), false, 'Tue 23:59 there');
+  assert.strictEqual(due(c, '2026-06-10T04:00:00Z', D('2026-06-09T14:23:00Z')), true, 'Wed 00:00 there');
+  const friday = cancelContract({ cancelRequest: { requestedAt: D('2026-06-12T20:00:00Z') } });
+  assert.strictEqual(due(friday, '2026-06-13T20:00:00Z'), false, 'no business day over the weekend');
+  assert.strictEqual(due(friday, '2026-06-15T19:59:00Z'), false);
+  assert.strictEqual(due(friday, '2026-06-15T20:00:00Z'), true);
+  assert.strictEqual(due(cancelContract({ cancelRequest: { handledAt: D('2026-06-09T10:00:00Z') } }), '2026-06-12T14:00:00Z'), false, 'handled');
+  assert.strictEqual(due(cancelContract({ isCurrent: false }), '2026-06-12T14:00:00Z'), false, 'replaced');
+  assert.strictEqual(due(cancelContract({ cancelRequest: { requestedAt: null } }), '2026-06-12T14:00:00Z'), false, 'no request');
+  assert.strictEqual(due({ number: 'x' }, '2026-06-12T14:00:00Z'), false);
+  // A cancelled contract whose request staff have not finished (the refund) still alerts.
+  assert.strictEqual(due(cancelContract({ status: 'canceled', cancelRequest: { effective: 'today' } }), '2026-06-12T14:00:00Z'), true);
+});
+t('runOnce: an open request gets a minimal admin alert and an alert event once a day; a failed send logs nothing and is tried again', async () => {
+  const now = D('2026-06-10T14:23:00Z'); // Wed 10:23 in Toronto
+  const open = cancelContract();
+  const alertedToday = cancelContract({ _id: '64b000000000000000000032', number: 'GA-2026-00032' });
+  const fresh = cancelContract({ _id: '64b000000000000000000033', number: 'GA-2026-00033', cancelRequest: { requestedAt: D('2026-06-09T20:00:00Z') } });
+  const failing = cancelContract({ _id: '64b000000000000000000034', number: 'GA-2026-00034', status: 'canceled', cancelRequest: { effective: 'today' } });
+  const h = workerHarness({ cancelContracts: [open, alertedToday, fresh, failing], lastAlerts: { [alertedToday._id]: D('2026-06-10T13:23:00Z') } });
+  h.alertResult = (a) => (a.contract._id === failing._id ? { ok: false, error: 'provider down' } : { ok: true, messageId: 'm1' });
+  let r;
+  try {
+    r = await quietly(() => worker.runOnce({ now }));
+  } finally {
+    h.restore();
+  }
+  assert.deepStrictEqual(r, { reminders: 0, cardNotices: 0, failedNotices: 0, nudges: 0, setupReminders: 0, cancelAlerts: 1, failed: 1, skipped: 'reminders_disabled' });
+  assert.deepStrictEqual(h.queries.find((x) => x['cancelRequest.requestedAt']), {
+    isCurrent: true,
+    'cancelRequest.requestedAt': { $ne: null, $lte: D('2026-06-09T14:23:00Z') },
+    'cancelRequest.handledAt': null,
+  });
+  assert.deepStrictEqual(h.eventQueries[0], { contract: open._id, type: 'alert', 'meta.kind': 'cancel_request_open', createdAt: { $gte: open.cancelRequest.requestedAt } });
+  assert.deepStrictEqual(h.alerts.map((a) => a.contract._id), [open._id, failing._id], 'not the one alerted today, not the one less than a business day old');
+  const a = h.alerts[0];
+  assert.strictEqual(a.alertKind, 'cancel_request_open');
+  assert.strictEqual(a.minimal, true, 'title and link only');
+  assert.strictEqual(a.title, "GA-2026-00031: the client's cancellation request of 2026-06-08 (effective at the end of the paid period) is still open. Finish it in the Cancel dialog.");
+  assert.ok(h.alerts[1].title.includes('(effective today)'));
+  assert.deepStrictEqual(h.events, [
+    {
+      contract: open,
+      type: 'alert',
+      actor: 'reminder_worker',
+      message: 'The cancellation request of 2026-06-08 is still open: staff alerted again',
+      meta: { kind: 'cancel_request_open', requestedAt: open.cancelRequest.requestedAt },
+    },
+  ]);
+  assert.strictEqual(h.claims.length, 0, 'no contract write for an alert');
 });
 
 module.exports = done();

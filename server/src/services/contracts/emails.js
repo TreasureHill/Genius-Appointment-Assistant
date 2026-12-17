@@ -1,24 +1,30 @@
 const env = require('../../config/env');
-const { splitRecipients } = require('../emailFormat');
+const { splitRecipients, htmlToText, decodeEntities } = require('../emailFormat');
 const { formatInTimezone, resolveScheduleTimezone, DEFAULT_TIMEZONE } = require('../sendWindow');
-const { PACKAGES, quote, isValidPackage, fmtCad } = require('./pricing');
-const { resolveBrand, textOn } = require('./templateDefaults');
+const { resolveBrand, textOn, linkColorFor, contrastRatio, mix, normalizeColor, BRAND_DEFAULTS } = require('./templateDefaults');
 
 // Alarm monitoring contract emails — our own emails (Stripe's receipts /
 // renewal reminders are switched off) so the toggles work.
 //
-// Owner: emails/portal-accounts track (v2: S2a templates track).
+// Owner: S3 (templates / emails / PDFs). Tests: contractEmails.test.js.
+// Design: docs/clients-portal-design.md §6.
 //
-// v2: every email is branded (Setting.alarm.brand, defaults = Apex
-// Surveillance: brandLayout = company-name header, contact line, "Regards,
-// <company>", footer "<company> · <phone> · <email> · <website>") and the
-// sender name is brand.emailFromName when set (mailer `fromName`; blank =
-// the name in RESEND_FROM, else the company name, never the Genius
-// Appointments sender name).
-// Rendering is template-first: when an enabled DocumentTemplate
-// `email_<kind>` exists it is rendered by templates.renderEmail; a missing,
-// disabled or broken template (template_invalid) falls back to the builder
-// below, with one console.warn per kind. Builders therefore stay complete.
+// Every email is the branded shell (brandLayout, §6.1: table-based 600 px,
+// hidden preheader, logo or company-name header, white card, contact line,
+// "Regards", footer with the legal name, address, phone, email, website and
+// the locked "You are receiving this email about …" line) around a body
+// rendered from a template: the stored DocumentTemplate `email_<kind>` when
+// one is enabled (templates.renderEmail), else the code default of the same
+// kind. The builders below render templateDefaults.DEFAULTS through
+// templates.renderEmailTemplate, so the stored defaults, the previews and
+// the fallback all print the same wording. A disabled, missing or broken
+// stored template (template_invalid) falls back to the default, with one
+// console.warn per kind. Each email has an HTML part and a text part (the
+// body rendered again in text mode, plus a plain footer). The sender name
+// is brand.emailFromName when set (mailer `fromName`; blank = the name in
+// RESEND_FROM, else the company name, never the Genius Appointments sender).
+// emailFormat.js is not changed: links are coloured here (brand.linkColor,
+// underlined), so mailer.prepareHtml leaves them alone.
 //
 // sendContractEmail is the ONLY way contract code sends mail:
 //  - calls mailer.sendEmail directly with module 'monitoring' — NEVER the
@@ -27,35 +33,43 @@ const { resolveBrand, textOn } = require('./templateDefaults');
 //    default deps.sendEmail forces the module, so a contract email can never
 //    leave through the Genius Appointments SMTP mailbox
 //  - default recipients: emailFormat.splitRecipients(signer emails) → To the
-//    primary purchaser, CC the co-buyers; BCC Setting.alarm.contractsCcEmail
-//    (except welcome / password_reset: they carry a personal one-time link,
-//    and a copy in a shared inbox would let its readers claim the account).
-//    `to` overrides (welcome / password_reset go to one person, no CC;
-//    admin_alert goes to adminAlertRecipient: contractsCcEmail || the
-//    Genius Appointments Setting.owner.email, shown in the alarm settings)
+//    primary purchaser, CC the co-buyers; BCC Setting.alarm.contractsCcEmail.
+//    PERSONAL_LINK_KINDS (a personal link, a signing link, the signed copy or
+//    a security notice) go to ONE address — `to`, else the first signer —
+//    with no CC and no BCC: a copy in a shared inbox would let its readers
+//    claim the account or sign for someone else. admin_alert goes to
+//    adminAlertRecipient (contractsCcEmail || the Genius Appointments
+//    Setting.owner.email, shown in the alarm settings)
 //  - checks the gates below unless force:true
+//  - agreement_copy needs the signed PDF in `attachments` (else skipped
+//    'no_attachment'): the email exists to deliver that copy (§7.5)
 //  - answers { ok:false, skipped:'resend_not_configured' } when Resend is not
 //    configured (mailer.isConfiguredFor('monitoring'): RESEND_API_KEY and
 //    RESEND_FROM), whatever SMTP_* holds: there is no SMTP fallback, and a
 //    blank RESEND_FROM never borrows SMTP_FROM. Nothing is logged then;
 //    callers map it to 503 not_configured with mailer.NOT_CONFIGURED.monitoring
-//  - writes a MessageLog row (type 'email', lot, project,
-//    sendGroup `contract:<id>:<kind>`, isReminder for upcoming_payment) and a
-//    ContractEvent (welcome→invite_sent, upcoming_payment→reminder_sent,
-//    receipt→invoice_emailed, card_expiring→card_expiry_notice,
-//    payment_nudge→nudge_sent, others→email_sent; failures→email_failed)
+//  - writes a MessageLog row (type 'email', lot, project, sendGroup
+//    `contract:<id>:<kind>`, isReminder for REMINDER_KINDS; the stored body
+//    has every one-time token redacted) and a ContractEvent
+//    (EVENT_TYPE_FOR_KIND, others → email_sent; failures → email_failed)
 //  - test:true (template editor "Send test"): the subject is prefixed
 //    "[Test]", no internal BCC, MessageLog sendGroup `…:<kind>:test` and not a
 //    reminder, a plain 'email_sent' event flagged meta.test (never the
-//    kind-specific event, so a test never looks like a real invite / receipt)
+//    kind-specific event, so a test never looks like a real invite / receipt).
+//    With `draft` ({subject, body}) the unsaved editor text is sent instead
+//    of the stored template
 //  - NEVER throws: returns { ok:false, error } instead
 //  - emails never contain a Stripe Checkout URL (they expire) — link to the
 //    portal (portalUrl('/pay?contract=<id>')), which opens a fresh session
+//  - emails never contain codes, the call list or setup values (§6.2): the
+//    email context has no such groups and validateTemplate refuses them
 //
 // Gates (force:true skips them — admin manual sends):
 //   upcoming_payment, card_expiring : alarm.paymentRemindersEnabled && contract.reminders.enabled
 //   receipt                         : alarm.autoSendInvoices && contract.invoiceEmails.enabled
-//   payment_failed                  : alarm.sendFailedPaymentEmails
+//   payment_failed, payment_action  : alarm.sendFailedPaymentEmails
+//   sign_reminder                   : alarm.signRemindersEnabled
+//   setup_reminder                  : alarm.setupRemindersEnabled
 //   everything else                 : always
 
 const EMAIL_KINDS = Object.freeze([
@@ -70,7 +84,24 @@ const EMAIL_KINDS = Object.freeze([
   'password_reset',
   'canceled',
   'admin_alert',
+  'sign_request',
+  'sign_reminder',
+  'agreement_copy',
+  'setup_reminder',
+  'setup_received',
+  'request_received',
+  'cancel_requested',
+  'monitoring_started',
+  'payment_action',
+  'security_notice',
 ]);
+
+const S = (v) => (v == null ? '' : String(v));
+
+// ---------------------------------------------------------------------------
+// Links (pure). One-time tokens always go in the URL fragment (#t=…): the
+// fragment never reaches a server log, a proxy or a Referer header.
+// ---------------------------------------------------------------------------
 
 /** `${appUrl}/portal${path}` (pure). */
 function portalUrl(path = '') {
@@ -78,13 +109,27 @@ function portalUrl(path = '') {
   return `${env.appUrl}/portal${p && !p.startsWith('/') ? '/' : ''}${p}`;
 }
 
+// A portal-relative path to continue to after the password is set
+// ("/setup?contract=…"). Anything else (another host, "//x", a scheme) is
+// dropped, so a link can never send the homeowner off the portal.
+function safeNext(next) {
+  const n = S(next).trim();
+  return /^\/(?!\/)[A-Za-z0-9/_\-.~?=&%]*$/.test(n) ? n : '';
+}
+
 /**
  * Personal one-time link (pure). Token goes in the fragment.
  * invite → /portal/set-password#t=…, reset → /portal/reset#t=…
+ * @param {string} rawToken
+ * @param {'invite'|'reset'} [purpose]
+ * @param {{next?: string}} [opts] next = portal path to open once the
+ *   password is set (e.g. '/setup?contract=<id>' for the setup reminder);
+ *   it is not secret, so it rides in the query
  */
-function setPasswordUrl(rawToken, purpose = 'invite') {
+function setPasswordUrl(rawToken, purpose = 'invite', { next } = {}) {
   const page = purpose === 'reset' ? 'reset' : 'set-password';
-  return `${portalUrl(`/${page}`)}#t=${encodeURIComponent(rawToken)}`;
+  const n = safeNext(next);
+  return `${portalUrl(`/${page}`)}${n ? `?next=${encodeURIComponent(n)}` : ''}#t=${encodeURIComponent(rawToken)}`;
 }
 
 /** Portal pay page for a contract (pure). Safe to put in any email. */
@@ -92,39 +137,19 @@ function payUrl(contractId) {
   return portalUrl(`/pay?contract=${encodeURIComponent(String(contractId))}`);
 }
 
-/**
- * Every builder: (ctx) → { subject, html, text? } — PURE (no DB / network).
- * ctx = { contract, setting, tz, data } where tz = resolveScheduleTimezone(setting)
- * and `data` is the per-kind payload below. Style: services/emailPresets.js
- * (plain paragraphs, inline styles, no images) inside brandLayout (company
- * header line, contact line, "Regards, <company>", brand footer); dates via
- * sendWindow.formatInTimezone(d, tz, {hour: undefined, minute: undefined, ...}).
- *
- * data per kind:
- *   welcome          { actionUrl, hasPassword, recipientName, payLinkUrl? }  // payLinkUrl = magic pay link → primary button
- *   pay_link         { payLinkUrl, recipientName? }  (the magic "set up your payment" link, §4.5)
- *   welcome_packet   { recipientName? }              (attachments = the welcome packet PDF)
- *   payment_nudge    { payUrl?, payLinkUrl? }        (default payUrl(contract._id))
- *   upcoming_payment { chargeDate?, unitCents?, taxCents?, totalCents?, last4? } (defaults from contract)
- *   receipt          { payment }                     (ContractPayment; includes HST # env.hst.registrationNumber)
- *   payment_failed   { payment, failureMessage?, nextAttemptAt? }
- *   card_expiring    { expMonth, expYear, chargeDate }
- *   password_reset   { actionUrl, recipientName?, purpose? }  // purpose 'invite' = 7-day link
- *   canceled         { atPeriodEnd, endsAt?, reason? }
- *   admin_alert      { title, lines: string[], alertKind }  // to staff
- */
+/** The signer's personal signing page (pure, §7.2): /portal/sign#t=<token>. */
+function signUrl(rawToken) {
+  return `${portalUrl('/sign')}#t=${encodeURIComponent(S(rawToken))}`;
+}
+
+/** The portal's contacts-and-codes page for a contract (pure, §4.3). */
+function setupUrl(contractId) {
+  return portalUrl(`/setup?contract=${encodeURIComponent(String(contractId))}`);
+}
 
 // ---------------------------------------------------------------------------
-// Shared building blocks. Inline styles only (mail clients drop <style>), no
-// images, left-aligned paragraphs like the Genius appointment email.
+// Shared formatting
 // ---------------------------------------------------------------------------
-
-const FONT = 'font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#000000;';
-const P = 'margin:0 0 14px;';
-const LINK = 'color:#0000EE;text-decoration:underline;';
-const MUTED = 'color:#555555;font-size:12px;';
-const TD = 'padding:4px 16px 4px 0;vertical-align:top;';
-const TD_NUM = 'padding:4px 0;text-align:right;vertical-align:top;white-space:nowrap;';
 
 function esc(s) {
   return String(s == null ? '' : s)
@@ -151,108 +176,6 @@ function fmtDate(d, tz) {
   });
 }
 
-// "Jane Doe", "Jane Doe and John Smith", "A, B and C" — names of everyone the
-// email is addressed to (the primary is on To, the rest CC'd).
-function joinNames(names) {
-  const list = names.filter(Boolean);
-  if (list.length <= 1) return list[0] || '';
-  return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
-}
-
-// Greets the people the email actually goes to: signers with an email (the
-// same list resolveRecipients uses), else anyone with an email.
-function purchaserNames(contract) {
-  const all = (contract && contract.purchasers) || [];
-  const withEmail = all.filter((p) => p && String(p.email || '').trim());
-  const signers = withEmail.filter((p) => p.signs !== false);
-  const seen = new Set();
-  const names = [];
-  for (const p of signers.length ? signers : withEmail) {
-    const n = String(p.name || '').trim();
-    if (!n || seen.has(n.toLowerCase())) continue;
-    seen.add(n.toLowerCase());
-    names.push(n);
-  }
-  return joinNames(names);
-}
-
-function greeting(name) {
-  const n = String(name || '').trim();
-  return `<p style="${P}">${n ? `Dear ${esc(n)},` : 'Hello,'}</p>`;
-}
-
-// A link styled as a button in the brand colour (text black or white by
-// contrast). Explicit text colour so emailFormat's styleLinks leaves it
-// alone; the URL is also printed underneath for clients that strip the
-// background. Also the {{{button url "Label"}}} helper of the templates.
-function buttonHtml(url, label, brand) {
-  const b = brand && brand.primaryColor ? brand : resolveBrand(null);
-  const u = esc(url);
-  return (
-    `<p style="margin:0 0 6px;"><a href="${u}" target="_blank" style="display:inline-block;background:${esc(b.primaryColor)};color:${textOn(b.primaryColor)};` +
-    `text-decoration:none;font-weight:bold;padding:10px 18px;border-radius:4px;">${esc(label)}</a></p>` +
-    `<p style="${P}${MUTED}">Or open this link: <a href="${u}" target="_blank" style="${LINK}">${u}</a></p>`
-  );
-}
-const button = buttonHtml;
-
-function link(url, label) {
-  return `<a href="${esc(url)}" target="_blank" style="${LINK}">${esc(label)}</a>`;
-}
-
-// rows: [[label, value, {bold}]]
-function amountTable(rows) {
-  const tr = rows
-    .filter(Boolean)
-    .map(([label, value, opts = {}]) => {
-      const b = opts.bold ? 'font-weight:bold;' : '';
-      return `<tr><td style="${TD}${b}">${esc(label)}</td><td style="${TD_NUM}${b}">${esc(value)}</td></tr>`;
-    })
-    .join('');
-  return `<table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 14px;${FONT}">${tr}</table>`;
-}
-
-function propertyLine(contract) {
-  const pr = (contract && contract.property) || {};
-  const bits = [];
-  if (pr.lotNumber) bits.push(`Lot ${pr.lotNumber}`);
-  if (pr.projectName) bits.push(pr.projectName);
-  const where = bits.join(', ');
-  return pr.address ? `${pr.address}${where ? ` (${where})` : ''}` : where;
-}
-
-function contactLine(brand) {
-  const parts = [];
-  if (brand.phone) parts.push(link(`tel:${brand.phoneDigits || String(brand.phone).replace(/[^\d+]/g, '')}`, brand.phone));
-  if (brand.email) parts.push(link(`mailto:${brand.email}`, brand.email));
-  return parts.length
-    ? `<p style="${P}">Questions? Reply to this email or contact us at ${parts.join(' or ')}.</p>`
-    : `<p style="${P}">Questions? Simply reply to this email.</p>`;
-}
-
-/**
- * The brand layout around an email body (pure): company-name header line,
- * contact line, "Regards, <company>", footer "<company> · <phone> · <email> ·
- * <website>" (prefixed with the agreement number). minimal:true (internal
- * alerts) keeps only the wrapper and the footer.
- * @param {string} bodyHtml
- * @param {{brand?: object, contract?: object, setting?: object, minimal?: boolean}} [a]
- */
-function brandLayout(bodyHtml, { brand, contract, setting, minimal = false } = {}) {
-  const b = brand && brand.companyName ? brand : resolveBrand(setting);
-  const ref = contract && contract.number ? `Agreement ${esc(contract.number)} · ` : '';
-  const footer = [b.companyName, b.phone, b.email, b.website].filter(Boolean).map(esc).join(' · ');
-  const header = `<p style="margin:0 0 18px;font-size:16px;font-weight:bold;color:#111111;">${esc(b.companyName)}</p>`;
-  if (minimal) return `<div style="${FONT}">\n${bodyHtml}\n<p style="margin:18px 0 0;${MUTED}">${ref}${footer}</p>\n</div>`;
-  return (
-    `<div style="${FONT}">\n${header}\n${bodyHtml}\n${contactLine(b)}` +
-    `<p style="margin:0 0 4px;">Regards,</p><p style="${P}">${esc(b.companyName)}</p>` +
-    `<p style="margin:18px 0 0;${MUTED}">${ref}${footer}</p>\n</div>`
-  );
-}
-
-const layout = (body, { setting, contract, brand } = {}) => brandLayout(body, { brand: brand || resolveBrand(setting), contract, setting });
-
 // Tax name + rate for the amount tables: the contract's own snapshot (what
 // the homeowner agreed to), else Settings, else the configured pricing state
 // (pricing.getTax, the same source the package quotes use), else Ontario HST.
@@ -271,326 +194,438 @@ function taxInfo(contract, setting) {
   return { label: String(alarm.taxLabel || '').trim() || configured.taxLabel, rate };
 }
 
-// Unit / tax / total for the contract: the stored pricing snapshot wins (it is
-// what the homeowner agreed to), the code price list is the fallback.
-function contractAmounts(contract) {
-  const pr = (contract && contract.pricing) || {};
-  if (pr.totalCents != null && pr.unitCents != null) {
-    return { unitCents: pr.unitCents, taxCents: pr.taxCents, totalCents: pr.totalCents };
-  }
-  if (contract && isValidPackage(contract.package)) {
-    const q = quote(contract.package);
-    return { unitCents: q.unitCents, taxCents: q.taxCents, totalCents: q.totalCents };
-  }
-  return { unitCents: null, taxCents: null, totalCents: null };
-}
-
-function packageLabel(contract) {
-  return contract && PACKAGES[contract.package] ? PACKAGES[contract.package].label : 'Alarm monitoring';
-}
-
-function breakdownRows(label, a, tax = { label: 'HST', rate: '13%' }) {
-  return [
-    [label, fmtCad(a.unitCents)],
-    [`${tax.label} (${tax.rate})`, fmtCad(a.taxCents)],
-    ['Total per month', fmtCad(a.totalCents), { bold: true }],
-  ];
-}
-
-const contractId = (c) => String((c && c._id) || '');
-
 // ---------------------------------------------------------------------------
-// Builders (pure)
+// The shell (§6.1). Inline styles only (mail clients drop <style>), tables
+// for layout (Outlook), Arial/Helvetica set on every text element.
 // ---------------------------------------------------------------------------
 
-const ONE_TIME_LINK_NOTE = `<p style="${P}${MUTED}">This link is personal to you and can be used once. It expires in 7 days; after that, use "Forgot password" on the log-in page to get a new one.</p>`;
+const FONT_FAMILY = 'font-family:Arial,Helvetica,sans-serif;';
+const PAGE_BG = '#F3F4F6';
+const INK = '#1F2937';
+const MUTED = '#6B7280'; // 4.8:1 on white
+const FOOT = '#4B5563'; // 6.9:1 on the page grey (the footer is 12 px)
+const RULE = '#E5E7EB';
+const LOGO_HEIGHT = 48;
+const LOGO_MAX_WIDTH = 220;
+const PREHEADER_MAX = 140;
+
+const brandOf = (brand, setting) => (brand && brand.companyName ? brand : resolveBrand(setting));
+const colorOf = (b, field) => normalizeColor(b && b[field], BRAND_DEFAULTS[field]);
+const linkColorOf = (b) => normalizeColor(b && b.linkColor, '') || linkColorFor(b || {});
+
+// Only these schemes are ever linked; anything else is printed as text.
+function isSafeHref(url) {
+  return /^(https?:\/\/|mailto:|tel:)/i.test(S(url).trim());
+}
+
+// The company name on the header band: the primary colour when it reads
+// there (≥ 3:1, large bold text), else black or white.
+function headerNameColor(b) {
+  const dark = colorOf(b, 'darkColor');
+  const primary = colorOf(b, 'primaryColor');
+  return contrastRatio(primary, dark) >= 3 ? primary : textOn(dark);
+}
 
 /**
- * Signed: set up payment + create your password (or log in). Signed PDF
- * attached by the caller. With data.payLinkUrl (the magic pay link) the pay
- * button comes first and the password / log-in link second.
+ * A link styled as a button in the brand colour (text black or white by
+ * contrast), bulletproof (table cell + padded link), the URL repeated
+ * underneath for clients that strip the button. Also the
+ * {{{button url "Label"}}} helper of the templates — argument order url,
+ * label. Pure; escapes both arguments; only https / http / mailto / tel
+ * URLs become links.
+ * @param {string} url
+ * @param {string} label
+ * @param {object} [brand] resolved brand (resolveBrand)
+ * @param {{text?: boolean}} [opts] text: the simple form used for the text part
+ * @returns {string} HTML ('' without a URL)
  */
-function welcomeSignedEmail({ contract, setting, data = {} }) {
-  const brand = resolveBrand(setting);
-  const tax = taxInfo(contract, setting);
-  const label = packageLabel(contract);
-  const a = contractAmounts(contract);
-  const awaitingPayment = !contract.status || contract.status === 'awaiting_payment';
-  const where = propertyLine(contract);
-  const body = [
-    greeting(data.recipientName || purchaserNames(contract)),
-    `<p style="${P}">Thank you for signing your ${esc(brand.companyName)} alarm monitoring agreement${where ? ` for ${esc(where)}` : ''}. A copy of the signed agreement is attached to this email for your records.</p>`,
-    `<p style="margin:0 0 6px;"><strong>Your package: ${esc(label)}</strong></p>`,
-    a.totalCents != null ? amountTable(breakdownRows(`${label}, monthly`, a, tax)) : '',
-  ];
-  if (data.payLinkUrl) {
-    body.push(
-      `<p style="${P}">Set up your monthly payment now. It takes a minute and no password is needed.${
-        a.totalCents != null ? ` Your first payment of <strong>${esc(fmtCad(a.totalCents))}</strong> (including ${esc(tax.label)}) is charged when you complete it, then automatically on the same day each month.` : ''
-      }</p>`
-    );
-    body.push(button(data.payLinkUrl, 'Set up your monthly payment', brand));
-    if (data.hasPassword) {
-      body.push(`<p style="${P}">You can also log in to your homeowner account at any time to see your agreement, payments and receipts.</p>`);
-      body.push(button(data.actionUrl, 'Log in to your account', brand));
-    } else {
-      body.push(`<p style="${P}">Then create a password for your homeowner account, where you can see your agreement, payments and receipts.</p>`);
-      body.push(button(data.actionUrl, 'Create your password', brand));
-      body.push(ONE_TIME_LINK_NOTE);
-    }
+function buttonHtml(url, label, brand, { text = false } = {}) {
+  const u = S(url).trim();
+  if (!u) return '';
+  const name = S(label).trim() || 'Open';
+  const safe = isSafeHref(u);
+  if (text) return safe ? `<p><a href="${esc(u)}">${esc(name)}</a></p>` : `<p>${esc(name)}: ${esc(u)}</p>`;
+  if (!safe) return `<p style="margin:0 0 16px;">${esc(name)}: ${esc(u)}</p>`;
+  const b = brand && brand.primaryColor ? brand : resolveBrand(null);
+  const bg = esc(normalizeColor(b.primaryColor, BRAND_DEFAULTS.primaryColor));
+  const fg = textOn(bg);
+  const button =
+    `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 12px;border-collapse:separate;"><tr>` +
+    `<td align="center" bgcolor="${bg}" style="border-radius:6px;background:${bg};">` +
+    `<a href="${esc(u)}" target="_blank" style="display:inline-block;background:${bg};color:${fg};${FONT_FAMILY}font-size:16px;font-weight:bold;line-height:20px;` +
+    `text-decoration:none;padding:13px 28px;border-radius:6px;">${esc(name)}</a></td></tr></table>`;
+  const copy = /^https?:/i.test(u)
+    ? `<p style="margin:0 0 20px;${FONT_FAMILY}font-size:12px;line-height:1.5;color:${MUTED};word-break:break-all;">Or copy this link: ` +
+      `<a href="${esc(u)}" target="_blank" style="color:${linkColorOf(b)};text-decoration:underline;">${esc(u)}</a></p>`
+    : '';
+  return button + copy;
+}
+
+/**
+ * {{#callout title="…"}}…{{/callout}}: a tinted box with a brand-colour
+ * left border (pure). `inner` is already-rendered template HTML; the title
+ * is escaped.
+ */
+function calloutHtml(title, inner, brand, { text = false } = {}) {
+  const t = S(title).trim();
+  const body = S(inner).trim();
+  if (!t && !body) return '';
+  if (text) return `<p>${t ? `${esc(t)}<br>` : ''}${body}</p>`;
+  const b = brand && brand.primaryColor ? brand : resolveBrand(null);
+  const primary = normalizeColor(b.primaryColor, BRAND_DEFAULTS.primaryColor);
+  const tint = mix(primary, '#FFFFFF', 0.9);
+  return (
+    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:4px 0 20px;border-collapse:separate;"><tr>` +
+    `<td bgcolor="${tint}" style="background:${tint};border-left:4px solid ${primary};border-radius:4px;padding:14px 18px;${FONT_FAMILY}font-size:15px;line-height:1.6;color:${INK};">` +
+    (t ? `<p style="margin:0 0 4px;${FONT_FAMILY}font-weight:bold;color:#111827;">${esc(t)}</p>` : '') +
+    `${body}</td></tr></table>`
+  );
+}
+
+/** {{{fact "Label" value}}}: one label / value row of a facts table (pure; '' without a value). */
+function factHtml(label, value, { bold = false, text = false } = {}) {
+  const v = S(value).trim();
+  if (!v) return '';
+  const l = S(label).trim();
+  if (text) return `${l ? `${esc(l)}: ` : ''}${esc(v)}<br>`;
+  const weight = bold ? 'font-weight:bold;color:#111827;' : `color:${INK};`;
+  // The label never wraps; a value long enough to wrap reads left-aligned
+  // (a ragged right-aligned sentence is hard to read).
+  const align = v.length > 48 ? 'left' : 'right';
+  return (
+    `<tr><td style="padding:9px 16px 9px 0;border-bottom:1px solid ${RULE};${FONT_FAMILY}font-size:14px;line-height:1.4;color:${MUTED};vertical-align:top;white-space:nowrap;">${esc(l)}</td>` +
+    `<td align="${align}" style="padding:9px 0;border-bottom:1px solid ${RULE};${FONT_FAMILY}font-size:14px;line-height:1.4;${weight}text-align:${align};vertical-align:top;">${esc(v)}</td></tr>`
+  );
+}
+
+/** {{#facts}}…{{/facts}}: the table around fact rows (pure; '' when every row was empty). */
+function factsHtml(rows, { text = false } = {}) {
+  const inner = S(rows).trim();
+  if (!inner) return '';
+  if (text) return `<p>${inner}</p>`;
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:4px 0 20px;border-collapse:collapse;border-top:1px solid ${RULE};">${inner}</table>`;
+}
+
+/** {{{divider}}}: a thin rule (pure). */
+function dividerHtml({ text = false } = {}) {
+  if (text) return '<hr>';
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 20px;"><tr><td style="border-top:1px solid ${RULE};font-size:1px;line-height:1px;">&nbsp;</td></tr></table>`;
+}
+
+// The hidden inbox preview: the first real sentence of the body (not the
+// greeting, never a paragraph holding a one-time link), at most 140 chars.
+function preheaderFrom(bodyHtml) {
+  const re = /<p\b[^>]*>([\s\S]*?)<\/p>/gi;
+  let m;
+  while ((m = re.exec(S(bodyHtml)))) {
+    if (m[1].includes('#t=')) continue;
+    const t = decodeEntities(m[1].replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+    if (!t || /^(dear\b[^.]*,|hello,?|hi\b[^.]*,)$/i.test(t)) continue;
+    if (t.length <= PREHEADER_MAX) return t;
+    const cut = t.slice(0, PREHEADER_MAX - 1);
+    return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), 60)).replace(/[\s,;:.]+$/, '')}…`;
+  }
+  return '';
+}
+
+// Every <a> without its own colour gets the brand link colour, underlined
+// (emailFormat.styleLinks would otherwise paint it #0000EE).
+function colorLinks(html, color) {
+  return S(html).replace(/<a\b([^>]*)>/gi, (tag, attrs) => {
+    const style = attrs.match(/\bstyle\s*=\s*(["'])([\s\S]*?)\1/i);
+    if (style && /(^|;)\s*color\s*:/i.test(style[2])) return tag;
+    if (style) return tag.replace(style[0], `style=${style[1]}color:${color};text-decoration:underline;${style[2]}${style[1]}`);
+    return `<a${attrs} style="color:${color};text-decoration:underline;">`;
+  });
+}
+
+// Outlook does not inherit the font into paragraphs, list items and nested
+// table cells: set it on each one that has none.
+function addFonts(html) {
+  return S(html).replace(/<(p|li|td|th|h[1-3])\b([^>]*)>/gi, (tag, name, attrs) => {
+    const style = attrs.match(/\bstyle\s*=\s*(["'])([\s\S]*?)\1/i);
+    if (style && /font-family\s*:/i.test(style[2])) return tag;
+    if (style) return tag.replace(style[0], `style=${style[1]}${FONT_FAMILY}${style[2]}${style[1]}`);
+    return `<${name}${attrs} style="${FONT_FAMILY}">`;
+  });
+}
+
+// Phone numbers never break at their hyphens ("1-" / "844-…" on two lines).
+const NOWRAP = 'white-space:nowrap;';
+const keepWhole = (html, nowrap) => (nowrap ? `<span style="${NOWRAP}">${html}</span>` : html);
+
+function footLink(href, label, { nowrap = false } = {}) {
+  return isSafeHref(href)
+    ? `<a href="${esc(href)}" target="_blank" style="color:${FOOT};text-decoration:underline;${nowrap ? NOWRAP : ''}">${esc(label)}</a>`
+    : keepWhole(esc(label), nowrap);
+}
+
+const phoneHrefOf = (b) => S(b.phoneHref) || (S(b.phoneDigits) ? `tel:+${S(b.phoneDigits).replace(/\D/g, '')}` : '');
+const websiteHrefOf = (b) => S(b.websiteUrl) || (S(b.website) ? (/^https?:\/\//i.test(b.website) ? b.website : `https://${b.website}`) : '');
+// The §6.1 locked line; a legal name ending in a period ("Acme Alarms Inc.")
+// does not get a second one.
+const lockedLine = (b) => `You are receiving this email about your alarm monitoring agreement with ${(S(b.legalName) || S(b.companyName)).replace(/\.+$/, '')}.`;
+
+function contactHtml(b) {
+  const parts = [];
+  if (b.phone) parts.push(footLinkInk(phoneHrefOf(b), b.phone, b, { nowrap: true }));
+  if (b.email) parts.push(footLinkInk(`mailto:${b.email}`, b.email, b));
+  return parts.length ? `Questions? Reply to this email or contact us at ${parts.join(' or ')}.` : 'Questions? Simply reply to this email.';
+}
+function footLinkInk(href, label, b, { nowrap = false } = {}) {
+  return isSafeHref(href)
+    ? `<a href="${esc(href)}" target="_blank" style="color:${linkColorOf(b)};text-decoration:underline;${nowrap ? NOWRAP : ''}">${esc(label)}</a>`
+    : keepWhole(esc(label), nowrap);
+}
+function contactText(b) {
+  const parts = [b.phone, b.email].map(S).filter(Boolean);
+  return parts.length ? `Questions? Reply to this email or contact us at ${parts.join(' or ')}.` : 'Questions? Simply reply to this email.';
+}
+
+/**
+ * The brand shell around an email body (pure, §6.1). Homeowner emails get
+ * the contact line, "Regards, <company>" and the full footer (legal name,
+ * address, phone · email · website, the locked line, the agreement number);
+ * minimal:true (internal alerts) keeps the header and a staff footer only.
+ * @param {string} bodyHtml the rendered template body
+ * @param {{brand?: object, contract?: object, setting?: object, minimal?: boolean,
+ *   logo?: {url: string, width: number, height: number}|null, preheader?: string}} [a]
+ *   logo: from emailLogoFrom (PNG/JPEG on an https APP_URL), else the
+ *   company name is printed
+ * @returns {string} HTML starting with '<div'
+ */
+function brandLayout(bodyHtml, { brand, contract, setting, minimal = false, logo = null, preheader } = {}) {
+  const b = brandOf(brand, setting);
+  const company = S(b.companyName);
+  const legal = S(b.legalName) || company;
+  const dark = colorOf(b, 'darkColor');
+  const primary = colorOf(b, 'primaryColor');
+  const nameColor = headerNameColor(b);
+  const number = contract && contract.number ? S(contract.number) : '';
+  const pre = preheader != null ? S(preheader) : preheaderFrom(bodyHtml);
+
+  const brandMark =
+    // https only: mail clients block http images (emailLogoFrom checks too).
+    logo && logo.url && /^https:\/\//i.test(S(logo.url)) && isSafeHref(logo.url)
+      ? `<img src="${esc(logo.url)}" width="${Number(logo.width) || ''}" height="${Number(logo.height) || ''}" alt="${esc(company)}" ` +
+        `style="display:block;border:0;outline:none;text-decoration:none;width:${Number(logo.width)}px;height:${Number(logo.height)}px;max-width:100%;${FONT_FAMILY}font-size:20px;font-weight:bold;color:${nameColor};">`
+      : `<span style="${FONT_FAMILY}font-size:20px;line-height:28px;font-weight:bold;color:${nameColor};">${esc(company)}</span>`;
+
+  const closing = minimal
+    ? ''
+    : `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:12px 0 0;"><tr><td style="border-top:1px solid ${RULE};padding:20px 0 0;${FONT_FAMILY}font-size:14px;line-height:1.6;color:${FOOT};">` +
+      `<p style="margin:0 0 16px;">${contactHtml(b)}</p>` +
+      `<p style="margin:0;color:${INK};">Regards,<br><strong>${esc(company)}</strong></p></td></tr></table>`;
+
+  const footer = [];
+  if (minimal) {
+    footer.push(`<p style="margin:0 0 4px;">Internal alert from the ${esc(company)} alarm monitoring system.</p>`);
   } else {
-    if (data.hasPassword) {
-      body.push(`<p style="${P}">You already have a homeowner account. Log in with your email and password to see your agreement${awaitingPayment ? ' and set up your monthly payment' : ''}.</p>`);
-      body.push(button(data.actionUrl, awaitingPayment ? 'Log in and set up payment' : 'Log in to your account', brand));
-    } else {
-      body.push(`<p style="${P}">Next, create a password for your homeowner account. You will use it to see your agreement, payments and receipts.</p>`);
-      body.push(button(data.actionUrl, 'Create your password', brand));
-      body.push(ONE_TIME_LINK_NOTE);
-    }
-    if (awaitingPayment && a.totalCents != null) {
-      body.push(
-        `<p style="${P}">Once your password is set you will be taken to our secure payment page. Your first payment of <strong>${esc(fmtCad(a.totalCents))}</strong> (including ${esc(tax.label)}) is charged when you complete it, and then automatically on the same day each month.</p>`
-      );
+    footer.push(`<p style="margin:0 0 4px;font-weight:bold;">${esc(legal)}</p>`);
+    if (b.address) footer.push(`<p style="margin:0 0 4px;">${esc(b.address)}</p>`);
+    const contacts = [];
+    if (b.phone) contacts.push(footLink(phoneHrefOf(b), b.phone, { nowrap: true }));
+    if (b.email) contacts.push(footLink(`mailto:${b.email}`, b.email));
+    if (b.website) contacts.push(footLink(websiteHrefOf(b), b.website));
+    if (contacts.length) footer.push(`<p style="margin:0 0 4px;">${contacts.join(' · ')}</p>`);
+    footer.push(`<p style="margin:12px 0 4px;">${esc(lockedLine(b))}</p>`);
+  }
+  if (number) footer.push(`<p style="margin:0;">Agreement ${esc(number)}</p>`);
+
+  const card = addFonts(colorLinks(S(bodyHtml), linkColorOf(b)));
+  return (
+    `<div style="margin:0;padding:0;background:${PAGE_BG};">` +
+    (pre
+      ? `<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;color:${PAGE_BG};">${esc(pre)}</div>`
+      : '') +
+    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${PAGE_BG}" style="background:${PAGE_BG};"><tr><td align="center" style="padding:24px 12px;">` +
+    `<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;border-collapse:separate;">` +
+    `<tr><td bgcolor="${dark}" style="background:${dark};padding:20px 32px;border-radius:8px 8px 0 0;">${brandMark}</td></tr>` +
+    `<tr><td bgcolor="${primary}" style="background:${primary};height:4px;font-size:4px;line-height:4px;">&nbsp;</td></tr>` +
+    `<tr><td bgcolor="#FFFFFF" style="background:#FFFFFF;padding:32px 32px 28px;${FONT_FAMILY}font-size:15px;line-height:1.6;color:${INK};border-radius:0 0 8px 8px;">\n` +
+    `${card}\n${closing}</td></tr>` +
+    `<tr><td align="center" style="padding:20px 32px 8px;${FONT_FAMILY}font-size:12px;line-height:1.6;color:${FOOT};text-align:center;">${footer.join('')}</td></tr>` +
+    `</table></td></tr></table></div>`
+  );
+}
+
+/**
+ * The text/plain part (pure): the body rendered in text mode (helpers emit
+ * simple HTML, see buttonHtml) through emailFormat.htmlToText, then the
+ * contact line, "Regards" and the plain footer.
+ * @param {string} bodyHtml the body rendered with {textPart: true}
+ * @param {{brand?: object, contract?: object, setting?: object, minimal?: boolean}} [a]
+ * @returns {string}
+ */
+function textLayout(bodyHtml, { brand, contract, setting, minimal = false } = {}) {
+  const b = brandOf(brand, setting);
+  const number = contract && contract.number ? S(contract.number) : '';
+  const parts = [htmlToText(S(bodyHtml))];
+  if (!minimal) parts.push(contactText(b), `Regards,\n${S(b.companyName)}`);
+  const foot = ['--'];
+  if (minimal) {
+    foot.push(`Internal alert from the ${S(b.companyName)} alarm monitoring system.`);
+  } else {
+    foot.push(S(b.legalName) || S(b.companyName));
+    if (b.address) foot.push(S(b.address));
+    const contacts = [b.phone, b.email, b.website].map(S).filter(Boolean);
+    if (contacts.length) foot.push(contacts.join(' · '));
+    foot.push(lockedLine(b));
+  }
+  if (number) foot.push(`Agreement ${number}`);
+  parts.push(foot.join('\n'));
+  return `${parts.filter((p) => S(p).trim()).join('\n\n')}\n`;
+}
+
+// ---------------------------------------------------------------------------
+// The logo in the header (§6.1): only a PNG or JPEG served over https —
+// mail clients block http images and many cannot show SVG or WebP.
+// ---------------------------------------------------------------------------
+
+/**
+ * Pixel size of a PNG or JPEG buffer (pure), null for anything else.
+ * @param {Buffer} buf
+ * @returns {{type: 'png'|'jpeg', width: number, height: number}|null}
+ */
+function imageSize(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 24) return null;
+  if (buf.readUInt32BE(0) === 0x89504e47 && buf.readUInt32BE(4) === 0x0d0a1a0a) {
+    return { type: 'png', width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) return null;
+      const marker = buf[i + 1];
+      if (marker === 0xff) {
+        i += 1; // fill byte
+        continue;
+      }
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+        i += 2; // markers without a length
+        continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) return null; // end / scan data before any frame header
+      const len = buf.readUInt16BE(i + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+        return { type: 'jpeg', height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+      }
+      i += 2 + len;
     }
   }
-  return {
-    subject: `Your ${brand.companyName} alarm monitoring agreement is signed — set up your account`,
-    html: layout(body.join('\n'), { setting, contract, brand }),
-  };
+  return null;
 }
 
 /**
- * The magic "set up your payment" link (no password needed), sent on signing
- * and whenever staff resend it. data.payLinkUrl required (falls back to the
- * password-protected portal pay page so the email still works).
+ * The header logo for emails (pure): { url, width, height } with the height
+ * fixed at 48 px (width proportional, at most 220 px), or null when APP_URL
+ * is not https or the image is not a PNG / JPEG. The URL carries the
+ * content hash so a new upload is never served from a stale cache.
+ * @param {{buffer: Buffer, sha256?: string}|null} logo branding.getLogo()
+ * @param {{appUrl?: string}} [opts]
  */
-function payLinkEmail({ contract, setting, data = {} }) {
-  const brand = resolveBrand(setting);
-  const tax = taxInfo(contract, setting);
-  const label = packageLabel(contract);
-  const a = contractAmounts(contract);
-  const where = propertyLine(contract);
-  const url = data.payLinkUrl || payUrl(contractId(contract));
-  const ttl = Number((setting && setting.alarm && setting.alarm.payLinkTtlDays) || 0);
-  const body = [
-    greeting(data.recipientName || purchaserNames(contract)),
-    `<p style="${P}">Your ${esc(brand.companyName)} alarm monitoring agreement${where ? ` for ${esc(where)}` : ''} is signed. The last step is to set up your monthly payment. No password is needed: the button below opens our secure payment page.</p>`,
-    a.totalCents != null ? amountTable(breakdownRows(`${label}, monthly`, a, tax)) : '',
-    button(url, 'Set up your monthly payment', brand),
-    `<p style="margin:0 0 6px;"><strong>What happens next</strong></p>`,
-    `<ul style="margin:0 0 14px;padding-left:24px;">` +
-      `<li>Your first payment${a.totalCents != null ? ` of ${esc(fmtCad(a.totalCents))} (including ${esc(tax.label)})` : ''} is charged when you complete the page, then automatically on the same day each month.</li>` +
-      `<li>Monitoring by ${esc(brand.monitoringCentreName)} is activated and you receive a receipt by email.</li>` +
-      `<li>Your welcome packet follows by email, and your codes are on the code sheet handed over at installation.</li></ul>`,
-    `<p style="${P}${MUTED}">This link is personal to you${ttl > 0 ? ` and expires in ${ttl} days` : ''}. If it has expired, reply to this email and we will send a new one.</p>`,
-  ];
-  return {
-    subject: `Set up your ${brand.companyName} monitoring payment`,
-    html: layout(body.join('\n'), { setting, contract, brand }),
-  };
+function emailLogoFrom(logo, { appUrl = env.appUrl } = {}) {
+  const base = S(appUrl).replace(/\/+$/, '');
+  if (!logo || !/^https:\/\//i.test(base)) return null;
+  const size = imageSize(logo.buffer);
+  if (!size || !size.width || !size.height) return null;
+  let height = LOGO_HEIGHT;
+  let width = Math.round((size.width * height) / size.height);
+  if (width > LOGO_MAX_WIDTH) {
+    width = LOGO_MAX_WIDTH;
+    height = Math.max(1, Math.round((size.height * width) / size.width));
+  }
+  const { logoUrl } = require('./branding');
+  return { url: `${base}${logoUrl({ version: S(logo.sha256).slice(0, 12) })}`, width, height };
 }
 
+// ---------------------------------------------------------------------------
+// Builders (pure): every builder renders the code default of its kind
+// (templateDefaults.DEFAULTS.email_<kind>) through the same renderer as a
+// stored template, so the fallback, the previews and the stored defaults
+// print the same email.
+//
+// ctx = { contract, setting, data, logo? } (tz is accepted and ignored: the
+// templates use the schedule timezone of `setting`); `data` per kind:
+//   welcome          { actionUrl, hasPassword, recipientName, payLinkUrl? } + the signed PDF attached
+//   pay_link         { payLinkUrl, recipientName?, ttlDays?, nudge?, nudgeNumber? }
+//   welcome_packet   { recipientName?, accountNumber? } + the packet PDF attached
+//   payment_nudge    { payUrl?, payLinkUrl? }   (default payUrl(contract._id))
+//   upcoming_payment { chargeDate?, unitCents?, taxCents?, totalCents?, last4? } (defaults from the contract)
+//   receipt          { payment, hstRegistrationNumber? }
+//   payment_failed   { payment, failureMessage?, nextAttemptAt? }
+//   card_expiring    { expMonth, expYear, chargeDate }
+//   password_reset   { actionUrl, recipientName?, purpose? }  // purpose 'invite' = 7-day link
+//   canceled         { cancel }  (billing.cancelEmailData; legacy { atPeriodEnd, endsAt } still read; the reason is never printed)
+//   admin_alert      { title, lines: string[], alertKind, minimal? }  // to staff; minimal = title + account + link only
+//   sign_request     { signUrl | signToken, signerName?, expiresAt? }
+//   sign_reminder    { signUrl | signToken, signerName?, expiresAt?, reminderNumber }
+//   agreement_copy   { recipientName? } + the signed PDF attached (required)
+//   setup_reminder   { reminderNumber, hasPassword, actionUrl? }  // actionUrl = setPasswordUrl(raw, 'invite', {next}) without a password
+//   setup_received   { submittedAt, confirmed?, variant?: ''|'staff' }
+//   request_received { requestType, requestLabel, requestedAt? }
+//   cancel_requested { requestedAt, effectiveAt, refundRule }
+//   monitoring_started { startedAt }
+//   payment_action   { payment?, amountCents, dueAt?, invoiceUrl? }
+//   security_notice  { what: 'codes'|'contacts'|'password'|'sign_out_all', at, recipientName? }
+// ---------------------------------------------------------------------------
+
+function renderDefault(kind, { contract, setting, data = {}, logo = null } = {}) {
+  const templates = require('./templates');
+  const { defaultTemplate } = require('./templateDefaults');
+  const r = templates.renderEmailTemplate(defaultTemplate(`email_${kind}`), {
+    contract: contract || {},
+    setting: setting || {},
+    data: data || {},
+    payment: (data && data.payment) || null,
+    logo,
+  });
+  return { subject: r.subject, html: r.html, text: r.text };
+}
+const builder = (kind) => (ctx = {}) => renderDefault(kind, ctx);
+
+/** Signed: set up payment + create your password (or log in). Signed PDF attached by the caller. */
+const welcomeSignedEmail = builder('welcome');
+/** The magic "set up your payment" link (no password needed). */
+const payLinkEmail = builder('pay_link');
 /** Monitoring activated: the welcome packet PDF is attached by the caller. */
-function welcomePacketEmail({ contract, setting, data = {} }) {
-  const brand = resolveBrand(setting);
-  const account = String((contract && contract.alarm && contract.alarm.accountNumber) || '').trim();
-  const body = [
-    greeting(data.recipientName || purchaserNames(contract)),
-    `<p style="${P}">Welcome to ${esc(brand.companyName)}. Your welcome packet is attached to this email: it explains how to use your system, what happens when an alarm goes off, how to avoid false alarms and who to call.</p>`,
-    account ? `<p style="${P}">Your monitoring account number is <strong>${esc(account)}</strong>. Have it ready when you call us.</p>` : '',
-    `<p style="${P}">Your codes are on your customer code sheet, which we hand over separately. Keep it somewhere private and share your codes only with people you trust.</p>`,
-    `<p style="${P}">Questions about your system? Call ${link(`tel:${brand.phoneDigits || brand.phone}`, brand.phone)} or email ${link(`mailto:${brand.email}`, brand.email)}. We are happy to help.</p>`,
-  ];
-  return {
-    subject: `Your ${brand.companyName} welcome packet`,
-    html: layout(body.join('\n'), { setting, contract, brand }),
-  };
-}
-
-/** One-time nudge, 3 days after signing, still awaiting payment. */
-function paymentSetupNudgeEmail({ contract, setting, data = {} }) {
-  const brand = resolveBrand(setting);
-  const tax = taxInfo(contract, setting);
-  const a = contractAmounts(contract);
-  const label = packageLabel(contract);
-  const body = [
-    greeting(purchaserNames(contract)),
-    `<p style="${P}">Your ${esc(brand.companyName)} alarm monitoring agreement is signed, but your monthly payment hasn't been set up yet, so monitoring has not started.</p>`,
-    a.totalCents != null ? amountTable(breakdownRows(`${label}, monthly`, a, tax)) : '',
-    `<p style="${P}">It only takes a minute. Your first payment is charged when you finish, then monthly on the same day.</p>`,
-    button(data.payLinkUrl || data.payUrl || payUrl(contractId(contract)), 'Set up your payment', brand),
-    `<p style="${P}${MUTED}">Haven't created your password yet? Use "Forgot password" on the log-in page and we'll email you a new link.</p>`,
-  ];
-  return {
-    subject: `One last step: set up your ${brand.companyName} monitoring payment`,
-    html: layout(body.join('\n'), { setting, contract, brand }),
-  };
-}
-
-/** "Upcoming invoice": amount with the HST breakdown, charge date, card last4. */
-function upcomingPaymentEmail({ contract, setting, tz, data = {} }) {
-  const brand = resolveBrand(setting);
-  const tax = taxInfo(contract, setting);
-  const b = (contract && contract.billing) || {};
-  const base = contractAmounts(contract);
-  const a = {
-    unitCents: data.unitCents != null ? data.unitCents : base.unitCents,
-    taxCents: data.taxCents != null ? data.taxCents : base.taxCents,
-    totalCents: data.totalCents != null ? data.totalCents : base.totalCents,
-  };
-  const when = fmtDate(data.chargeDate || b.currentPeriodEnd, tz);
-  const last4 = data.last4 || b.pmLast4 || '';
-  const label = packageLabel(contract);
-  const card = last4 ? `your card ending in ${esc(last4)}` : 'your card on file';
-  const body = [
-    greeting(purchaserNames(contract)),
-    `<p style="${P}">This is a reminder that we'll charge <strong>${esc(fmtCad(a.totalCents))}</strong> (${esc(label)} ${esc(fmtCad(a.unitCents))} + ${esc(tax.label)} ${esc(fmtCad(a.taxCents))}) to ${card}${when ? ` on <strong>${esc(when)}</strong>` : ''}.</p>`,
-    amountTable([...breakdownRows(label, a, tax), when ? ['Charge date', when] : null, last4 ? ['Card', `ending in ${last4}`] : null]),
-    `<p style="${P}">Nothing to do if your card is up to date. To change it, ${link(portalUrl('/'), 'log in to your account')} and choose Manage card.</p>`,
-    `<p style="${P}${MUTED}">You can turn these reminders off in your ${link(portalUrl('/'), 'account preferences')}.</p>`,
-  ];
-  return {
-    subject: `Upcoming ${brand.companyName} monitoring payment${when ? ` on ${when}` : ''}: ${fmtCad(a.totalCents)}`,
-    html: layout(body.join('\n'), { setting, contract, brand }),
-  };
-}
-
-/** Receipt for a paid invoice: number, period, subtotal, HST, total, links, HST #. */
-function invoiceReceiptEmail({ contract, setting, tz, data = {} }) {
-  const brand = resolveBrand(setting);
-  const tax = taxInfo(contract, setting);
-  const pay = data.payment || {};
-  const b = (contract && contract.billing) || {};
-  const hstNo = data.hstRegistrationNumber != null ? data.hstRegistrationNumber : env.hst.registrationNumber;
-  const period = pay.periodStart && pay.periodEnd ? `${fmtDate(pay.periodStart, tz)} to ${fmtDate(pay.periodEnd, tz)}` : '';
-  const paidCents = pay.amountPaidCents || pay.totalCents;
-  const rows = [
-    pay.number ? ['Invoice number', pay.number] : null,
-    pay.paidAt ? ['Paid on', fmtDate(pay.paidAt, tz)] : null,
-    period ? ['Service period', period] : null,
-    [packageLabel(contract), fmtCad(pay.subtotalCents)],
-    [`${tax.label} (${tax.rate})`, fmtCad(pay.taxCents)],
-    ['Total', fmtCad(pay.totalCents), { bold: true }],
-    paidCents !== pay.totalCents ? ['Amount paid', fmtCad(paidCents)] : null,
-    b.pmLast4 ? ['Card', `ending in ${b.pmLast4}`] : null,
-  ];
-  const links = [];
-  if (pay.hostedInvoiceUrl) links.push(link(pay.hostedInvoiceUrl, 'View invoice'));
-  if (pay.invoicePdfUrl) links.push(link(pay.invoicePdfUrl, 'Download PDF'));
-  const body = [
-    greeting(purchaserNames(contract)),
-    `<p style="${P}">Thank you. We received your payment of <strong>${esc(fmtCad(paidCents))}</strong> for ${esc(brand.companyName)} alarm monitoring.</p>`,
-    amountTable(rows),
-    links.length ? `<p style="${P}">${links.join(' &nbsp;|&nbsp; ')}</p>` : '',
-    hstNo ? `<p style="${P}${MUTED}">${esc(tax.label)} registration number: ${esc(hstNo)}</p>` : '',
-    `<p style="${P}${MUTED}">All your receipts are also in your ${link(portalUrl('/'), 'homeowner account')}.</p>`,
-  ];
-  return {
-    subject: `Receipt for your ${brand.companyName} monitoring payment${pay.number ? ` (${pay.number})` : ''}`,
-    html: layout(body.join('\n'), { setting, contract, brand }),
-  };
-}
-
-/** A charge failed: amount, reason, next retry, update-card link. */
-function paymentFailedEmail({ contract, setting, tz, data = {} }) {
-  const brand = resolveBrand(setting);
-  const pay = data.payment || {};
-  const owed = pay.amountRemainingCents || pay.amountDueCents || pay.totalCents || contractAmounts(contract).totalCents;
-  const reason = data.failureMessage || pay.failureMessage || '';
-  const next = data.nextAttemptAt || pay.nextPaymentAttempt || null;
-  const body = [
-    greeting(purchaserNames(contract)),
-    `<p style="${P}">We couldn't process your ${esc(brand.companyName)} alarm monitoring payment of <strong>${esc(fmtCad(owed))}</strong>${pay.number ? ` (invoice ${esc(pay.number)})` : ''}.</p>`,
-    reason ? `<p style="${P}">Reason given by the card issuer: ${esc(reason)}</p>` : '',
-    next
-      ? `<p style="${P}">We'll try again automatically on <strong>${esc(fmtDate(next, tz))}</strong>. Updating your card before then avoids any interruption.</p>`
-      : `<p style="${P}">Please update your card so we can collect the payment and keep your monitoring active.</p>`,
-    button(portalUrl('/'), 'Update your card', brand),
-    pay.hostedInvoiceUrl ? `<p style="${P}">You can also ${link(pay.hostedInvoiceUrl, 'pay this invoice online')}.</p>` : '',
-  ];
-  return {
-    subject: `Action needed: your ${brand.companyName} monitoring payment did not go through`,
-    html: layout(body.join('\n'), { setting, contract, brand }),
-  };
-}
-
-/** Card on file expires before the next charge. */
-function cardExpiringEmail({ contract, setting, tz, data = {} }) {
-  const brand = resolveBrand(setting);
-  const b = (contract && contract.billing) || {};
-  const mm = String(data.expMonth || b.pmExpMonth || '').padStart(2, '0');
-  const yyyy = String(data.expYear || b.pmExpYear || '');
-  const when = fmtDate(data.chargeDate || b.currentPeriodEnd, tz);
-  const card = b.pmLast4 ? `card ending in ${esc(b.pmLast4)}` : 'card on file';
-  const body = [
-    greeting(purchaserNames(contract)),
-    `<p style="${P}">The ${card} for your ${esc(brand.companyName)} alarm monitoring expires ${esc(`${mm}/${yyyy}`)}${when ? `, before your next payment on <strong>${esc(when)}</strong>` : ''}.</p>`,
-    `<p style="${P}">Please add your new card so your monitoring isn't interrupted.</p>`,
-    button(portalUrl('/'), 'Update your card', brand),
-  ];
-  return {
-    subject: `Your card on file expires before your next ${brand.companyName} monitoring payment`,
-    html: layout(body.join('\n'), { setting, contract, brand }),
-  };
-}
-
-/** Forgot password (1 hour link). */
-function passwordResetEmail({ contract, setting, data = {} }) {
-  const brand = resolveBrand(setting);
-  const body = [
-    greeting(data.recipientName || ''),
-    `<p style="${P}">We received a request to reset the password for your ${esc(brand.companyName)} homeowner account.</p>`,
-    button(data.actionUrl, 'Choose a new password', brand),
-    // purpose 'invite': the account never had a password, so the link is a
-    // fresh 7-day set-password link (routes/portal.js sendResetEmail).
-    `<p style="${P}${MUTED}">This link can be used once and expires in ${data.purpose === 'invite' ? '7 days' : '1 hour'}. If you didn't ask for this, you can ignore this email; your password won't change.</p>`,
-  ];
-  return {
-    subject: `Reset your ${brand.companyName} homeowner account password`,
-    html: layout(body.join('\n'), { setting, contract, brand }),
-  };
-}
-
-/**
- * Monitoring cancelled (now, or at the end of the period). data.reason is the
- * staff note and is deliberately NOT quoted to the homeowner (it may be an
- * internal remark); it is in the contract history instead.
- */
-function canceledEmail({ contract, setting, tz, data = {} }) {
-  const brand = resolveBrand(setting);
-  const ends = fmtDate(data.endsAt, tz);
-  const body = [
-    greeting(purchaserNames(contract)),
-    data.atPeriodEnd
-      ? `<p style="${P}">As requested, your ${esc(brand.companyName)} alarm monitoring will end${ends ? ` on <strong>${esc(ends)}</strong>` : ' at the end of the current billing period'}. You will not be charged again.</p>`
-      : `<p style="${P}">Your ${esc(brand.companyName)} alarm monitoring has been cancelled${ends ? ` as of <strong>${esc(ends)}</strong>` : ''}. You will not be charged again.</p>`,
-    `<p style="${P}">Your signed agreement and past receipts stay available in your ${link(portalUrl('/'), 'homeowner account')}.</p>`,
-    `<p style="${P}">If this is a mistake, or you'd like to restart monitoring, just reply to this email.</p>`,
-  ];
-  return {
-    subject: `Your ${brand.companyName} alarm monitoring has been cancelled`,
-    html: layout(body.join('\n'), { setting, contract, brand }),
-  };
-}
-
-/** Internal alert to staff (declined, voided, package missing, payment failed …). */
-function adminAlertEmail({ contract, setting, data = {} }) {
-  const brand = resolveBrand(setting);
-  const lines = (data.lines || []).filter(Boolean);
-  const id = contractId(contract);
-  const where = contract ? propertyLine(contract) : '';
-  const body = [
-    `<p style="${P}"><strong>${esc(data.title || 'Alarm monitoring alert')}</strong></p>`,
-    contract ? `<p style="${P}">Agreement ${esc(contract.number || id)}${where ? `, ${esc(where)}` : ''}${purchaserNames(contract) ? `, ${esc(purchaserNames(contract))}` : ''}</p>` : '',
-    lines.length ? `<ul style="margin:0 0 14px;padding-left:24px;">${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : '',
-    id ? `<p style="${P}">${link(`${env.appUrl}/contracts/${encodeURIComponent(id)}`, 'Open the contract')}</p>` : '',
-    `<p style="margin:18px 0 0;${MUTED}">Automatic alert (${esc(data.alertKind || 'alert')}) from the Genius appointment assistant.</p>`,
-  ];
-  return {
-    subject: `[${brand.companyName} monitoring] ${data.title || 'Alert'}`,
-    html: `<div style="${FONT}">\n${body.join('\n')}\n</div>`,
-  };
-}
+const welcomePacketEmail = builder('welcome_packet');
+/** Signed but payment not set up yet. */
+const paymentSetupNudgeEmail = builder('payment_nudge');
+/** A few days before each monthly charge. */
+const upcomingPaymentEmail = builder('upcoming_payment');
+/** Receipt for a paid invoice. */
+const invoiceReceiptEmail = builder('receipt');
+/** A monthly charge failed. */
+const paymentFailedEmail = builder('payment_failed');
+/** The card expires before the next charge. */
+const cardExpiringEmail = builder('card_expiring');
+/** Forgot password / re-sent set-password link. */
+const passwordResetEmail = builder('password_reset');
+/** THE cancellation email (§3.4): cancelled, ending, or ended for a restart. */
+const canceledEmail = builder('canceled');
+/** Internal alert to staff. */
+const adminAlertEmail = builder('admin_alert');
+/** App signing: the signer's turn (§7.2). */
+const signRequestEmail = builder('sign_request');
+/** App signing reminder, 2 and 5 days after the turn began. */
+const signReminderEmail = builder('sign_reminder');
+/** The signed agreement on its own (§7.5). */
+const agreementCopyEmail = builder('agreement_copy');
+/** Enter contacts and codes in the portal (§4.5). */
+const setupReminderEmail = builder('setup_reminder');
+/** Contacts and codes received / entered by staff. */
+const setupReceivedEmail = builder('setup_received');
+/** A portal message was received. */
+const requestReceivedEmail = builder('request_received');
+/** "Cancel my service" was received (§3.5). */
+const cancelRequestedEmail = builder('cancel_requested');
+/** Staff marked monitoring live (§8.6). */
+const monitoringStartedEmail = builder('monitoring_started');
+/** The bank wants the payment confirmed (3-D Secure). */
+const paymentActionEmail = builder('payment_action');
+/** Codes, contacts or the password changed; signed out everywhere. */
+const securityNoticeEmail = builder('security_notice');
 
 const BUILDERS = Object.freeze({
   welcome: welcomeSignedEmail,
@@ -604,20 +639,42 @@ const BUILDERS = Object.freeze({
   password_reset: passwordResetEmail,
   canceled: canceledEmail,
   admin_alert: adminAlertEmail,
+  sign_request: signRequestEmail,
+  sign_reminder: signReminderEmail,
+  agreement_copy: agreementCopyEmail,
+  setup_reminder: setupReminderEmail,
+  setup_received: setupReceivedEmail,
+  request_received: requestReceivedEmail,
+  cancel_requested: cancelRequestedEmail,
+  monitoring_started: monitoringStartedEmail,
+  payment_action: paymentActionEmail,
+  security_notice: securityNoticeEmail,
 });
 
 // ---------------------------------------------------------------------------
 // Sending
 // ---------------------------------------------------------------------------
 
-// Kinds whose body carries a personal one-time link (set-password / reset
-// token). They go to exactly one person and are NOT BCC'd to the internal
-// inbox: a copy there would let anyone reading that inbox claim the account.
-const PERSONAL_LINK_KINDS = new Set(['welcome', 'password_reset', 'pay_link']);
+// Kinds that go to exactly one person with no CC and no internal BCC: they
+// carry a personal one-time link (set-password / reset / pay / sign), the
+// signed agreement, or a security notice about one person's account.
+const PERSONAL_LINK_KINDS = new Set([
+  'welcome',
+  'password_reset',
+  'pay_link',
+  'sign_request',
+  'sign_reminder',
+  'agreement_copy',
+  'setup_reminder',
+  'security_notice',
+]);
 
 // Reminder-style kinds (MessageLog.isReminder).
-const REMINDER_KINDS = new Set(['upcoming_payment', 'card_expiring', 'payment_nudge']);
+const REMINDER_KINDS = new Set(['upcoming_payment', 'card_expiring', 'payment_nudge', 'sign_reminder', 'setup_reminder']);
 
+// The milestone event a successful send logs. monitoring_started is absent on
+// purpose: the monitoring-live route logs that milestone itself, the email is
+// a plain email_sent.
 const EVENT_TYPE_FOR_KIND = {
   welcome: 'invite_sent',
   pay_link: 'paylink_sent',
@@ -626,6 +683,10 @@ const EVENT_TYPE_FOR_KIND = {
   receipt: 'invoice_emailed',
   card_expiring: 'card_expiry_notice',
   payment_nudge: 'nudge_sent',
+  sign_request: 'sign_request_sent',
+  sign_reminder: 'sign_request_sent',
+  agreement_copy: 'copy_sent',
+  security_notice: 'security_notice_sent',
 };
 
 const KIND_LABEL = {
@@ -640,6 +701,16 @@ const KIND_LABEL = {
   password_reset: 'Password reset email',
   canceled: 'Cancellation email',
   admin_alert: 'Internal alert',
+  sign_request: 'Signing request',
+  sign_reminder: 'Signing reminder',
+  agreement_copy: 'Signed agreement copy',
+  setup_reminder: 'Setup reminder',
+  setup_received: 'Setup received confirmation',
+  request_received: 'Request received confirmation',
+  cancel_requested: 'Cancellation request confirmation',
+  monitoring_started: 'Monitoring started email',
+  payment_action: 'Payment confirmation request',
+  security_notice: 'Security notice',
 };
 
 /**
@@ -656,7 +727,12 @@ function isKindEnabled(kind, setting, contract) {
     case 'receipt':
       return on(alarm.autoSendInvoices) && on(contract && contract.invoiceEmails && contract.invoiceEmails.enabled);
     case 'payment_failed':
+    case 'payment_action':
       return on(alarm.sendFailedPaymentEmails);
+    case 'sign_reminder':
+      return on(alarm.signRemindersEnabled);
+    case 'setup_reminder':
+      return on(alarm.setupRemindersEnabled);
     default:
       return true;
   }
@@ -682,9 +758,10 @@ function adminAlertRecipient(setting) {
  * Who gets this email (pure). Default: signers with an email in purchaser
  * order — the primary on To, the co-buyers on CC (emailFormat.splitRecipients
  * drops repeats, so a shared inbox gets one copy). `to` overrides that list.
+ * PERSONAL_LINK_KINDS go to the first address only (no CC, no BCC).
  * admin_alert goes to adminAlertRecipient (contractsCcEmail, else the owner's email).
- * BCC = contractsCcEmail, except personal-link kinds and admin alerts, and
- * never when it is already a To/CC address.
+ * BCC = contractsCcEmail, except personal kinds and admin alerts, and never
+ * when it is already a To/CC address.
  * @returns {{to: string, cc: string, bcc: string, recipients: Array<{role, name, address}>}}
  */
 function resolveRecipients({ contract, kind, to, setting }) {
@@ -703,19 +780,26 @@ function resolveRecipients({ contract, kind, to, setting }) {
     const signers = purchasers.filter((p) => p.signs !== false);
     list = splitRecipients((signers.length ? signers : purchasers).map((p) => p.email));
   }
+  const personal = PERSONAL_LINK_KINDS.has(kind);
+  if (personal) list = { to: list.to, cc: '' };
   const all = [list.to, ...String(list.cc || '').split(',')].map((a) => a.trim()).filter(Boolean);
   const recipients = all.map((address) => {
     const p = purchasers.find((x) => String(x.email).toLowerCase() === address.toLowerCase());
     return { role: (p && p.role) || '', name: (p && p.name) || '', address };
   });
-  const bcc = !PERSONAL_LINK_KINDS.has(kind) && internal && !all.some((a) => a.toLowerCase() === internal) ? internal : '';
+  const bcc = !personal && internal && !all.some((a) => a.toLowerCase() === internal) ? internal : '';
   return { to: list.to, cc: list.cc, bcc, recipients };
 }
 
-// The stored copy (MessageLog body, shown in Activity) never keeps a live
-// one-time token: "#t=<token>" becomes "#t=redacted".
+/**
+ * The stored copy (MessageLog body, shown in Activity) never keeps a live
+ * one-time token: "#t=<token>" (set-password, reset, pay and sign links)
+ * becomes "#t=redacted", and so would a token in a ?t= / ?token= query.
+ */
 function redactTokens(html) {
-  return String(html || '').replace(/#t=[^"'<>\s&]+/g, '#t=redacted');
+  return String(html || '')
+    .replace(/#t=[^"'<>\s&]+/g, '#t=redacted')
+    .replace(/([?&](?:t|token)=)[^"'<>\s&#]+/gi, '$1redacted');
 }
 
 function dbReady() {
@@ -745,10 +829,13 @@ const deps = {
   logContractEvent: (ev) => require('./eventLogger').logContractEvent(ev),
   // Template-first rendering (templates.renderEmail): null = use the builder.
   renderEmail: (kind, args) => require('./templates').renderEmail(kind, args),
+  // The header logo (emailLogoFrom); null = print the company name. Skips
+  // the read entirely when APP_URL is not https.
+  emailLogo: async () => (/^https:\/\//i.test(S(env.appUrl)) ? emailLogoFrom(await require('./branding').getLogo()) : null),
 };
 
 // One warning per kind when a stored template cannot be used (broken
-// Handlebars, store down …); the built-in builder takes over silently after.
+// Handlebars, store down …); the built-in default takes over silently after.
 const templateWarned = new Set();
 function warnTemplateOnce(kind, err) {
   if (templateWarned.has(kind)) return;
@@ -762,18 +849,20 @@ const plainObj = (doc) => (doc && typeof doc.toObject === 'function' ? doc.toObj
  * Send one contract email. See the header for recipients, gates and logging.
  * @param {{contract: object, kind: string, data?: object, to?: string|string[],
  *   attachments?: Array<{filename: string, content: Buffer, contentType?: string}>,
- *   force?: boolean, actor?: string, actorName?: string, test?: boolean}} a
+ *   force?: boolean, actor?: string, actorName?: string, test?: boolean,
+ *   draft?: {subject?: string, body?: string}}} a
  *   contract: AlarmContract doc/lean (needs _id, lot, project, number, purchasers…).
  *   Pass contract:null only for password_reset of a user with no contract.
  *   test: a staff test send (template editor) — "[Test]" subject, no internal
- *   BCC, logged as a test (see the header).
- * @returns {Promise<{ok: boolean, skipped?: 'disabled'|'no_recipient'|'resend_not_configured'|'not_implemented',
+ *   BCC, logged as a test (see the header). draft (test only): the unsaved
+ *   editor subject / body to send instead of the stored template.
+ * @returns {Promise<{ok: boolean, skipped?: 'disabled'|'no_recipient'|'no_attachment'|'resend_not_configured',
  *   messageId?: string, error?: string}>}  skipped 'resend_not_configured' = Resend (the only route for
  *   Alarm Monitoring email) is not configured
  */
-async function sendContractEmail({ contract, kind, data = {}, to, attachments, force = false, actor = 'system', actorName = '', test = false }) {
-  const builder = BUILDERS[kind];
-  if (!builder) return { ok: false, error: `unknown_email_kind:${kind}` };
+async function sendContractEmail({ contract, kind, data = {}, to, attachments, force = false, actor = 'system', actorName = '', test = false, draft = null }) {
+  const build = BUILDERS[kind];
+  if (!build) return { ok: false, error: `unknown_email_kind:${kind}` };
   const c = plainObj(contract) || null;
   let setting = null;
   try {
@@ -782,26 +871,49 @@ async function sendContractEmail({ contract, kind, data = {}, to, attachments, f
     console.warn('[contracts] email settings unavailable', err.message);
   }
   if (!force && !isKindEnabled(kind, setting, c)) return { ok: false, skipped: 'disabled' };
+  // The copy email without the copy would tell the client a PDF is attached.
+  if (kind === 'agreement_copy' && !test && !(Array.isArray(attachments) && attachments.length)) return { ok: false, skipped: 'no_attachment' };
   const rcpt = resolveRecipients({ contract: c, kind, to, setting });
   if (!rcpt.to) return { ok: false, skipped: 'no_recipient' };
   if (!deps.emailConfigured(setting)) return { ok: false, skipped: 'resend_not_configured' };
   if (test) rcpt.bcc = ''; // a test never lands in the shared contracts inbox
 
-  // Template first (an enabled DocumentTemplate email_<kind>), builder second.
+  let logo = null;
+  try {
+    logo = (await deps.emailLogo(setting)) || null;
+  } catch (err) {
+    console.warn('[contracts] email logo unavailable', err.message);
+  }
+  const args = { contract: c || {}, setting: setting || {}, data: data || {}, payment: (data && data.payment) || null, logo };
+
+  // The editor's unsaved draft (test sends only), else template first (an
+  // enabled DocumentTemplate email_<kind>), else the code default.
   let built = null;
   let fromTemplate = false;
-  try {
-    const r = await deps.renderEmail(kind, { contract: c || {}, setting: setting || {}, data: data || {}, payment: (data && data.payment) || null });
-    if (r && r.subject && r.html) {
-      built = { subject: r.subject, html: r.html };
+  if (test && draft && typeof draft === 'object') {
+    try {
+      const { defaultTemplate } = require('./templateDefaults');
+      const base = defaultTemplate(`email_${kind}`);
+      built = require('./templates').renderEmailTemplate({ ...base, subject: S(draft.subject), body: S(draft.body), version: 0 }, args);
       fromTemplate = true;
+    } catch (err) {
+      return { ok: false, error: `template_invalid: ${err.message}` };
     }
-  } catch (err) {
-    warnTemplateOnce(kind, err);
   }
   if (!built) {
     try {
-      built = builder({ contract: c || {}, setting: setting || {}, tz: resolveScheduleTimezone(setting), data: data || {} });
+      const r = await deps.renderEmail(kind, args);
+      if (r && r.subject && r.html) {
+        built = { subject: r.subject, html: r.html, text: r.text };
+        fromTemplate = true;
+      }
+    } catch (err) {
+      warnTemplateOnce(kind, err);
+    }
+  }
+  if (!built) {
+    try {
+      built = build({ ...args, tz: resolveScheduleTimezone(setting) });
     } catch (err) {
       console.warn('[contracts] email build failed', kind, err.message);
       return { ok: false, error: `build_failed: ${err.message}` };
@@ -820,7 +932,7 @@ async function sendContractEmail({ contract, kind, data = {}, to, attachments, f
       bcc: rcpt.bcc || undefined,
       subject: built.subject,
       html: built.html,
-      text: built.text,
+      text: built.text || undefined,
       attachments,
       // Brand sender name; blank = mailer's monitoring default (the name in
       // RESEND_FROM, else the brand company name).
@@ -872,6 +984,7 @@ async function sendContractEmail({ contract, kind, data = {}, to, attachments, f
         ...(force ? { forced: true } : {}),
         ...(fromTemplate ? { template: true } : {}),
         ...(test ? { test: true } : {}),
+        ...(test && draft ? { draft: true } : {}),
       },
     });
   }
@@ -886,12 +999,14 @@ async function sendContractEmail({ contract, kind, data = {}, to, attachments, f
 /**
  * Internal alert to contractsCcEmail (fallback Setting.owner.email). Thin
  * wrapper over sendContractEmail kind 'admin_alert'. Never throws.
+ * minimal:true (setup, portal requests, security events, §6.2) prints only
+ * the title, the account number and the link: no names, address or phones.
  * @param {{contract?: object, alertKind: 'declined'|'voided'|'package_missing'|'payment_failed'|'double_subscription'|'catalog_mismatch'|string,
- *   title: string, lines?: string[]}} a
+ *   title: string, lines?: string[], minimal?: boolean}} a
  * @returns {Promise<{ok: boolean, skipped?: string, error?: string}>}
  */
-async function sendAdminAlert({ contract = null, alertKind, title, lines = [] }) {
-  return sendContractEmail({ contract, kind: 'admin_alert', data: { alertKind, title, lines }, force: true });
+async function sendAdminAlert({ contract = null, alertKind, title, lines = [], minimal = false }) {
+  return sendContractEmail({ contract, kind: 'admin_alert', data: { alertKind, title, lines, minimal: Boolean(minimal) }, force: true });
 }
 
 module.exports = {
@@ -900,6 +1015,8 @@ module.exports = {
   portalUrl,
   setPasswordUrl,
   payUrl,
+  signUrl,
+  setupUrl,
   welcomeSignedEmail,
   payLinkEmail,
   welcomePacketEmail,
@@ -911,6 +1028,16 @@ module.exports = {
   passwordResetEmail,
   canceledEmail,
   adminAlertEmail,
+  signRequestEmail,
+  signReminderEmail,
+  agreementCopyEmail,
+  setupReminderEmail,
+  setupReceivedEmail,
+  requestReceivedEmail,
+  cancelRequestedEmail,
+  monitoringStartedEmail,
+  paymentActionEmail,
+  securityNoticeEmail,
   sendContractEmail,
   sendAdminAlert,
   // helpers (pure) + test seam
@@ -920,11 +1047,21 @@ module.exports = {
   redactTokens,
   fmtDate,
   brandLayout,
+  textLayout,
   buttonHtml,
+  calloutHtml,
+  factHtml,
+  factsHtml,
+  dividerHtml,
+  preheaderFrom,
+  isSafeHref,
+  imageSize,
+  emailLogoFrom,
   taxInfo,
   resolveBrand,
   KIND_LABEL,
   EVENT_TYPE_FOR_KIND,
   PERSONAL_LINK_KINDS,
+  REMINDER_KINDS,
   _deps: deps,
 };

@@ -108,6 +108,19 @@ t('regenerate only after decline / void / cancellation', () => {
   assert.ok(S.canPerform('regenerate', c('completed', 'canceled')), 'a cancelled contract can be replaced');
   assert.ok(!S.canPerform('regenerate', c('completed', 'active')));
 });
+t('regenerate: once (a replaced contract is not current), and not while a cancellation is left to finish (§3.5)', () => {
+  assert.ok(!S.canPerform('regenerate', c('voided', 'none', { isCurrent: false })));
+  assert.throws(() => S.assertCan('regenerate', c('voided', 'none', { isCurrent: false })), (e) => e.code === 'invalid_state' && /already been replaced/.test(e.message));
+  const portalToday = c('completed', 'canceled', { cancelRequest: { requestedAt: new Date('2026-12-01'), handledAt: null } });
+  assert.ok(!S.canPerform('regenerate', portalToday), 'the client cancelled today from the portal: staff finish it first');
+  assert.throws(() => S.assertCan('regenerate', portalToday), (e) => e.code === 'invalid_state' && /Finish the cancellation first/.test(e.message));
+  const emailHeld = c('completed', 'canceled', { cancel: { emailPending: true } });
+  assert.ok(!S.canPerform('regenerate', emailHeld), 'the one cancel email is still held');
+  assert.ok(S.canPerform('cancel', emailHeld), 'the Cancel dialog finishes it (and can start again)');
+  const handled = c('completed', 'canceled', { cancelRequest: { requestedAt: new Date('2026-12-01'), handledAt: new Date('2026-12-02') }, cancel: { emailPending: false, notified: true } });
+  assert.ok(S.canPerform('regenerate', handled));
+  assert.ok(!S.canPerform('cancel', handled));
+});
 t('package_missing blocks checkout with its own code', () => {
   const pm = c('completed', 'none', { needsAttention: 'package_missing' });
   assert.ok(!S.canPerform('checkout', pm));
@@ -124,7 +137,40 @@ t('cancel while billing, or signed with payment never set up', () => {
   assert.ok(S.canPerform('cancel', c('completed', 'none')), 'awaiting_payment can be closed out');
   assert.ok(S.canPerform('cancel', c('completed', 'checkout_open')));
   assert.ok(!S.canPerform('cancel', c('completed', 'canceled')));
-  assert.ok(!S.canPerform('cancel', c('sent', 'none')));
+  // §3.1: the Cancel dialog withdraws a sent agreement (the envelope is voided).
+  assert.ok(S.canPerform('cancel', c('sent', 'none')));
+  assert.ok(S.canPerform('cancel', c('delivered', 'none')));
+  assert.ok(!S.canPerform('cancel', c(null, 'none')), 'a draft is deleted, not cancelled');
+  assert.ok(!S.canPerform('cancel', c('declined', 'none')));
+  assert.ok(!S.canPerform('cancel', c('voided', 'none')));
+});
+t('monitoring live: once, on a signed current agreement (§8.6)', () => {
+  for (const b of ['none', 'active', 'past_due', 'unpaid']) assert.ok(S.canPerform('monitoring_live', c('completed', b)), b);
+  assert.ok(!S.canPerform('monitoring_live', c('sent', 'none')));
+  assert.ok(!S.canPerform('monitoring_live', c('completed', 'canceled')));
+  assert.ok(!S.canPerform('monitoring_live', c('completed', 'active', { isCurrent: false })));
+  const live = c('completed', 'active', { monitoringStartedAt: new Date('2026-12-01') });
+  assert.ok(!S.canPerform('monitoring_live', live));
+  assert.throws(() => S.assertCan('monitoring_live', live), (e) => e.code === 'invalid_state' && /already marked live/.test(e.message));
+});
+t('copy received: signed agreements (cancelled ones too), never before signing (§7.4)', () => {
+  const signedAt = new Date('2026-12-01');
+  for (const b of ['none', 'active', 'canceled']) assert.ok(S.canPerform('copy_received', c('completed', b, { signedAt })), b);
+  assert.ok(!S.canPerform('copy_received', c('completed', 'active')), 'no signing date recorded');
+  assert.ok(!S.canPerform('copy_received', c('sent', 'none', { signedAt })));
+  assert.ok(!S.canPerform('copy_received', c(null, 'none')));
+});
+t('Stripe sync and the billing portal: a signed (or ended) agreement with a customer; never a restart draft carrying the previous customer id (§3.6)', () => {
+  const customer = (envelopeStatus, billingStatus) => c(envelopeStatus, billingStatus, { billing: { status: billingStatus, customerId: 'cus_example' } });
+  for (const b of ['none', 'checkout_open', 'active', 'past_due', 'unpaid', 'canceled']) {
+    assert.ok(S.canPerform('sync_stripe', customer('completed', b)), b);
+    assert.ok(S.canPerform('billing_portal', customer('completed', b)), b);
+  }
+  for (const env of [null, 'sent', 'declined', 'voided']) {
+    assert.ok(!S.canPerform('sync_stripe', customer(env, 'none')), String(env));
+    assert.ok(!S.canPerform('billing_portal', customer(env, 'none')), String(env));
+  }
+  assert.ok(!S.canPerform('sync_stripe', c('completed', 'active')), 'no customer, nothing to sync');
 });
 t('purchaser contact can be corrected once signed, not before', () => {
   assert.ok(S.canPerform('update_contact', c('completed', 'none')));
@@ -141,6 +187,68 @@ t('sending a paper draft explains the upload path', () => {
 t('assertCan throws invalid_state (409)', () => {
   assert.throws(() => S.assertCan('void', c(null, 'none')), (e) => e.code === 'invalid_state' && e.status === 409);
   assert.throws(() => S.canPerform('fly', c(null, 'none')), /Unknown contract action/);
+});
+t('countersign (§7.4): a remote direct agreement once every client signed, until the company signs', () => {
+  const direct = (extra = {}) =>
+    c('delivered', 'none', {
+      envelope: { id: 'env-1', status: 'delivered' },
+      companySigner: { name: 'Sam Staff', recipientId: '9', clientUserId: 'cs-1', signStatus: 'sent' },
+      purchasers: [
+        { name: 'Jane Example', recipientId: '1', signStatus: 'completed' },
+        { name: 'John Example', recipientId: '2', signStatus: 'signed' },
+        { name: 'Not signing', signs: false },
+      ],
+      ...extra,
+    });
+  assert.ok(S.canPerform('countersign', direct()));
+  // A client still to sign, or one who declined: not the company's turn.
+  assert.ok(!S.canPerform('countersign', direct({ purchasers: [{ recipientId: '1', signStatus: 'completed' }, { recipientId: '2', signStatus: 'sent' }] })));
+  assert.ok(!S.canPerform('countersign', direct({ purchasers: [{ recipientId: '1', signStatus: 'declined' }] })));
+  // Already countersigned, no company signer, in person (the tablet), or not out for signature.
+  assert.ok(!S.canPerform('countersign', direct({ companySigner: { recipientId: '9', clientUserId: 'cs-1', signStatus: 'completed' } })));
+  assert.ok(!S.canPerform('countersign', direct({ companySigner: {} })));
+  assert.ok(!S.canPerform('countersign', direct({ signingMode: 'in_person' })));
+  assert.ok(!S.canPerform('countersign', c(null, 'none')));
+  assert.ok(!S.canPerform('countersign', c('completed', 'none')));
+  assert.throws(() => S.assertCan('countersign', c(null, 'none')), (e) => e.code === 'invalid_state' && e.status === 409);
+});
+t('shared error map (errors.js): the spec codes have their status and pass their public fields through', () => {
+  const { contractError, httpErrorFor, CONTRACT_ERROR_HTTP } = require('../contracts/errors');
+  const expected = {
+    possible_duplicate: 409,
+    statutory_refund_required: 409,
+    refund_below_agreement: 409,
+    agreement_not_published: 409,
+    brand_incomplete: 409,
+    statement_overflow: 409,
+    not_ready: 501,
+    not_allowed_in_email: 400,
+    missing_required_block: 400,
+    consent_required: 400,
+    wrong_password: 400,
+    password_required: 403,
+    reauth_required: 403,
+    link_not_needed: 409,
+    rate_limited: 429,
+    request_failed: 500,
+    link_expired: 410,
+    link_replaced: 409,
+    agreement_changed: 409,
+    already_signed: 409,
+    not_available: 503,
+  };
+  for (const [code, status] of Object.entries(expected)) {
+    assert.strictEqual(CONTRACT_ERROR_HTTP[code], status, code);
+    assert.strictEqual(contractError(code, 'x').status, status, code);
+    assert.strictEqual(httpErrorFor(contractError(code, 'x')).status, status, code);
+  }
+  const dup = httpErrorFor(contractError('possible_duplicate', 'Maybe', { contracts: [{ id: 'a' }], internal: 'never' }));
+  assert.deepStrictEqual(dup, { status: 409, body: { error: 'possible_duplicate', message: 'Maybe', contracts: [{ id: 'a' }] } });
+  assert.deepStrictEqual(httpErrorFor(contractError('brand_incomplete', 'Legal', { fields: ['legalName'] })).body.fields, ['legalName']);
+  assert.strictEqual(httpErrorFor(contractError('link_not_needed', 'Signed in', { next: '/portal/login' })).body.next, '/portal/login');
+  // Inherited names are not codes.
+  assert.strictEqual(contractError('constructor', 'x').status, 500);
+  assert.deepStrictEqual(httpErrorFor(Object.assign(new Error('boom'), { code: 'toString' })), { status: 502, body: { error: 'upstream_error', message: 'boom' } });
 });
 t('lot reopen allowed only before a live contract', () => {
   assert.ok(S.canReopenLot(null));

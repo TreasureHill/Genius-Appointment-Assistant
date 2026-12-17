@@ -1,39 +1,75 @@
 /**
- * The generated agreement PDF (pdfkit): pure agreementData shape, and the
- * rendered file — real PDF, the addendum equipment text, both package lines
- * priced from pricing.js, the terms + version, and the DocuSign anchors
- * (white, 6pt, one text run each) present only for signers that exist.
- * Rendered with compress:false so the content streams can be read. No DB.
+ * The agreement PDF (pdfkit, design §8.3–§8.4): the pure agreementData shape,
+ * the markup parser, the template fallbacks, and the rendered file — the
+ * details card, the plan box and plan table printed from ONE table of rows,
+ * the statutory statement whole on page 2 of a direct agreement (with one and
+ * with six plans), statement_overflow, the footer, and the DocuSign anchors
+ * (white, 6pt, one text run each; plan anchors only through planAnchor,
+ * signer anchors only for signers that exist, the company's only on direct
+ * agreements). Then the price table frozen on a draft. Rendered with
+ * compress:false so the content streams can be read. No DB, no network.
  */
 const assert = require('assert');
 const { t, group, done } = require('./contractHarness')(__filename);
 const pdf = require('../contracts/agreementPdf');
 const { ANCHORS } = require('../contracts/signers');
+const templates = require('../contracts/templates');
+const templateDefaults = require('../contracts/templateDefaults');
 
-const contract = (purchasers) => ({
+const { DEFAULTS, STATUTORY_STATEMENT, CUSTOM_EQUIPMENT_TEXT } = templateDefaults;
+
+// Fictional company and household (the repository is public).
+const BRAND = {
+  companyName: 'Acme Alarms',
+  legalName: 'Acme Alarms Ltd.',
+  phone: '416-555-0100',
+  email: 'office@example.com',
+  website: 'www.example.com',
+  address: '1 Example Road, Anytown ON A1A 1A1',
+  monitoringCentreName: 'Example Monitoring Centre',
+};
+const SETTING = { alarm: { brand: BRAND, taxLabel: 'HST', taxBps: 1300 } };
+
+const contract = (purchasers, extra = {}) => ({
   _id: '6560a0000000000000000001',
   number: 'GA-2026-00006',
+  clientType: 'lot',
+  lot: '6560a00000000000000000aa',
   signingMode: 'remote',
   termsVersion: '',
   property: {
-    projectName: 'SERENO BUILDING CORP',
-    model: 'A3END A',
+    projectName: 'Example Heights',
+    model: 'The Maple',
     lotNumber: '0006',
-    address: '12 Example Street, Vaughan ON',
+    address: '12 Example Street, Anytown ON',
     closingDate: new Date('2026-11-14T12:00:00Z'),
   },
   purchasers,
+  ...extra,
 });
+// Two people sharing one mailbox both sign (same email, different names).
 const two = [
-  { role: 'buyer', name: 'Esmat Shafiee', email: 'home@example.com', signs: true },
-  { role: 'coBuyer', name: 'Orang Cheshmehkhezr', email: 'home@example.com', signs: true },
+  { role: 'buyer', name: 'Jane Example', email: 'home@example.com', signs: true },
+  { role: 'coBuyer', name: 'John Example', email: 'home@example.com', signs: true },
 ];
+const sampleCtx = () => templates.buildContext({ contract: { ...contract(two), package: 'smart' }, setting: SETTING });
+
+// A sent contract prints its frozen table: the way to print a chosen set of rows.
+const sentWith = (rows, extra = {}) => contract(two, { status: 'sent', envelope: { status: 'sent' }, priceTable: pdf.buildPriceTable(rows), ...extra });
+const ONE_ROW = [{ package: 'smart', label: 'Smart Monitoring', desc: 'Monitoring + mobile app control & notifications', unitCents: 3299, taxBps: 1300 }];
+const SIX_ROWS = [1, 2, 3, 4, 5, 6].map((i) => ({
+  package: i === 1 ? 'basic' : i === 2 ? 'smart' : `custom_${i}`,
+  label: i === 1 ? 'Basic Monitoring' : i === 2 ? 'Smart Monitoring' : `Custom plan ${i} with a longer descriptive name for the lot`,
+  desc: i % 2 ? 'Monitoring, no app functionality' : 'Monitoring + mobile app control & notifications, video verification and more',
+  unitCents: 2000 + i * 500,
+  taxBps: 1300,
+}));
 
 // Read every text run out of an uncompressed pdfkit file: the hex strings of
-// each TJ, decoded (WinAnsi = latin1 plus the dashes we print), with the fill
-// colour and font size in force when it was drawn.
-const WIN_ANSI = { '\x96': '–', '\x97': '—' };
-const decode = (hex) => Buffer.from(hex, 'hex').toString('latin1').replace(/[\x96\x97]/g, (c) => WIN_ANSI[c]);
+// each TJ, decoded (WinAnsi = latin1 plus the dashes, quotes and bullet we
+// print), with the fill colour and font size in force when it was drawn.
+const WIN_ANSI = { '\x85': '…', '\x91': '‘', '\x92': '’', '\x93': '“', '\x94': '”', '\x95': '•', '\x96': '–', '\x97': '—' };
+const decode = (hex) => Buffer.from(hex, 'hex').toString('latin1').replace(/[\x85\x91-\x97]/g, (c) => WIN_ANSI[c]);
 function textRuns(buf) {
   const runs = [];
   let fill = '';
@@ -49,78 +85,256 @@ function textRuns(buf) {
   }
   return runs;
 }
+// The runs of each page: pdfkit writes one content stream per page, in page
+// order, and the footer drawn last (drawChrome) goes into the same stream.
+function pageRuns(buf) {
+  const pages = [];
+  for (const m of buf.toString('latin1').matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)) {
+    const runs = textRuns(Buffer.from(m[1], 'latin1'));
+    if (runs.length) pages.push(runs);
+  }
+  return pages;
+}
 const allText = (runs) => runs.map((r) => r.text).join(' ').replace(/\s+/g, ' ');
+// Wrapped lines become separate runs: compare without any whitespace.
+const squash = (s) => String(s).replace(/\s+/g, '');
+const has = (runs, s) => squash(allText(runs)).includes(squash(s));
+const WHITE = '1 1 1';
+const anchorRuns = (runs) => runs.filter((r) => r.text.startsWith('\\g'));
 
+const render = async (data) => {
+  const buf = await pdf.buildAgreementPdf(data, { compress: false });
+  return { buf, runs: textRuns(buf), pages: pageRuns(buf) };
+};
+
+// console.warn captured (the fallbacks warn once per render).
+async function quiet(fn) {
+  const real = console.warn;
+  const lines = [];
+  console.warn = (...a) => lines.push(a.join(' '));
+  try {
+    await fn();
+  } finally {
+    console.warn = real;
+  }
+  return lines.join('\n');
+}
+
+// The plan box rows of agreementData blocks as [term, text].
+const boxRows = (d) => {
+  const box = d.blocks.find((b) => b.type === 'box');
+  return box ? box.blocks.filter((b) => b.type === 'rows').flatMap((b) => b.rows.map((r) => [r.term, r.text])) : [];
+};
+
+// ===========================================================================
 group('agreementData (pure)');
 
-t('shape: number, property, names, both packages, signers, terms', () => {
-  const d = pdf.agreementData(contract(two), { termsVersion: '2026-11', generatedAt: new Date('2026-11-01T12:00:00Z') });
+t('shape: number, title and blocks from the default agreement, property, client, names, both plans, signers, mode', () => {
+  const d = pdf.agreementData(contract(two), { termsVersion: '2026-11', generatedAt: new Date('2026-11-01T12:00:00Z'), setting: SETTING });
   assert.strictEqual(d.number, 'GA-2026-00006');
   assert.strictEqual(d.termsVersion, '2026-11');
-  assert.strictEqual(d.property.model, 'A3END A');
-  assert.strictEqual(d.purchaserNames, 'Esmat Shafiee and Orang Cheshmehkhezr');
+  assert.strictEqual(d.title, 'Alarm Monitoring Agreement');
+  assert.strictEqual(d.source, 'default');
+  assert.ok(Array.isArray(d.blocks) && d.blocks.length > 50);
+  assert.strictEqual(d.blocks[0].type, 'box', 'the plan box comes first');
+  assert.strictEqual(d.property.model, 'The Maple');
+  assert.strictEqual(pdf.fmtDate(d.property.closingDate), 'November 14, 2026');
+  assert.deepStrictEqual(d.client, { label: 'Lot 0006, Example Heights', addressLines: ['12 Example Street, Anytown ON'], isCustom: false });
+  assert.strictEqual(d.purchaserNames, 'Jane Example and John Example');
+  assert.deepStrictEqual(d.purchasers, [
+    { name: 'Jane Example', email: 'home@example.com' },
+    { name: 'John Example', email: 'home@example.com' },
+  ]);
   assert.deepStrictEqual(d.packages.map((p) => [p.package, p.unitCents, p.taxCents, p.totalCents]), [
     ['basic', 2499, 325, 2824],
     ['smart', 3299, 429, 3728],
   ]);
-  assert.strictEqual(d.signers.length, 2);
-  assert.deepStrictEqual(d.terms, pdf.TERMS);
+  assert.strictEqual(d.packages[0].line, 'Basic Monitoring – $24.99/month + 13% HST ($3.25) = $28.24/month');
+  assert.deepStrictEqual(d.priceTable.map((r) => r.package), ['basic', 'smart']);
+  assert.deepStrictEqual(d.signers.map((s) => [s.n, s.name, s.anchors.signHere]), [
+    [1, 'Jane Example', ANCHORS.signHere(1)],
+    [2, 'John Example', ANCHORS.signHere(2)],
+  ]);
+  assert.strictEqual(d.signingMode, 'remote');
+  assert.strictEqual(d.isDirect, false);
+  assert.strictEqual(d.preparedText, 'November 1, 2026');
+  assert.strictEqual(d.brand.legalName, 'Acme Alarms Ltd.');
+  assert.strictEqual(d.brand.companyName, 'Acme Alarms');
+  assert.ok(d.brandLine.startsWith('Acme Alarms Ltd., 1 Example Road'), d.brandLine);
+  assert.strictEqual(d.taxLabel, 'HST');
+  assert.strictEqual(d.taxRate, '13%');
+  assert.strictEqual(d.logo, null);
   assert.ok(d.generatedAt instanceof Date);
+  for (const gone of ['terms', 'sections', 'intro', 'paragraphs', 'termsHeading']) assert.ok(!(gone in d), `old field ${gone}`);
 });
-
-t('signers can be passed in; default build throws no_signer_email when nobody can sign', () => {
-  const d = pdf.agreementData(contract(two), { signers: [] });
-  assert.deepStrictEqual(d.signers, []);
-  assert.throws(() => pdf.agreementData(contract([{ name: 'No Email', email: '' }])), (e) => e.code === 'no_signer_email');
+t('signers: passed in, remote needs an email (no_signer_email), in person gets embedded ids, paper signs by hand (email or not)', () => {
+  assert.deepStrictEqual(pdf.agreementData(contract(two), { signers: [], setting: SETTING }).signers, []);
+  assert.throws(() => pdf.agreementData(contract([{ name: 'No Email', email: '' }]), { setting: SETTING }), (e) => e.code === 'no_signer_email');
+  const inPerson = pdf.agreementData(contract(two, { signingMode: 'in_person' }), { setting: SETTING });
+  assert.strictEqual(inPerson.signingMode, 'in_person');
+  assert.strictEqual(inPerson.isDirect, true);
+  assert.deepStrictEqual(inPerson.signers.map((s) => s.clientUserId), ['6560a0000000000000000001-1', '6560a0000000000000000001-2']);
+  const paper = pdf.agreementData(
+    contract(
+      [
+        { name: 'Jane Example', email: 'jane@example.com' },
+        { name: 'Pat Example', email: '' },
+        { name: 'Listed Only', email: 'listed@example.com', signs: false },
+        { name: 'Jane Example', email: 'JANE@example.com' },
+      ],
+      { signingMode: 'paper' }
+    ),
+    { setting: SETTING }
+  );
+  assert.strictEqual(paper.isDirect, true);
+  assert.deepStrictEqual(paper.signers.map((s) => [s.n, s.name, s.email, s.anchors.signHere]), [
+    [1, 'Jane Example', 'jane@example.com', ANCHORS.signHere(1)],
+    [2, 'Pat Example', '', ANCHORS.signHere(2)],
+  ]);
+  // an odd mode is printed as online
+  assert.strictEqual(pdf.agreementData(contract(two, { signingMode: 'fax' }), { setting: SETTING }).signingMode, 'remote');
 });
 
 t('closing dates print in UTC (no day shift)', () => {
   assert.strictEqual(pdf.fmtDate(new Date('2026-11-14T12:00:00Z')), 'November 14, 2026');
   assert.strictEqual(pdf.fmtDate(null), '');
+  assert.strictEqual(pdf.fmtDate('not a date'), '');
 });
 
-group('buildAgreementPdf');
-
-let twoBuf;
-let twoRuns;
-t('renders a real PDF (compressed and not)', async () => {
-  const data = pdf.agreementData(contract(two), { termsVersion: '2026-11' });
-  const zipped = await pdf.buildAgreementPdf(data);
-  assert.strictEqual(zipped.subarray(0, 4).toString(), '%PDF');
-  twoBuf = await pdf.buildAgreementPdf(data, { compress: false });
-  assert.strictEqual(twoBuf.subarray(0, 4).toString(), '%PDF');
-  assert.ok(twoBuf.toString('latin1').trimEnd().endsWith('%%EOF'));
-  twoRuns = textRuns(twoBuf);
-  assert.ok(twoRuns.length > 20);
+t('planAnchor: the one place plan anchors come from — row n gets ANCHORS.packageFor(n), catalog and custom plans alike; a one-row table has none', () => {
+  assert.strictEqual(pdf.planAnchor({ package: 'basic' }, 0), ANCHORS.packageFor(1));
+  assert.strictEqual(pdf.planAnchor({ package: 'smart' }, 1), ANCHORS.packageFor(2));
+  assert.strictEqual(pdf.planAnchor({ key: 'smart' }, 0), ANCHORS.packageFor(1), 'the anchor follows the row position, not the key');
+  assert.strictEqual(pdf.planAnchor({ package: 'c_ab12cd' }, 2, 3), ANCHORS.packageFor(3), 'a custom plan row gets its own anchor');
+  assert.strictEqual(ANCHORS.packageFor(3), '\\gpk3\\');
+  assert.strictEqual(pdf.planAnchor({ package: 'smart' }, 0, 1), null, 'one row: a fixed plan, no radio');
+  assert.strictEqual(pdf.planAnchor(null, 0), null);
+  assert.strictEqual(pdf.planAnchor({ package: 'basic' }, -1), null);
 });
 
-t('contents: title, number, property, purchasers, equipment verbatim, $980 not billed', () => {
-  const text = allText(twoRuns);
-  for (const s of [
-    'Alarm Monitoring Agreement',
-    'GA-2026-00006',
-    'Terms version 2026-11',
-    'SERENO BUILDING CORP',
-    'A3END A',
-    '0006',
-    '12 Example Street, Vaughan ON',
-    'November 14, 2026',
-    'Esmat Shafiee',
-    'Orang Cheshmehkhezr',
-    '$980.00',
-  ]) {
-    assert.ok(text.includes(s), `missing "${s}"`);
-  }
-  // pdfkit wraps lines, so compare word streams.
-  const words = (s) => s.replace(/\s+/g, ' ').trim();
-  assert.ok(words(text).includes(words(pdf.EQUIPMENT_TEXT)), 'equipment text not verbatim');
-  // the package choice and prices in the wording come from pricing.js, not a constant
-  assert.ok(words(text).includes('Choose between Basic Monitoring (Monitoring, no app functionality) or Smart Monitoring (Monitoring + mobile app control & notifications).'), text);
-  assert.ok(words(text).includes('$24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring, plus HST.'));
-  assert.ok(!/\$\d+\.\d\d\/month/.test(pdf.EQUIPMENT_TEXT), 'no price literal in the equipment constant');
+// ===========================================================================
+group('parseAgreementText (markup → blocks)');
+
+t('every block type; adjacent lines join; containers nest; tags and breaks only at the top level', () => {
+  const text = [
+    '# Title here',
+    'Intro line one',
+    'joins with line two.',
+    '## Section',
+    '**Bold paragraph**',
+    '> A muted note',
+    '- bullet one',
+    '* bullet two',
+    '• bullet three',
+    '1. step one',
+    '2) step two',
+    'Term :: text',
+    'Empty ::',
+    'Second :: row',
+    '[[box]]',
+    '### Inside',
+    'Plan :: Basic',
+    '[[packages]]',
+    '---',
+    '[[/box]]',
+    '[[statement]]',
+    'Statement paragraph.',
+    '[[/statement]]',
+    '[[/box]]',
+    '---',
+    '# A second level-one heading',
+    '[[ Packages ]]',
+    '[[signatures]]',
+  ].join('\n');
+  const out = pdf.parseAgreementText(text);
+  assert.strictEqual(out.title, 'Title here');
+  assert.deepStrictEqual(out.blocks, [
+    { type: 'para', text: 'Intro line one joins with line two.' },
+    { type: 'heading', level: 2, text: 'Section' },
+    { type: 'para', text: 'Bold paragraph', bold: true },
+    { type: 'note', text: 'A muted note' },
+    { type: 'bullets', items: ['bullet one', 'bullet two', 'bullet three'] },
+    { type: 'steps', items: [{ n: '1', text: 'step one' }, { n: '2', text: 'step two' }] },
+    { type: 'rows', rows: [{ term: 'Term', text: 'text' }, { term: 'Second', text: 'row' }] },
+    { type: 'box', blocks: [{ type: 'heading', level: 3, text: 'Inside' }, { type: 'rows', rows: [{ term: 'Plan', text: 'Basic' }] }] },
+    { type: 'statement', blocks: [{ type: 'para', text: 'Statement paragraph.' }] },
+    { type: 'pagebreak' },
+    { type: 'heading', level: 1, text: 'A second level-one heading' },
+    { type: 'tag', name: 'packages' },
+    { type: 'tag', name: 'signatures' },
+  ]);
 });
 
-t('packageChoiceText / builtinTerms follow the configured packages, tax and legal name', () => {
+t('empty containers are dropped; blank and missing input give no blocks; CRLF is fine', () => {
+  assert.deepStrictEqual(pdf.parseAgreementText('[[box]]\nBlank ::\n[[/box]]\nAfter.').blocks, [{ type: 'para', text: 'After.' }]);
+  assert.deepStrictEqual(pdf.parseAgreementText(''), { title: '', blocks: [] });
+  assert.deepStrictEqual(pdf.parseAgreementText(null), { title: '', blocks: [] });
+  assert.deepStrictEqual(pdf.parseAgreementText('# T\r\nLine\r\n\r\nNext').blocks, [{ type: 'para', text: 'Line' }, { type: 'para', text: 'Next' }]);
+});
+
+t('agreementTextFromTemplate renders Handlebars (locked partials included) before parsing; a broken body is template_invalid', () => {
+  const out = pdf.agreementTextFromTemplate({ body: '# {{brand.legalName}} agreement\n## Tax\n1. Prices are before {{pricing.taxRate}} {{pricing.taxLabel}}.' }, sampleCtx());
+  assert.deepStrictEqual(out, {
+    title: 'Acme Alarms Ltd. agreement',
+    blocks: [
+      { type: 'heading', level: 2, text: 'Tax' },
+      { type: 'steps', items: [{ n: '1', text: 'Prices are before 13% HST.' }] },
+    ],
+  });
+  const partial = pdf.agreementTextFromTemplate({ body: '{{> planAtAGlance}}' }, sampleCtx());
+  assert.strictEqual(partial.blocks[0].type, 'box');
+  assert.deepStrictEqual(pdf.agreementTextFromTemplate({ body: '' }, {}), { title: '', blocks: [] });
+  assert.deepStrictEqual(pdf.agreementTextFromTemplate(null, {}), { title: '', blocks: [] });
+  assert.throws(() => pdf.agreementTextFromTemplate({ body: '{{#if}}' }, {}), (e) => e.code === 'template_invalid');
+});
+
+// ===========================================================================
+group('the default agreement, the built-in wording and the fallbacks');
+
+t('default agreement, online (lot client): plan box with every plan row, online-signing rights, no statement, equipment wording verbatim, fixed parts once', () => {
+  const d = pdf.agreementData(contract(two), { setting: SETTING });
+  assert.deepStrictEqual(boxRows(d).slice(0, 4), [
+    ['Plans offered', '2 plans. You choose one when you sign (see "Your plan choice").'],
+    ['Basic Monitoring', '$28.24 a month ($24.99 + HST $3.25)'],
+    ['Smart Monitoring', '$37.28 a month ($32.99 + HST $4.29)'],
+    ['One-time fees', 'None under this agreement'],
+  ]);
+  assert.ok(boxRows(d).some(([term, text]) => term === 'Monitoring centre' && text === 'Example Monitoring Centre'));
+  assert.ok(!d.blocks.some((b) => b.type === 'statement'), 'online agreements carry no statutory statement');
+  const headings = d.blocks.filter((b) => b.type === 'heading').map((b) => b.text);
+  assert.ok(headings.includes('Signing online: your review, your copy and your rights'));
+  assert.ok(headings.includes('Your plan choice') && headings.includes('Signatures'));
+  const paras = d.blocks.filter((b) => b.type === 'para').map((b) => b.text);
+  assert.ok(paras.includes(pdf.EQUIPMENT_TEXT), 'the addendum wording verbatim');
+  assert.ok(d.blocks.some((b) => b.type === 'note' && b.text === pdf.EQUIPMENT_PRICE_NOTE));
+  assert.ok(!paras.includes(CUSTOM_EQUIPMENT_TEXT));
+  assert.strictEqual(d.blocks.filter((b) => b.type === 'tag' && b.name === 'packages').length, 1);
+  assert.strictEqual(d.blocks.filter((b) => b.type === 'tag' && b.name === 'signatures').length, 1);
+  assert.ok(!/24\.99|32\.99|Basic Monitoring/.test(DEFAULTS.agreement.body), 'no literal price or plan name in the template source');
+  assert.ok(!JSON.stringify(d.blocks).includes('{{'), 'every placeholder rendered');
+});
+
+t('default agreement, in person: the box points to page 2, the statement is a block, no online-signing section; custom client: own-equipment wording', () => {
+  const d = pdf.agreementData(contract(two, { signingMode: 'in_person' }), { setting: SETTING });
+  const box = d.blocks.find((b) => b.type === 'box');
+  assert.deepStrictEqual(box.blocks[box.blocks.length - 1], { type: 'heading', level: 3, text: 'Your rights under the Consumer Protection Act, 2002 are on page 2 of this agreement.' });
+  const statement = d.blocks.find((b) => b.type === 'statement');
+  assert.deepStrictEqual(statement.blocks, pdf.parseAgreementText(STATUTORY_STATEMENT).blocks, 'the statement word for word');
+  assert.ok(d.blocks.indexOf(statement) === d.blocks.indexOf(box) + 1, 'right after the plan box');
+  assert.ok(!d.blocks.some((b) => b.type === 'heading' && /Signing online/.test(b.text)));
+
+  const custom = pdf.agreementData(
+    contract(two, { clientType: 'custom', lot: null, property: { address: '14 Example Avenue', city: 'Anytown', province: 'ON', postalCode: 'A1A 1A1' } }),
+    { setting: SETTING }
+  );
+  const paras = custom.blocks.filter((b) => b.type === 'para').map((b) => b.text);
+  assert.ok(paras.includes(CUSTOM_EQUIPMENT_TEXT));
+  assert.ok(!paras.includes(pdf.EQUIPMENT_TEXT));
+  assert.ok(!custom.blocks.some((b) => b.type === 'note' && b.text === pdf.EQUIPMENT_PRICE_NOTE));
+  assert.deepStrictEqual(custom.client, { label: '14 Example Avenue, Anytown', addressLines: ['14 Example Avenue', 'Anytown, ON A1A 1A1'], isCustom: true });
+});
+
+t('packageChoiceText / builtinTerms follow the configured plans, tax and legal name; the plan box quotes the configured catalog', () => {
   const pricing = require('../contracts/pricing');
   assert.strictEqual(
     pdf.packageChoiceText(),
@@ -128,10 +342,12 @@ t('packageChoiceText / builtinTerms follow the configured packages, tax and lega
   );
   assert.strictEqual(pdf.packageChoiceText([]), '');
   assert.strictEqual(pdf.packageChoiceText([{ label: 'Only', desc: '', unitCents: 1000, taxLabel: 'GST' }]), 'Choose between Only. Monitoring is billed monthly under this agreement at $10.00/month for Only, plus GST.');
-  assert.deepStrictEqual(pdf.builtinTerms(null), pdf.TERMS);
+  assert.deepStrictEqual(pdf.builtinTerms(null), [...pdf.TERMS]);
+  assert.strictEqual(pdf.TERMS.length, 5);
   const t2 = pdf.builtinTerms({ pricing: { taxRate: '5%', taxLabel: 'GST' }, brand: { legalName: 'Acme Alarms Ltd.' } });
-  assert.strictEqual(t2[2], 'Prices are shown before 5% GST, which is added to each charge.');
-  assert.strictEqual(t2[5], 'Monitoring may be cancelled by written notice to Acme Alarms Ltd.');
+  assert.strictEqual(t2[1], 'Prices are shown before 5% GST, which is added to each charge.');
+  assert.strictEqual(t2[4], 'You can cancel at any time by contacting Acme Alarms Ltd.', 'one period after a legal name ending in one');
+  assert.strictEqual(pdf.builtinTerms({ brand: { legalName: 'Acme Alarms' } })[4], 'You can cancel at any time by contacting Acme Alarms.');
   try {
     pricing.configure({
       packages: [
@@ -143,161 +359,332 @@ t('packageChoiceText / builtinTerms follow the configured packages, tax and lega
       taxLabel: 'GST',
     });
     assert.strictEqual(pdf.packageChoiceText(), 'Choose between Essential (Monitoring only) or Plus (App and alerts). Monitoring is billed monthly under this agreement at $19.99/month for Essential or $29.99/month for Plus, plus GST.');
-    const templates = require('../contracts/templates');
     const ctx = templates.buildContext({ contract: contract(two), setting: {} });
     assert.strictEqual(ctx.pricing.packagesLine, '$19.99/month for Essential or $29.99/month for Plus');
-    assert.deepStrictEqual(ctx.packages.map((p) => p.key), ['essential', 'plus'], 'disabled packages are not offered');
-    const d = pdf.agreementData(contract(two), { template: require('../contracts/templateDefaults').DEFAULTS.agreement, ctx });
-    assert.ok(d.sections[0].paragraphs[0].text.includes('$19.99/month for Essential or $29.99/month for Plus, plus GST.'), d.sections[0].paragraphs[0].text);
-    assert.ok(!d.sections[0].paragraphs[0].text.includes('Basic Monitoring'));
+    assert.deepStrictEqual(ctx.packages.map((p) => p.key), ['essential', 'plus'], 'disabled plans are not offered');
+    const d = pdf.agreementData(contract(two), { setting: SETTING });
     assert.deepStrictEqual(d.packages.map((q) => q.package), ['essential', 'plus']);
+    assert.deepStrictEqual(boxRows(d).slice(1, 3), [
+      ['Essential', `${d.packages[0].line.match(/= (\$[\d.]+)\/month/)[1]} a month ($19.99 + GST $1.00)`],
+      ['Plus', `${d.packages[1].line.match(/= (\$[\d.]+)\/month/)[1]} a month ($29.99 + GST $1.50)`],
+    ]);
+    assert.strictEqual(d.taxLabel, 'GST');
+    assert.strictEqual(d.taxRate, '5%');
+    assert.ok(!JSON.stringify(d.blocks).includes('Basic Monitoring'));
   } finally {
     pricing.resetToDefaults();
   }
 });
 
-t('package lines carry price + 13% HST = total from pricing.js', () => {
-  const text = allText(twoRuns);
-  assert.ok(text.includes('Basic Monitoring – $24.99/month + 13% HST ($3.25) = $28.24/month'));
-  assert.ok(text.includes('Smart Monitoring – $32.99/month + 13% HST ($4.29) = $37.28/month'));
-  assert.ok(text.includes('Basic Monitoring') && text.includes('$24.99/month') && text.includes('$3.25') && text.includes('$28.24/month'));
-  assert.ok(text.includes('Smart Monitoring') && text.includes('$32.99/month') && text.includes('$4.29') && text.includes('$37.28/month'));
-});
+t('a broken stored template falls back to the default agreement; with the default unusable too, the built-in wording (configured prices, tax, legal name)', async () => {
+  let d;
+  let warned = await quiet(() => {
+    d = pdf.agreementData(contract(two), { template: { body: '{{#each' }, setting: SETTING });
+  });
+  assert.strictEqual(d.source, 'default');
+  assert.strictEqual(d.title, 'Alarm Monitoring Agreement');
+  assert.match(warned, /\[contracts\] agreement template unusable, using the default agreement/);
+  // renders but fails at run time (unknown helper): the same fallback
+  await quiet(() => {
+    d = pdf.agreementData(contract(two), { template: { body: '# T\n{{foo bar}}' }, setting: SETTING });
+  });
+  assert.strictEqual(d.source, 'default');
+  // renders to nothing: the default too
+  assert.strictEqual(pdf.agreementData(contract(two), { template: { body: '{{#if nothing}}x{{/if}}' }, setting: SETTING }).source, 'default');
+  // a stored template that renders is used as it is
+  assert.strictEqual(pdf.agreementData(contract(two), { template: { body: '# Mine\nText.' }, setting: SETTING }).source, 'template');
 
-t('billing terms are printed', () => {
-  const text = allText(twoRuns);
-  for (const line of pdf.TERMS) {
-    assert.ok(text.includes(line.slice(0, 40)), `missing term "${line.slice(0, 40)}"`);
+  const realDefault = templateDefaults.defaultTemplate;
+  templateDefaults.defaultTemplate = (key) => (key === 'agreement' ? { body: '{{#if}}' } : realDefault(key));
+  try {
+    warned = await quiet(() => {
+      d = pdf.agreementData(contract(two, { status: 'sent', envelope: { status: 'sent' }, priceTable: pdf.buildPriceTable() }), { template: { body: '{{#each' }, ctx: sampleCtx() });
+    });
+    assert.match(warned, /default agreement unusable, using the built-in wording/);
+    assert.strictEqual(d.source, 'builtin');
+    assert.strictEqual(d.title, pdf.TITLE);
+    assert.deepStrictEqual(d.blocks[0], { type: 'heading', level: 2, text: 'Your equipment' });
+    assert.strictEqual(d.blocks[1].text, `${pdf.EQUIPMENT_TEXT} ${pdf.packageChoiceText(d.priceTable)}`);
+    assert.ok(d.blocks[1].text.includes('$24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring, plus HST.'));
+    assert.deepStrictEqual(d.blocks[2], { type: 'note', text: pdf.EQUIPMENT_PRICE_NOTE });
+    assert.deepStrictEqual(d.blocks[3], { type: 'heading', level: 2, text: 'Billing terms' });
+    const steps = d.blocks[4].items.map((i) => i.text);
+    assert.deepStrictEqual(steps, pdf.builtinTerms(sampleCtx()));
+    assert.ok(steps[4].endsWith('contacting Acme Alarms Ltd.') && steps[1].includes('13% HST'));
+    assert.ok(d.brandLine.startsWith('Acme Alarms Ltd.'), 'the brand line still comes from the context');
+    // the built-in wording still prints, with the fixed parts appended
+    const { runs } = await render(d);
+    assert.ok(has(runs, 'Your plan choice') && has(runs, 'Signatures'));
+    assert.ok(runs.some((r) => r.text === ANCHORS.signHere(2)));
+    // a custom client: no addendum wording
+    await quiet(() => {
+      d = pdf.agreementData(contract(two, { clientType: 'custom', lot: null }), { template: null, setting: SETTING });
+    });
+    assert.strictEqual(d.source, 'builtin');
+    assert.strictEqual(d.blocks[1].text, CUSTOM_EQUIPMENT_TEXT);
+    assert.ok(!d.blocks.some((b) => b.type === 'note'));
+  } finally {
+    templateDefaults.defaultTemplate = realDefault;
   }
 });
 
-t('every anchor is one white 6pt run; signer anchors only for existing signers', () => {
-  const expected = [ANCHORS.packageBasic, ANCHORS.packageSmart];
+// ===========================================================================
+group('buildAgreementPdf: the rendered file');
+
+let remote; // the two-plan online agreement, rendered once
+t('renders a real PDF (compressed and not)', async () => {
+  const data = pdf.agreementData(contract(two), { termsVersion: '2026-11', generatedAt: new Date('2026-11-01T12:00:00Z'), setting: SETTING });
+  const zipped = await pdf.buildAgreementPdf(data);
+  assert.strictEqual(zipped.subarray(0, 4).toString(), '%PDF');
+  remote = await render(data);
+  assert.strictEqual(remote.buf.subarray(0, 4).toString(), '%PDF');
+  assert.ok(remote.buf.toString('latin1').trimEnd().endsWith('%%EOF'));
+  assert.ok(remote.runs.length > 100);
+  assert.ok(remote.pages.length >= 4, `${remote.pages.length} pages`);
+});
+
+t('page 1: brand band, title, the parties, the details card, then the plan box', () => {
+  const p1 = remote.pages[0];
+  const text = allText(p1);
+  for (const s of [
+    'Acme Alarms',
+    '416-555-0100',
+    'office@example.com',
+    'Alarm Monitoring Agreement',
+    'Between you and Acme Alarms Ltd.',
+    'AGREEMENT NO. GA-2026-00006',
+    'PREPARED November 1, 2026',
+    'TERMS VERSION 2026-11',
+    'SIGNING Online',
+    'PROPERTY Lot 0006, Example Heights 12 Example Street, Anytown ON',
+    'HOMEOWNERS Jane Example and John Example',
+    'Your plan at a glance',
+    'Basic Monitoring $28.24 a month ($24.99 + HST $3.25)',
+    'Smart Monitoring $37.28 a month ($32.99 + HST $4.29)',
+  ]) {
+    assert.ok(text.includes(s), `page 1 is missing "${s}"`);
+  }
+  const title = p1.find((r) => r.text === 'Alarm Monitoring Agreement');
+  assert.strictEqual(title.size, 20);
+  assert.ok(text.indexOf('HOMEOWNERS') < text.indexOf('Your plan at a glance'), 'the box follows the details card');
+});
+
+t('body: numbered sections, equipment wording verbatim, the $980 note, the plan table from the price rows, two signer cards, no company card', () => {
+  const { runs } = remote;
+  const text = allText(runs);
+  assert.ok(text.includes('1. Signing online: your review, your copy and your rights'), 'sections are numbered');
+  assert.ok(text.includes('2. Who this agreement is between'));
+  assert.ok(has(runs, pdf.EQUIPMENT_TEXT), 'equipment text not verbatim');
+  assert.ok(has(runs, pdf.EQUIPMENT_PRICE_NOTE));
+  assert.ok(text.includes('$980.00'));
+  assert.ok(!/\$\d+\.\d\d\/month/.test(pdf.EQUIPMENT_TEXT), 'no price literal in the equipment constant');
+  // the plan table: one row per price row, the tax column named after the rows
+  assert.ok(has(runs, 'Signer 1 (Jane Example) chooses one plan when signing. Prices are per month, in Canadian dollars.'));
+  assert.ok(text.includes('PLAN MONTHLY FEE HST (13%) TOTAL A MONTH'));
+  // each row: radio anchor, plan name, description, fee, tax, total
+  assert.ok(text.includes('\\gpk1\\ Basic Monitoring Monitoring, no app functionality $24.99 $3.25 $28.24'), 'basic row');
+  assert.ok(text.includes('\\gpk2\\ Smart Monitoring Monitoring + mobile app control & notifications $32.99 $4.29 $37.28'), 'smart row');
+  assert.ok(has(runs, 'By signing, each person below agrees to this agreement and to the plan chosen above.'));
+  assert.ok(text.includes('Signer 1: Jane Example') && text.includes('Signer 2: John Example'));
+  assert.ok(!text.includes('Authorized representative'), 'online agreements have no company card');
+  assert.ok(!text.includes('{{') && !text.includes('PLACEHOLDER'));
+  assert.ok(!has(runs, 'Your Rights under the Consumer Protection Act, 2002'), 'no statement online');
+});
+
+t('every anchor is one white 6pt run; plan anchors once each; signer anchors only for existing signers; no company anchors online', () => {
+  const { runs } = remote;
+  const expected = [ANCHORS.packageFor(1), ANCHORS.packageFor(2)];
   for (const n of [1, 2]) expected.push(ANCHORS.signHere(n), ANCHORS.fullName(n), ANCHORS.dateSigned(n));
   for (const a of expected) {
-    const run = twoRuns.find((r) => r.text === a);
-    assert.ok(run, `anchor ${a} missing`);
-    assert.strictEqual(run.fill, '1 1 1', `anchor ${a} is not white`);
-    assert.strictEqual(run.size, 6, `anchor ${a} is not 6pt`);
+    const found = runs.filter((r) => r.text === a);
+    assert.strictEqual(found.length, 1, `anchor ${a} printed ${found.length} times`);
+    assert.strictEqual(found[0].fill, WHITE, `anchor ${a} is not white`);
+    assert.strictEqual(found[0].size, 6, `anchor ${a} is not 6pt`);
   }
-  for (const a of [ANCHORS.signHere(3), ANCHORS.fullName(3), ANCHORS.dateSigned(3)]) {
-    assert.ok(!twoRuns.some((r) => r.text.includes(a)), `unexpected ${a}`);
+  for (const a of [ANCHORS.signHere(3), ANCHORS.fullName(3), ANCHORS.dateSigned(3), ANCHORS.companySignHere, ANCHORS.companyName, ANCHORS.companyDate]) {
+    assert.ok(!runs.some((r) => r.text.includes(a)), `unexpected ${a}`);
   }
-  // Visible text is never white.
-  assert.ok(twoRuns.filter((r) => r.fill === '1 1 1').every((r) => r.text.startsWith('\\g')));
+  assert.deepStrictEqual(anchorRuns(runs).map((r) => r.text).sort(), expected.slice().sort(), 'no other anchor');
+  // Visible text is never pure white.
+  assert.ok(runs.filter((r) => r.fill === WHITE).every((r) => r.text.startsWith('\\g')));
 });
 
-t('one signer → only \\gsig1\\ (non-signing and email-less purchasers get no block)', async () => {
-  const buf = await pdf.buildAgreementPdf(
+t('footer on every page: the legal name and "Agreement GA-… · page x of y", drawn last; a draft without a number says so', async () => {
+  const n = remote.pages.length;
+  remote.pages.forEach((runs, i) => {
+    const last = runs[runs.length - 1];
+    assert.strictEqual(last.text, `Agreement GA-2026-00006 · page ${i + 1} of ${n}`);
+    assert.strictEqual(runs[runs.length - 2].text, 'Acme Alarms Ltd.');
+    assert.strictEqual(runs.filter((r) => / · page \d+ of \d+$/.test(r.text)).length, 1);
+  });
+  const draft = await render(pdf.agreementData(contract(two, { number: '' }), { setting: SETTING }));
+  assert.ok(allText(draft.pages[0]).includes('AGREEMENT NO. Draft'));
+  assert.strictEqual(draft.pages[0][draft.pages[0].length - 1].text, `Draft agreement · page 1 of ${draft.pages.length}`);
+});
+
+t('one signer → only signer 1 anchors; a purchaser who does not sign is still listed', async () => {
+  const { runs } = await render(
     pdf.agreementData(
       contract([
-        { name: 'Solo Buyer', email: 'solo@example.com' },
+        { name: 'Jane Example', email: 'jane@example.com' },
         { name: 'Listed Only', email: 'listed@example.com', signs: false },
         { name: 'No Email', email: '' },
-      ])
-    ),
-    { compress: false }
+      ]),
+      { setting: SETTING }
+    )
   );
-  const runs = textRuns(buf);
   assert.ok(runs.some((r) => r.text === ANCHORS.signHere(1)));
   assert.ok(!runs.some((r) => r.text === ANCHORS.signHere(2)));
-  assert.ok(allText(runs).includes('Listed Only')); // still listed as a purchaser
+  assert.ok(allText(runs).includes('Jane Example, Listed Only and No Email'), 'every purchaser is listed on page 1');
 });
 
-t('renderAgreementForContract uses the contract termsVersion without a DB', async () => {
-  const buf = await pdf.renderAgreementForContract({ ...contract(two), termsVersion: '2027-01' });
-  assert.strictEqual(buf.subarray(0, 4).toString(), '%PDF');
-});
-
-group('agreementTextFromTemplate (template-driven wording)');
-
-const templates = require('../contracts/templates');
-const { DEFAULTS } = require('../contracts/templateDefaults');
-const sampleCtx = () => templates.buildContext({ contract: { ...contract(two), package: 'smart' }, setting: { alarm: { brand: { legalName: 'Acme Alarms Ltd.' }, taxLabel: 'HST', taxBps: 1300 } } });
-
-t('parses title, sections, muted notes and numbered terms; ignores tags and page breaks', () => {
-  const body = [
-    '# {{brand.legalName}} — Monitoring Agreement',
-    'Intro line one',
-    'joins with line two.',
-    '[[property]]',
-    '---',
-    '## Equipment',
-    'Para A.',
-    '',
-    'Para B.',
-    '> Small note about {{pricing.taxLabel}}.',
-    '## Terms of billing',
-    '1. First term.',
-    '2) Second term.',
-    '[[signatures]]',
-  ].join('\n');
-  const t1 = pdf.agreementTextFromTemplate({ body }, sampleCtx());
-  assert.strictEqual(t1.title, 'Acme Alarms Ltd. — Monitoring Agreement');
-  assert.deepStrictEqual(t1.intro, [{ text: 'Intro line one joins with line two.', muted: false }]);
-  assert.deepStrictEqual(t1.sections, [
-    { heading: 'Equipment', paragraphs: [{ text: 'Para A.', muted: false }, { text: 'Para B.', muted: false }, { text: 'Small note about HST.', muted: true }] },
+t('one plan: a "Your plan" box with the amounts, no choice and no plan anchor', async () => {
+  const d = pdf.agreementData(sentWith(ONE_ROW), { setting: SETTING });
+  assert.deepStrictEqual(boxRows(d).slice(0, 2), [
+    ['Plan', 'Smart Monitoring, monitoring only'],
+    ['Monthly total', '$37.28 ($32.99 + HST $4.29), charged to your card each month'],
   ]);
-  assert.deepStrictEqual(t1.terms, ['First term.', 'Second term.']);
-  assert.strictEqual(t1.termsHeading, 'Terms of billing');
-  assert.deepStrictEqual(t1.paragraphs, ['Para A.', 'Para B.', 'Small note about HST.']);
-  assert.deepStrictEqual(pdf.agreementTextFromTemplate({ body: '' }, {}), { title: '', intro: [], sections: [], paragraphs: [], terms: [], termsHeading: '' });
-});
-
-t('the default agreement template carries the brand, the equipment wording and five terms', () => {
-  const t1 = pdf.agreementTextFromTemplate(DEFAULTS.agreement, sampleCtx());
-  assert.strictEqual(t1.title, 'Acme Alarms Ltd. — Alarm Monitoring Agreement');
-  assert.strictEqual(t1.sections.length, 1);
-  assert.strictEqual(t1.sections[0].heading, 'Alarm system');
-  const equipment = t1.sections[0].paragraphs[0].text;
-  assert.ok(equipment.startsWith(pdf.EQUIPMENT_TEXT), 'addendum wording verbatim');
-  assert.strictEqual(equipment, `${pdf.EQUIPMENT_TEXT} ${pdf.packageChoiceText()}`, 'template and built-in wording agree: configured packages and prices');
-  assert.ok(equipment.includes('$24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring, plus HST.'));
-  assert.ok(!/24\.99|32\.99|Basic Monitoring/.test(DEFAULTS.agreement.body), 'no literal price or package name in the template source');
-  assert.strictEqual(t1.sections[0].paragraphs[1].text, pdf.EQUIPMENT_PRICE_NOTE);
-  assert.strictEqual(t1.sections[0].paragraphs[1].muted, true);
-  assert.strictEqual(t1.terms.length, 5);
-  assert.ok(!t1.terms.some((x) => /PLACEHOLDER/.test(x)));
-  assert.ok(t1.terms[4].includes('Acme Alarms Ltd.'));
-  assert.ok(t1.terms[1].includes('13% HST'));
-});
-
-t('a broken template throws template_invalid; agreementData then falls back to the constants', () => {
-  assert.throws(() => pdf.agreementTextFromTemplate({ body: '{{#if}}' }, {}), (e) => e.code === 'template_invalid');
-  const d = pdf.agreementData(contract(two), { template: { body: '{{#each' }, ctx: sampleCtx() });
-  assert.strictEqual(d.title, pdf.TITLE);
-  assert.deepStrictEqual(d.terms, pdf.builtinTerms(sampleCtx()), 'built-in terms with the configured tax + legal name');
-  assert.ok(d.terms[5].includes('Acme Alarms Ltd.') && d.terms[2].includes('13% HST'));
-  assert.ok(d.sections[0].paragraphs[0].text.startsWith(pdf.EQUIPMENT_TEXT));
-  assert.ok(d.sections[0].paragraphs[0].text.includes('$32.99/month for Smart Monitoring, plus HST.'), 'built-in wording prints the configured prices');
-  assert.ok(d.brandLine.startsWith('Acme Alarms Ltd.'), 'brand line still comes from the context');
-  // a template that renders but fails at run time (unknown helper) also falls back
-  const d2 = pdf.agreementData(contract(two), { template: { body: '# T\n{{foo bar}}' }, ctx: sampleCtx() });
-  assert.strictEqual(d2.title, pdf.TITLE);
-});
-
-t('agreementData with the template uses its title and terms; the PDF keeps every anchor', async () => {
-  const d = pdf.agreementData(contract(two), { termsVersion: '2026-11', template: DEFAULTS.agreement, ctx: sampleCtx() });
-  assert.strictEqual(d.title, 'Acme Alarms Ltd. — Alarm Monitoring Agreement');
-  assert.strictEqual(d.terms.length, 5);
-  assert.strictEqual(d.termsHeading, 'Billing terms');
-  const buf = await pdf.buildAgreementPdf(d, { compress: false });
-  const runs = textRuns(buf);
+  const { runs } = await render(d);
   const text = allText(runs);
-  assert.ok(text.includes('Acme Alarms Ltd.'));
-  assert.ok(text.includes('written notice to Acme Alarms Ltd.'));
-  assert.ok(!text.includes('PLACEHOLDER'));
-  assert.ok(text.includes('$980.00'));
-  for (const a of [ANCHORS.packageBasic, ANCHORS.packageSmart, ANCHORS.signHere(1), ANCHORS.signHere(2), ANCHORS.fullName(2), ANCHORS.dateSigned(2)]) {
-    const run = runs.find((r) => r.text === a);
-    assert.ok(run && run.fill === '1 1 1' && run.size === 6, `anchor ${a}`);
+  assert.ok(text.includes('YOUR PLAN Smart Monitoring'));
+  assert.ok(text.includes('Monthly fee $32.99 HST (13%) $4.29 Total each month $37.28'));
+  assert.ok(text.includes('Your plan') && !text.includes('Your plan choice'));
+  assert.ok(!text.includes('chooses one plan'));
+  assert.ok(has(runs, 'agrees to this agreement and to the plan above.'));
+  assert.ok(!runs.some((r) => r.text.startsWith('\\gpk')), 'no radio for a plan that is not a choice');
+});
+
+t('a custom plan row gets a plan anchor like a catalog row: one per row, by position (the radio values are the row keys)', async () => {
+  const { runs } = await render(
+    pdf.agreementData(sentWith([ONE_ROW[0], { package: 'c_gold01', label: 'Gold Plan', desc: '', unitCents: 4500, taxBps: 1300 }]), { setting: SETTING })
+  );
+  assert.deepStrictEqual(anchorRuns(runs).filter((r) => r.text.startsWith('\\gpk')).map((r) => r.text), [ANCHORS.packageFor(1), ANCHORS.packageFor(2)]);
+  assert.ok(allText(runs).includes('Gold Plan $45.00 $5.85 $50.85'));
+});
+
+t('in person: "In person", radios, signer anchors and the company countersignature (\\gcsig\\ \\gcnam\\ \\gcdat\\)', async () => {
+  const { runs } = await render(pdf.agreementData(contract(two, { signingMode: 'in_person' }), { setting: SETTING }));
+  const text = allText(runs);
+  assert.ok(text.includes('SIGNING In person'));
+  assert.ok(text.includes('For Acme Alarms Ltd.') && text.includes('Authorized representative'));
+  for (const a of [ANCHORS.packageFor(1), ANCHORS.packageFor(2), ANCHORS.signHere(1), ANCHORS.signHere(2), ANCHORS.companySignHere, ANCHORS.companyName, ANCHORS.companyDate]) {
+    const found = runs.filter((r) => r.text === a);
+    assert.strictEqual(found.length, 1, `anchor ${a}`);
+    assert.ok(found[0].fill === WHITE && found[0].size === 6, `anchor ${a} is not white 6pt`);
   }
 });
 
-t('renderAgreementForContract renders the default template without a DB (no Genius wording)', async () => {
-  const buf = await pdf.renderAgreementForContract({ ...contract(two), termsVersion: '2027-01' }, { setting: {} });
+t('paper: "On paper", circles instead of radios, a card for every signer (email or not), signed and dated by hand, countersigned', async () => {
+  const { runs } = await render(
+    pdf.agreementData(
+      contract(
+        [
+          { name: 'Jane Example', email: 'jane@example.com' },
+          { name: 'Pat Example', email: '' },
+        ],
+        { signingMode: 'paper' }
+      ),
+      { setting: SETTING }
+    )
+  );
+  const text = allText(runs);
+  assert.ok(text.includes('SIGNING On paper'));
+  assert.ok(has(runs, 'Signer 1 (Jane Example) ticks one plan below.'));
+  assert.ok(!runs.some((r) => r.text.startsWith('\\gpk')), 'no DocuSign radio on paper');
+  assert.ok(text.includes('Signer 1: Jane Example') && text.includes('Signer 2: Pat Example'));
+  assert.ok(has(runs, 'agrees to this agreement and to the plan chosen above. Sign and date by hand.'));
+  assert.ok(text.includes('For Acme Alarms Ltd.'));
+  assert.ok(runs.some((r) => r.text === ANCHORS.companySignHere));
+});
+
+// The statement must start page 2 and be printed whole there (§8.3), at 10pt
+// or more, with page 1 holding the details and the plan box.
+async function assertStatementOnPage2(rows) {
+  const d = pdf.agreementData(rows ? sentWith(rows, { signingMode: 'in_person' }) : contract(two, { signingMode: 'in_person' }), { setting: SETTING });
+  const { pages } = await render(d);
+  const p1 = allText(pages[0]);
+  assert.ok(p1.includes('Your plan at a glance'));
+  for (const r of d.priceTable) assert.ok(squash(p1).includes(squash(r.label)), `page 1 lists ${r.label}`);
+  assert.ok(p1.includes('Your rights under the Consumer Protection Act, 2002 are on page 2 of this agreement.'));
+  const pointer = pages[0].find((r) => r.text.startsWith('Your rights under the Consumer Protection Act'));
+  assert.ok(pointer.size >= 12, 'the pointer is 12 pt');
+  const p2 = pages[1];
+  const body = p2.filter((r) => !/ · page \d+ of \d+$/.test(r.text) && r.text !== 'Acme Alarms Ltd.');
+  assert.strictEqual(body[0].text, 'Your Rights under the Consumer Protection Act, 2002', 'page 2 starts with the statement');
+  const paras = pdf.parseAgreementText(STATUTORY_STATEMENT).blocks.filter((b) => b.type === 'para');
+  assert.strictEqual(paras.length, 7);
+  for (const para of paras) {
+    assert.ok(has(p2, para.text), `page 2 is missing "${para.text.slice(0, 50)}…"`);
+    for (const other of [pages[0], pages[2]]) assert.ok(!has(other, para.text.slice(0, 80)), 'the statement is never split');
+  }
+  const end = body.findIndex((r) => r.text.trim().endsWith('returned to the supplier.'));
+  assert.ok(end > 0);
+  assert.ok(body.slice(0, end + 1).every((r) => r.size >= 10), 'the statement is printed at 10 pt or more');
+  return pages;
+}
+
+t('in person, two plans: the statement is whole on page 2', () => assertStatementOnPage2(null));
+t('in person, one plan: the statement is whole on page 2', () => assertStatementOnPage2(ONE_ROW));
+t('in person, six plans with long names: the plan box stays on page 1 and the statement is whole on page 2', () => assertStatementOnPage2(SIX_ROWS));
+
+t('statement_overflow (409) when page 1 runs over before the statement, or the statement is taller than a page', async () => {
+  const base = pdf.agreementData(contract(two, { signingMode: 'in_person' }), { setting: SETTING });
+  const statement = pdf.parseAgreementText(`[[statement]]\n${STATUTORY_STATEMENT}\n[[/statement]]`).blocks[0];
+  const filler = { type: 'para', text: 'A sentence that makes page one far too long for the statement. '.repeat(90) };
+  await assert.rejects(pdf.buildAgreementPdf({ ...base, blocks: [filler, statement] }), (e) => {
+    assert.strictEqual(e.code, 'statement_overflow');
+    assert.strictEqual(e.status, 409);
+    assert.match(e.message, /must start on page 2/);
+    return true;
+  });
+  const tall = { type: 'statement', blocks: [{ type: 'para', text: 'A statement far longer than any page. '.repeat(400) }] };
+  await assert.rejects(pdf.buildAgreementPdf({ ...base, blocks: [tall] }), (e) => e.code === 'statement_overflow' && /does not fit on one page/.test(e.message));
+  // the same through a stored template and renderAgreementForContract
+  const body = `# Agreement\n${filler.text}\n{{> statutoryStatement}}`;
+  await assert.rejects(
+    pdf.renderAgreementForContract(contract(two, { signingMode: 'in_person' }), { setting: SETTING, template: { body }, freeze: false, logo: null }),
+    (e) => e.code === 'statement_overflow'
+  );
+  // the statement partial prints nothing online, so the same template renders
+  const buf = await pdf.renderAgreementForContract(contract(two), { setting: SETTING, template: { body }, freeze: false, logo: null });
   assert.strictEqual(buf.subarray(0, 4).toString(), '%PDF');
-  const plain = await pdf.renderAgreementForContract({ ...contract(two), termsVersion: '2027-01' }, { setting: {}, template: null });
+});
+
+t('a template written before this layout ([[property]], [[purchasers]], no [[signatures]]) still renders with the fixed parts appended', async () => {
+  const LEGACY_BODY = [
+    '# {{brand.legalName}} — Alarm Monitoring Agreement',
+    '',
+    '[[property]]',
+    '[[purchasers]]',
+    '',
+    '## Alarm system',
+    'Choose between {{#each packages}}{{label}}{{#unless @last}} or {{/unless}}{{/each}}. Monitoring is billed monthly under this agreement at {{pricing.packagesLine}}, plus {{pricing.taxLabel}}.',
+    '',
+    '[[packages]]',
+    '',
+    '## Billing terms',
+    '1. Prices are shown before {{pricing.taxRate}} {{pricing.taxLabel}}, which is added to each charge.',
+    '2. Monitoring may be cancelled by written notice to {{brand.legalName}}.',
+  ].join('\n');
+  const d = pdf.agreementData(contract(two), { template: { body: LEGACY_BODY }, setting: SETTING });
+  assert.strictEqual(d.source, 'template');
+  assert.strictEqual(d.title, 'Acme Alarms Ltd. — Alarm Monitoring Agreement');
+  const { runs } = await render(d);
+  const text = allText(runs);
+  for (const s of ['Project Example Heights', 'Model The Maple', 'Lot 0006', 'Address 12 Example Street, Anytown ON', 'Closing date November 14, 2026']) {
+    assert.ok(text.includes(s), `property row "${s}"`);
+  }
+  assert.ok(text.includes('Jane Example (home@example.com)') && text.includes('John Example (home@example.com)'));
+  assert.ok(has(runs, 'Monitoring is billed monthly under this agreement at $24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring, plus HST.'));
+  assert.ok(text.includes('1. Alarm system') && text.includes('2. Billing terms') && text.includes('3. Signatures'), 'the signatures are appended as a numbered section');
+  assert.ok(has(runs, 'Monitoring may be cancelled by written notice to Acme Alarms Ltd.'));
+  for (const a of [ANCHORS.packageFor(1), ANCHORS.packageFor(2), ANCHORS.signHere(1), ANCHORS.signHere(2)]) assert.ok(runs.some((r) => r.text === a), `anchor ${a}`);
+});
+
+t('renderAgreementForContract without a database: the contract terms version, the default agreement, and the built-in wording (template null)', async () => {
+  const buf = await pdf.renderAgreementForContract({ ...contract(two), termsVersion: '2027-01' }, { setting: SETTING, freeze: false, logo: null });
+  assert.strictEqual(buf.subarray(0, 4).toString(), '%PDF');
+  const plain = await pdf.renderAgreementForContract({ ...contract(two), termsVersion: '2027-01' }, { setting: SETTING, template: null, freeze: false, logo: null });
   assert.strictEqual(plain.subarray(0, 4).toString(), '%PDF');
 });
 
@@ -346,7 +733,7 @@ t("priceTableFor: a draft prints today's prices (fresh); a sent contract prints 
   assert.strictEqual(pdf.storedPriceTable({ priceTable: FROZEN_LOW }).length, 2);
 });
 
-t('a sent contract renders its FROZEN prices after the configured prices change: package lines, built-in wording, template context and the PDF', async () => {
+t('a sent contract renders its FROZEN prices after the configured prices change: plan box, plan table, template context and the PDF', async () => {
   const pricing = require('../contracts/pricing');
   const frozen = pdf.buildPriceTable(); // today: 2499 / 3299
   const sent = { ...contract(two), status: 'sent', envelope: { status: 'sent' }, priceTable: frozen };
@@ -357,13 +744,15 @@ t('a sent contract renders its FROZEN prices after the configured prices change:
         { key: 'smart', label: 'Smart Monitoring', desc: 'Monitoring + mobile app control & notifications', unitCents: 3499 },
       ],
     });
-    const d = pdf.agreementData(sent, { termsVersion: '2026-11' });
+    const d = pdf.agreementData(sent, { termsVersion: '2026-11', setting: SETTING });
     assert.deepStrictEqual(d.packages.map((p) => p.unitCents), [2499, 3299], 'frozen, not the new 2999 / 3499');
     assert.deepStrictEqual(d.priceTable, frozen);
-    assert.ok(d.sections[0].paragraphs[0].text.includes('$24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring'), d.sections[0].paragraphs[0].text);
-    assert.ok(!JSON.stringify(d).includes('$29.99'));
+    assert.deepStrictEqual(boxRows(d).slice(1, 3), [
+      ['Basic Monitoring', '$28.24 a month ($24.99 + HST $3.25)'],
+      ['Smart Monitoring', '$37.28 a month ($32.99 + HST $4.29)'],
+    ]);
+    assert.ok(!JSON.stringify(d).includes('$29.99') && !JSON.stringify(d).includes('$34.99'));
     // the template context on its own quotes today; applyPriceTableToContext pins it to the table
-    const templates = require('../contracts/templates');
     const ctx = templates.buildContext({ contract: sent, setting: {} });
     assert.strictEqual(ctx.pricing.packagesLine, '$29.99/month for Basic Monitoring or $34.99/month for Smart Monitoring');
     const fixed = pdf.applyPriceTableToContext(ctx, frozen);
@@ -375,17 +764,16 @@ t('a sent contract renders its FROZEN prices after the configured prices change:
     assert.strictEqual(fixed.pricing.taxRate, '13%');
     assert.strictEqual(fixed.brand, ctx.brand, 'everything else untouched');
     assert.strictEqual(pdf.applyPriceTableToContext(ctx, []), ctx);
-    // the default template text, rendered through agreementData, quotes the table
-    const dt = pdf.agreementData(sent, { template: require('../contracts/templateDefaults').DEFAULTS.agreement, ctx });
-    assert.ok(dt.sections[0].paragraphs[0].text.includes('$24.99/month for Basic Monitoring'), dt.sections[0].paragraphs[0].text);
-    assert.ok(!JSON.stringify(dt.sections).includes('$29.99'));
-    const buf = await pdf.buildAgreementPdf(dt, { compress: false });
-    const text = allText(textRuns(buf));
-    assert.ok(text.includes('Basic Monitoring – $24.99/month + 13% HST ($3.25) = $28.24/month'));
-    assert.ok(text.includes('Smart Monitoring – $32.99/month + 13% HST ($4.29) = $37.28/month'));
+    // a caller's own context is pinned too (an older template quoting pricing.packagesLine)
+    const dt = pdf.agreementData(sent, { template: { body: '# T\nAt {{pricing.packagesLine}}, plus {{pricing.taxLabel}}.\n[[packages]]' }, ctx });
+    assert.deepStrictEqual(dt.blocks[0], { type: 'para', text: 'At $24.99/month for Basic Monitoring or $32.99/month for Smart Monitoring, plus HST.' });
+    const { runs } = await render(d);
+    const text = allText(runs);
+    assert.ok(text.includes('Basic Monitoring Monitoring, no app functionality $24.99 $3.25 $28.24'));
+    assert.ok(text.includes('Smart Monitoring Monitoring + mobile app control & notifications $32.99 $4.29 $37.28'));
     assert.ok(!text.includes('$29.99') && !text.includes('$34.99'));
     // whereas a DRAFT rendered now prints (and will freeze) the new prices
-    const draft = pdf.agreementData({ ...contract(two), status: 'draft', priceTable: frozen });
+    const draft = pdf.agreementData({ ...contract(two), status: 'draft', priceTable: frozen }, { setting: SETTING });
     assert.deepStrictEqual(draft.packages.map((p) => p.unitCents), [2999, 3499]);
   } finally {
     pricing.resetToDefaults();
@@ -405,25 +793,49 @@ t('renderAgreementForContract freezes the table on a DRAFT (compare-and-set on s
   });
   try {
     let seen = null;
-    const buf = await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: {}, onPriceTable: (rows) => (seen = rows) });
+    let info = null;
+    const buf = await pdf.renderAgreementForContract(
+      { ...contract(two), status: 'draft' },
+      {
+        setting: SETTING,
+        logo: null,
+        onPriceTable: (rows, i) => {
+          seen = rows;
+          info = i;
+        },
+      }
+    );
     assert.strictEqual(buf.subarray(0, 4).toString(), '%PDF');
     assert.strictEqual(writes.length, 1);
     assert.deepStrictEqual(writes[0].filter, { _id: '6560a0000000000000000001', status: 'draft' });
     assert.deepStrictEqual(writes[0].update.$set.priceTable.map((r) => [r.package, r.unitCents, r.totalCents]), [['basic', 2499, 2824], ['smart', 3299, 3728]]);
     assert.strictEqual(writes[0].update.$set.priceTableAt.toISOString(), '2026-12-14T15:00:00.000Z');
     assert.deepStrictEqual(seen, writes[0].update.$set.priceTable);
+    assert.deepStrictEqual(info, { fresh: true, frozen: true });
     // sent: no write, the frozen table is what prints
     writes.length = 0;
     let rows = null;
-    await pdf.renderAgreementForContract({ ...contract(two), status: 'sent', envelope: { status: 'sent' }, priceTable: FROZEN_LOW }, { setting: {}, onPriceTable: (r) => (rows = r) });
+    await pdf.renderAgreementForContract(
+      { ...contract(two), status: 'sent', envelope: { status: 'sent' }, priceTable: FROZEN_LOW },
+      {
+        setting: SETTING,
+        logo: null,
+        onPriceTable: (r, i) => {
+          rows = r;
+          info = i;
+        },
+      }
+    );
     assert.strictEqual(writes.length, 0);
     assert.deepStrictEqual(rows.map((r) => r.unitCents), [2199, 2999]);
+    assert.deepStrictEqual(info, { fresh: false, frozen: false });
     // freeze:false for callers that store the rows themselves
-    await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: {}, freeze: false });
+    await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: SETTING, freeze: false, logo: null, onPriceTable: (r, i) => (info = i) });
     assert.strictEqual(writes.length, 0);
+    assert.deepStrictEqual(info, { fresh: true, frozen: false });
     // no database: no write, still a PDF
     pdf._deps.dbReady = () => false;
-    assert.strictEqual((await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: {} })).subarray(0, 4).toString(), '%PDF');
+    assert.strictEqual((await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: SETTING, logo: null })).subarray(0, 4).toString(), '%PDF');
     assert.strictEqual(writes.length, 0);
     // a failing write is a warning, never a failed render
     pdf._deps.dbReady = () => true;
@@ -432,16 +844,9 @@ t('renderAgreementForContract freezes the table on a DRAFT (compare-and-set on s
         throw new Error('db down');
       },
     });
-    const realWarn = console.warn;
-    let warned = '';
-    console.warn = (...a) => {
-      warned += a.join(' ');
-    };
-    try {
-      assert.strictEqual((await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: {} })).subarray(0, 4).toString(), '%PDF');
-    } finally {
-      console.warn = realWarn;
-    }
+    const warned = await quiet(async () => {
+      assert.strictEqual((await pdf.renderAgreementForContract({ ...contract(two), status: 'draft' }, { setting: SETTING, logo: null })).subarray(0, 4).toString(), '%PDF');
+    });
     assert.match(warned, /freeze the agreement price table/);
     assert.strictEqual(await pdf.freezePriceTable('x', []), false, 'nothing to freeze');
   } finally {
