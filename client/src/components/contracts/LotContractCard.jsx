@@ -1,22 +1,34 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { GuardedLink } from '../Access.jsx';
 import { api } from '../../api';
-import { fmtDateTime } from '../../time';
 import Tile from '../Tile.jsx';
 import ContractSendModal from './ContractSendModal.jsx';
+import RefreshButton from './RefreshButton.jsx';
+import useAutoRefresh from './useAutoRefresh.js';
 import { ActionDialog } from './dialog.jsx';
+import { ContractStatusChip, ENVELOPE_META, SignerChip, StatusChip, downloadFile, fmtMoney, packageLine, usePricingConfig } from './bits.jsx';
 import {
-  ContractStatusBadge,
-  EnvelopeBadge,
-  SignerBadge,
-  SIGNING_MODE_LABEL,
-  downloadFile,
-  fmtMoney,
-  packageLine,
-  usePricingConfig,
-} from './bits.jsx';
-import { EVENT_ACTOR_LABEL, ROLE_LABEL, copyText, errText, fmtDay, fmtDayIn, openAfter, packageOptions, packagesPhrase, plural, pricingFromAlarm, waitText, toDateInput, todayInput } from './fmt.js';
+  EVENT_ACTOR_LABEL,
+  ROLE_LABEL,
+  copyText,
+  dayText,
+  eventMessage,
+  eventMeta,
+  fmtDay,
+  fmtDayIn,
+  packageOptions,
+  packagesPhrase,
+  plural,
+  pricingFromAlarm,
+  sentence,
+  toDateInput,
+  todayInput,
+  whenText,
+} from './fmt.js';
+import { staffErr } from './detail/errors.js';
+import { statusLine } from './detail/nextAction.js';
+import { pdfOpener, useCompanyName } from './detail/parts.jsx';
 import { InstallBadge } from './AlarmAccountCard.jsx';
 import './ct-admin.css';
 import './ct-account.css';
@@ -40,17 +52,19 @@ import './ct-account.css';
 //     once one is out for signing or signed)
 //   always → last 5 events and a link to the full contract
 //
-// After an envelope action the card re-reads the lot every 10 s for 3 min
-// (status changes arrive from DocuSign Connect / the poller, not from the
-// click), then stops; Refresh asks DocuSign directly.
+// Status words, the one-line summary and the next steps use the contract
+// page's language (bits.jsx CONTRACT_STATUS_META, detail/nextAction.js
+// statusLine); the steps that need the contract page (start again, the pay
+// link, monitoring live, countersigning) link to it and open there. While an
+// agreement is out for signature or waiting for payment the card re-reads
+// the lot every 60 s while the page is visible (useAutoRefresh); the
+// refresh icon asks DocuSign directly (RefreshButton, §9).
 //
 // Package names, today's prices and the tax label come from the configured
 // packages (the `alarm` settings block the lot page passes, else the shared
 // usePricingConfig read) and from the contract's own pricing snapshot — never
 // from the code defaults. Confirmations (reopen, void, delete, send reminder)
 // are ActionDialog instances, not window.confirm / prompt.
-const POLL_MS = 10_000;
-const POLL_FOR_MS = 180_000;
 // Contract states in which the server lets a lot be reopened
 // (services/contracts/status.js canReopenLot; with no contract it always can).
 const REOPENABLE = ['draft', 'declined', 'voided'];
@@ -71,6 +85,14 @@ function Field({ label, children }) {
     </div>
   );
 }
+
+// DocuSign envelope status as a chip tone (the label comes from ENVELOPE_META).
+const ENVELOPE_TONE = { created: 'neutral', sent: 'info', delivered: 'info', completed: 'ok', declined: 'err', voided: 'muted' };
+
+// How the clients sign, in the contract page's words (OverviewTab). The lot
+// summary does not say who emails the links (the app or DocuSign), so the
+// remote wording names neither.
+const MODE_TEXT = { remote: 'Remote, from a link', in_person: 'In person, on this device', paper: 'On paper' };
 
 // ContractEvent.type → [label, icon, tone]. The label is the fallback when an
 // event carries no message and the small tag under each line; the tone
@@ -251,16 +273,18 @@ export function EventList({ events, tz, limit }) {
   return (
     <div className="ct-events">
       {list.map((e) => {
-        const [label, icon, tone] = EVENT_META[e.type] || [String(e.type || '').replace(/_/g, ' '), 'file', ''];
+        // fmt.js eventMeta: the label, icon and tone of every event type
+        // (and of the kinds inside email_sent / admin_action / portal_request).
+        const { label, icon, tone } = eventMeta(e);
         return (
           <div key={e._id} className="timeline-item">
             <span className={`ct-event-icon${tone ? ` is-${tone}` : ''}`} aria-hidden="true">
               <EventIcon name={icon} />
             </span>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div className="ct-event-msg">{e.message || label}</div>
+              <div className="ct-event-msg">{eventMessage(e) || label}</div>
               <div className="ct-event-meta">
-                {fmtDateTime(e.createdAt, tz)} · {EVENT_ACTOR_LABEL[e.actor] || e.actor}
+                {whenText(e.createdAt, tz)} · {EVENT_ACTOR_LABEL[e.actor] || e.actor}
                 {e.actorName ? ` (${e.actorName})` : ''} · <span className="ct-event-type">{label}</span>
               </div>
             </div>
@@ -273,6 +297,9 @@ export function EventList({ events, tz, limit }) {
 
 export default function LotContractCard({ lot, contract, alarm, tz, onChanged }) {
   const c = contract;
+  const navigate = useNavigate();
+  // Steps that live on the contract page open there (its dialogs).
+  const openOnPage = (open) => navigate(`/contracts/${c._id}`, { state: { open } });
   const closing = lot.closing || {};
   const [closingDate, setClosingDate] = useState(todayInput());
   // 'YYYY-MM-DD' while the closing date is being changed, else null.
@@ -285,49 +312,25 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   const [consentUrl, setConsentUrl] = useState('');
   const [modal, setModal] = useState(false);
   const [pkg, setPkg] = useState({ package: '', note: '' });
-  const [polling, setPolling] = useState(false);
   const [payLink, setPayLink] = useState('');
+  const company = useCompanyName();
   // The confirm dialog that is open: { kind: 'reopen' | 'void' | 'delete' | 'reminder' }.
   const [dialog, setDialog] = useState(null);
-  const pollRef = useRef({ timer: null, until: 0 });
   // Configured packages + tax: the lot page's settings block when it has
   // them, else the shared (cached) read; defaults until either answers.
   const sharedPricing = usePricingConfig();
   const ownPricing = useMemo(() => (alarm && Array.isArray(alarm.packages) && alarm.packages.length ? pricingFromAlarm(alarm) : null), [alarm]);
   const pricing = ownPricing || sharedPricing;
 
-  // Stop polling on unmount, and as soon as the envelope leaves "sent".
-  useEffect(() => () => clearTimeout(pollRef.current.timer), []);
   useEffect(() => {
     if (newDate == null && focusChange.current) {
       focusChange.current = false;
       if (changeBtnRef.current) changeBtnRef.current.focus();
     }
   }, [newDate]);
-  useEffect(() => {
-    if (polling && c && c.status !== 'sent') stopPolling();
-  }, [c && c.status]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  function stopPolling() {
-    clearTimeout(pollRef.current.timer);
-    pollRef.current.timer = null;
-    setPolling(false);
-  }
-  function startPolling() {
-    clearTimeout(pollRef.current.timer);
-    pollRef.current.until = Date.now() + POLL_FOR_MS;
-    setPolling(true);
-    const tick = async () => {
-      try {
-        await onChanged();
-      } catch {
-        /* keep polling */
-      }
-      if (Date.now() < pollRef.current.until) pollRef.current.timer = setTimeout(tick, POLL_MS);
-      else setPolling(false);
-    };
-    pollRef.current.timer = setTimeout(tick, POLL_MS);
-  }
+  // Re-read while something can change without a click here (a signer, a
+  // payment), and never while a dialog is open.
+  useAutoRefresh(() => onChanged(), 60000, { enabled: Boolean(c) && ['sent', 'awaiting_payment'].includes(c.status) && !modal && !dialog });
 
   async function act(kind, fn, okMsg) {
     setBusy(kind);
@@ -340,7 +343,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
       await onChanged();
       return r;
     } catch (e) {
-      setMsg(`Error: ${errText(e)}`);
+      setMsg(`Error: ${staffErr(e)}`);
       setConsentUrl((e.data && e.data.consentUrl) || '');
       return null;
     } finally {
@@ -370,24 +373,10 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   }
 
   // --- envelope ------------------------------------------------------------
-  function send() {
-    act('send', () => post('send'), 'Sent for signature. Status updates appear here automatically.').then((r) => r && startPolling());
-  }
   function resend() {
-    act('resend', () => post('resend'), 'DocuSign emailed the current signer again.').then((r) => r && startPolling());
-  }
-  function refresh() {
-    act('refresh', () => post('refresh'), (r) => {
-      const env = r && r.refresh && r.refresh.envelope;
-      const warn = r && r.refresh && r.refresh.warnings && r.refresh.warnings.length ? ` ${r.refresh.warnings.join('; ')}.` : '';
-      if (env && env.throttled) return `Checked with DocuSign a moment ago; the next check is allowed in ${waitText(env.retryAfter)}.${warn}`;
-      return `Status refreshed.${warn}`;
-    });
+    act('resend', () => post('resend'), c.envelope && c.envelope.delivery === 'app' ? 'The signing email was sent again.' : 'DocuSign emailed the current signer again.');
   }
   const voidIt = () => setDialog({ kind: 'void' });
-  function regenerate() {
-    act('regenerate', () => post('regenerate'), 'A new draft is ready. Check the details and send it.');
-  }
   const del = () => setDialog({ kind: 'delete' });
   // The open ActionDialog's request (same calls and messages as the old
   // window.confirm / prompt flow); the dialog closes whatever the outcome and
@@ -397,8 +386,8 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
     if (!dlg) return;
     if (dlg.kind === 'reopen') await act('reopen', () => api.post(`/api/lots/${lot._id}/closing`, { closed: false }), 'Lot reopened.');
     else if (dlg.kind === 'void') {
-      if (!values.reason) return setMsg('Error: A reason is required to void.');
-      await act('void', () => post('void', { reason: values.reason }), 'Envelope voided.');
+      if (!values.reason) return setMsg('Error: Enter the reason. It stays internal.');
+      await act('void', () => post('void', { reason: values.reason.slice(0, 200) }), 'Agreement voided. The clients can no longer sign it.');
     } else if (dlg.kind === 'delete') await act('delete', () => api.del(`/api/contracts/${c._id}`), 'Draft deleted.');
     else if (dlg.kind === 'reminder') await act('reminder', () => post('send-reminder'), 'Reminder sent.');
     setDialog(null);
@@ -407,10 +396,10 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
     if (dlg.kind === 'reopen') return { title: 'Reopen this lot?', intro: 'The closing date is cleared.', confirmLabel: 'Reopen lot', busyLabel: 'Reopening…' };
     if (dlg.kind === 'void') {
       return {
-        title: 'Void the envelope',
-        intro: 'DocuSign cancels the signing; the purchasers can no longer sign this agreement.',
-        fields: [{ key: 'reason', label: 'Reason for voiding (the purchasers see this in DocuSign)', type: 'textarea', required: true, placeholder: 'e.g. wrong purchaser names; a corrected agreement follows' }],
-        confirmLabel: 'Void envelope',
+        title: `Void ${c.number}?`,
+        intro: `The clients can no longer sign it. DocuSign tells them “${company || 'We'} withdrew this agreement”. The reason you type here stays internal.`,
+        fields: [{ key: 'reason', label: 'Reason (staff only, up to 200 characters)', type: 'textarea', required: true, placeholder: 'For example: wrong plan, a corrected agreement follows' }],
+        confirmLabel: 'Void the agreement',
         busyLabel: 'Voiding…',
         danger: true,
       };
@@ -426,7 +415,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   }
   function preview() {
     setMsg('');
-    openAfter(async () => `/api/contracts/${c._id}/agreement-preview.pdf`).catch((e) => setMsg(`Error: ${errText(e)}`));
+    pdfOpener(`/api/contracts/${c._id}/agreement-preview.pdf`).catch((e) => setMsg(`Error: ${staffErr(e)}`));
   }
 
   // --- after signing -------------------------------------------------------
@@ -449,7 +438,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
     if (!r || !r.url) return;
     const ok = await copyText(r.url);
     setPayLink(ok ? '' : r.url);
-    setMsg(ok ? 'Payment link copied. It opens the homeowner portal’s payment page (login required).' : 'Copy the payment link below.');
+    setMsg(ok ? 'Payment page link copied. The client signs in to the portal to pay.' : 'Copy the payment page link below.');
   }
   function toggle(field, enabled) {
     act(field, () => api.patch(`/api/contracts/${c._id}`, { [field]: { enabled } }), null);
@@ -460,7 +449,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
     try {
       await downloadFile(`/api/contracts/${c._id}/documents/${kind}`, name);
     } catch (e) {
-      setMsg(`Error: ${errText(e)}`);
+      setMsg(`Error: ${staffErr(e)}`);
     }
   }
 
@@ -476,8 +465,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
         onChanged({ full: true });
         if (close) setModal(false);
         if (sent) {
-          setMsg(detail && detail.contract && detail.contract.status === 'awaiting_payment' ? 'Signed agreement recorded.' : 'Sent for signature.');
-          if (detail && detail.contract && detail.contract.status === 'sent') startPolling();
+          setMsg(detail && detail.contract && detail.contract.status === 'sent' ? 'Sent for signature. DocuSign is checked every 5 minutes.' : 'Signed agreement recorded.');
         } else if (close) setMsg('Draft saved.');
       }}
     />
@@ -503,7 +491,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
         </>
       )}
       {payLink && (
-        <input readOnly value={payLink} onFocus={(e) => e.target.select()} style={{ marginTop: 6 }} aria-label="Payment link" />
+        <input readOnly value={payLink} onFocus={(e) => e.target.select()} style={{ marginTop: 6 }} aria-label="Payment page link" />
       )}
     </div>
   );
@@ -651,19 +639,22 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
         <Field label="Agreement">
           <Link to={`/contracts/${c._id}`}>{c.number}</Link>
         </Field>
-        <Field label="Signing">{SIGNING_MODE_LABEL[c.signingMode] || c.signingMode}</Field>
+        <Field label="Signing">{MODE_TEXT[c.signingMode] || c.signingMode}</Field>
         <Field label="Package">{c.package ? packageLine(c, pricing) : <span className="muted">chosen when signing</span>}</Field>
         {c.alarm && (c.alarm.accountNumber || c.alarm.installationStatus) && (
           <Field label="Monitoring account">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               {c.alarm.accountNumber ? <span className="ct-acct-chip">{c.alarm.accountNumber}</span> : <span className="muted">not assigned yet</span>}
-              <InstallBadge status={c.alarm.installationStatus} />
+              {/* The install state matters once there is an account to install. */}
+              {(c.alarm.accountNumber || (c.alarm.installationStatus && c.alarm.installationStatus !== 'pending')) && (
+                <InstallBadge status={c.alarm.installationStatus} />
+              )}
               {c.alarm.installedOn ? <span className="muted" style={{ fontSize: 12 }}>{fmtDay(c.alarm.installedOn)}</span> : null}
             </span>
           </Field>
         )}
         {closing.closed && <Field label="Closing">{fmtDay(closing.closingDate)}</Field>}
-        {c.signedAt && <Field label="Signed">{fmtDay(c.signedAt)}</Field>}
+        {c.signedAt && <Field label="Signed">{dayText(c.signedAt, tz)}</Field>}
       </div>
     );
 
@@ -678,9 +669,15 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
                 {p.email || 'no email'}
                 {p.signs === false ? ' · does not sign' : ''}
               </div>
+              {p.signedAt && p.signStatus !== 'declined' && (
+                <div className="muted" style={{ fontSize: 12 }}>
+                  Signed {c.signingMode === 'paper' ? dayText(p.signedAt, tz) : whenText(p.signedAt, tz)}
+                </div>
+              )}
             </div>
-            {p.signs !== false && <SignerBadge status={p.signStatus} />}
-            {p.signedAt && <span className="muted" style={{ fontSize: 12 }}>{fmtDateTime(p.signedAt, tz)}</span>}
+            {p.signs !== false && (
+              <SignerChip status={p.signStatus} inPerson={c.signingMode === 'in_person' || Boolean(p.inPerson)} delivery={(c.envelope && c.envelope.delivery) || ''} />
+            )}
             {status === 'sent' && a.signing_view && p.inPerson && !['signed', 'completed', 'declined'].includes(p.signStatus) && (
               <button className="small" onClick={() => signNow(p.recipientId)} disabled={!!busy}>
                 {busy === 'sign' ? 'Opening…' : 'Sign now'}
@@ -697,24 +694,19 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
           {head}
           {signerList}
           <div className="ct-actions">
-            {a.edit && (
-              <button className="secondary" onClick={() => setModal(true)} disabled={!!busy}>
-                {c.signingMode === 'paper' ? 'Edit / upload signed copy' : 'Edit'}
+            {(a.edit || a.send || a.manual_signed) && (
+              <button onClick={() => setModal(true)} disabled={!!busy}>
+                {c.signingMode === 'paper' ? 'Record signed copy' : 'Review and send'}
               </button>
             )}
             {c.signingMode !== 'paper' && (
               <button className="secondary" onClick={preview} disabled={!!busy}>
-                Preview PDF
-              </button>
-            )}
-            {a.send && (
-              <button onClick={send} disabled={!!busy}>
-                {busy === 'send' ? 'Sending…' : c.signingMode === 'in_person' ? 'Create for in-person signing' : 'Send for signature'}
+                Preview the agreement
               </button>
             )}
             <div style={{ flex: 1 }} />
             {a.delete && (
-              <button className="danger small" onClick={del} disabled={!!busy}>
+              <button className="secondary small ct-quiet-danger" onClick={del} disabled={!!busy}>
                 Delete draft
               </button>
             )}
@@ -726,25 +718,34 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
       body = (
         <>
           {head}
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, flexWrap: 'wrap' }}>
-            DocuSign: <EnvelopeBadge status={e.status} />
-            {e.sentAt && <span className="muted">sent {fmtDateTime(e.sentAt, tz)}</span>}
-            {e.lastSyncedAt && <span className="muted">· checked {fmtDateTime(e.lastSyncedAt, tz)}</span>}
-            {polling && <span className="muted">· watching for updates…</span>}
+          <div style={{ display: 'flex', columnGap: 16, rowGap: 4, alignItems: 'center', fontSize: 13, flexWrap: 'wrap' }}>
+            <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span>DocuSign</span>
+              {e.status && <StatusChip tone={ENVELOPE_TONE[e.status] || 'neutral'}>{(ENVELOPE_META[e.status] || {}).label || e.status}</StatusChip>}
+              {e.sentAt && <span className="muted">{e.status === 'sent' ? '' : 'sent '}{whenText(e.sentAt, tz)}</span>}
+            </span>
+            {e.lastSyncedAt && (
+              <span className="muted" style={{ whiteSpace: 'nowrap' }}>
+                Last checked {whenText(e.lastSyncedAt, tz)}
+              </span>
+            )}
           </div>
           {signerList}
           <div className="ct-actions">
-            {a.resend && !polling && (
-              <button className="secondary" onClick={resend} disabled={!!busy}>
-                {busy === 'resend' ? 'Resending…' : 'Resend email'}
+            {a.countersign && (
+              <button onClick={() => navigate(`/contracts/${c._id}`)} disabled={!!busy} title="Countersigning opens from the contract page">
+                Countersign on the contract page
               </button>
             )}
-            <button className="secondary" onClick={refresh} disabled={!!busy}>
-              {busy === 'refresh' ? 'Checking…' : 'Refresh status'}
-            </button>
-            {a.void && !polling && (
-              <button className="danger small" onClick={voidIt} disabled={!!busy}>
-                Void
+            {a.resend && c.signingMode !== 'in_person' && (
+              <button className="secondary" onClick={resend} disabled={!!busy}>
+                {busy === 'resend' ? 'Sending…' : 'Resend the signing email'}
+              </button>
+            )}
+            <div style={{ flex: 1 }} />
+            {a.void && (
+              <button className="secondary small ct-quiet-danger" onClick={voidIt} disabled={!!busy}>
+                Void…
               </button>
             )}
           </div>
@@ -757,14 +758,14 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
         <>
           {head}
           <div className="ct-strip">
-            <strong>{status === 'declined' ? 'Declined in DocuSign.' : 'Envelope voided.'}</strong>
-            {reason ? ` Reason: ${reason}` : ''}
+            <strong>{status === 'declined' ? 'Declined.' : 'Voided.'}</strong>
+            {reason ? ` Reason: ${sentence(reason)}` : ''}
           </div>
           {signerList}
           {a.regenerate && (
             <div className="ct-actions">
-              <button onClick={regenerate} disabled={!!busy}>
-                {busy === 'regenerate' ? 'Preparing…' : 'Prepare a new agreement'}
+              <button onClick={() => openOnPage('start_again')} disabled={!!busy}>
+                Start again
               </button>
             </div>
           )}
@@ -776,8 +777,8 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
       const has = (kind) => docs.some((d) => d.kind === kind);
       const portal = c.portal || {};
       const inviteLine = portal.invitedAt
-        ? `Invited ${fmtDateTime(portal.invitedAt, tz)}${portal.inviteCount > 1 ? ` (${portal.inviteCount} times)` : ''} · ${
-            portal.firstLoginAt ? `first login ${fmtDateTime(portal.firstLoginAt, tz)}` : 'not logged in yet'
+        ? `Invited ${whenText(portal.invitedAt, tz)}${portal.inviteCount > 1 ? ` (${portal.inviteCount} times)` : ''} · ${
+            portal.firstLoginAt ? `first login ${whenText(portal.firstLoginAt, tz)}` : 'not logged in yet'
           }`
         : 'Portal invite not sent yet';
       const billingLive = ['active', 'past_due', 'unpaid'].includes(status);
@@ -817,14 +818,14 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
           {status === 'past_due' || status === 'unpaid' ? (
             <div className="ct-strip">
               <strong>{status === 'unpaid' ? 'Unpaid: Stripe stopped retrying.' : 'Payment failed.'}</strong>{' '}
-              {b.lastFailureMessage ? `${b.lastFailureMessage}. ` : ''}
+              {b.lastFailureMessage ? `${sentence(b.lastFailureMessage)} ` : ''}
               {b.missedCount ? `${plural(b.missedCount, 'missed payment')}, ${fmtMoney(b.missedOpenCents)} outstanding.` : ''}
-              {b.nextPaymentAttempt ? ` Next retry ${fmtDateTime(b.nextPaymentAttempt, tz)}.` : ''}
+              {b.nextPaymentAttempt ? ` ${sentence(`Next retry ${whenText(b.nextPaymentAttempt, tz)}`)}` : ''}
             </div>
           ) : null}
 
           {billingLive && (
-            <div className="tiles ct-mini">
+            <div className="tiles ct-mini ct-pair-tiles">
               <Tile
                 label="Next charge"
                 value={b.cancelAtPeriodEnd ? 'Ends' : c.nextChargeAt ? fmtDayIn(c.nextChargeAt, tz) : '—'}
@@ -843,14 +844,8 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
 
           {status === 'canceled' && (
             <div className="ct-strip">
-              <strong>Monitoring cancelled.</strong> To restart it, or for a new owner, prepare a new agreement (edit the purchasers before
-              sending).
-            </div>
-          )}
-
-          {status === 'awaiting_payment' && !c.needsAttention && (
-            <div className="ct-strip warn">
-              Signed{c.signedAt ? ` ${fmtDay(c.signedAt)}` : ''}; waiting for the homeowner to set up payment in the portal.
+              <strong>Monitoring cancelled.</strong> To restart it, or for a new owner, start again from this agreement (you can change the people
+              before sending).
             </div>
           )}
 
@@ -859,6 +854,21 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
           </div>
 
           <div className="ct-actions">
+            {status === 'awaiting_payment' && a.payment_link && !c.needsAttention && (
+              <button onClick={() => openOnPage('send_pay_link')} disabled={!!busy}>
+                Send pay link
+              </button>
+            )}
+            {billingLive && a.monitoring_live && (
+              <button onClick={() => openOnPage('monitoring_live')} disabled={!!busy}>
+                Mark monitoring live
+              </button>
+            )}
+            {status === 'canceled' && a.regenerate && (
+              <button onClick={() => openOnPage('start_again')} disabled={!!busy}>
+                Start again
+              </button>
+            )}
             {has('agreement_signed') && (
               <button className="secondary small" onClick={() => download('signed', `${c.number}-signed.pdf`)}>
                 Signed agreement
@@ -874,19 +884,14 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
                 {busy === 'invite' ? 'Sending…' : 'Resend invite'}
               </button>
             )}
-            {a.payment_link && (
-              <button className="secondary small" onClick={copyPayLink} disabled={!!busy}>
-                Copy payment link
+            {a.payment_link && ['awaiting_payment', 'past_due', 'unpaid'].includes(status) && (
+              <button className="secondary small" onClick={copyPayLink} disabled={!!busy} title="The portal payment page. The client signs in first.">
+                Copy payment page link
               </button>
             )}
-            {a.send_reminder && (
+            {a.send_reminder && !b.cancelAtPeriodEnd && (
               <button className="secondary small" onClick={sendReminder} disabled={!!busy}>
                 {busy === 'reminder' ? 'Sending…' : 'Send reminder now'}
-              </button>
-            )}
-            {a.regenerate && (
-              <button className="small" onClick={regenerate} disabled={!!busy}>
-                {busy === 'regenerate' ? 'Preparing…' : 'Prepare a new agreement'}
               </button>
             )}
           </div>
@@ -948,22 +953,29 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
         <h2>
           <ShieldIcon /> Alarm monitoring
         </h2>
-        {c && <ContractStatusBadge status={c.status} />}
-        {c && c.needsAttention === 'package_missing' && <span className="badge err">package missing</span>}
-        {c && c.alarm && c.alarm.accountNumber && (
-          <span className="ct-acct-chip" title="Monitoring account number">
-            {c.alarm.accountNumber}
-          </span>
-        )}
-        {c && c.alarm && c.alarm.installationStatus === 'installed' && <InstallBadge status="installed" />}
-        {!c && closing.closed && <span className="badge closed">Closed</span>}
+        {c && <ContractStatusChip status={c.status} />}
+        {c && c.needsAttention === 'package_missing' && <StatusChip tone="err">Plan not set</StatusChip>}
+        {/* The account number and install state show once, in the
+            "Monitoring account" field below. */}
+        {!c && closing.closed && <StatusChip tone="muted">Lot closed</StatusChip>}
         <div style={{ flex: 1 }} />
+        {c && (c.actions || {}).refresh && (
+          <RefreshButton
+            contractId={c._id}
+            lastCheckedAt={(c.envelope && c.envelope.lastSyncedAt) || null}
+            envelopeStatus={(c.envelope && c.envelope.status) || ''}
+            tz={tz}
+            variant="compact"
+            onRefreshed={() => onChanged()}
+          />
+        )}
         {c && (
           <Link to={`/contracts/${c._id}`} className="btn-link">
             View full contract
           </Link>
         )}
       </div>
+      {c && <p className="ct-lot-status-line">{statusLine({ contract: c, history: [], nextChargeAt: c.nextChargeAt }, tz)}</p>}
       {body}
       {message}
       {c && (

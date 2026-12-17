@@ -97,11 +97,13 @@ export const DEFAULT_PRICING = Object.freeze({
   taxLabel: 'HST',
   taxBps: 1300,
   taxRate: '13%',
+  offerDefaults: [],
 });
 
 // GET /api/settings → alarm → the pricing config the screens use:
 // { configured, packages: [{ key, label, desc, unitCents, taxCents, totalCents,
-//   enabled }], labels: { key → label }, taxLabel, taxBps, taxRate }.
+//   enabled }], labels: { key → label }, taxLabel, taxBps, taxRate,
+//   offerDefaults }.
 // Tolerates an older server (no packages / tax block, legacy `package` key on
 // the rows, flat taxBps / taxLabel): anything missing keeps the default.
 export function pricingFromAlarm(alarm) {
@@ -134,6 +136,9 @@ export function pricingFromAlarm(alarm) {
     taxLabel: taxLabel || DEFAULT_PRICING.taxLabel,
     taxBps: bps,
     taxRate: str(tax.rate) || formatTaxRate(bps),
+    // Settings → Packages: the catalog plans pre-ticked when plans are
+    // offered (empty = every enabled plan), see OfferBuilder initialOffer().
+    offerDefaults: Array.isArray(a.offerDefaults) ? a.offerDefaults.map(str).filter(Boolean) : [],
   };
 }
 
@@ -262,4 +267,329 @@ export async function openAfter(prepare) {
     if (w) w.close();
     throw e;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Times and sentences for the v3 staff screens (docs/clients-portal-design.md
+// §9, §10). Office time is Toronto. "a.m." / "p.m." are written by hand so
+// every browser prints the same thing (Intl gives "PM" or "p.m." by locale),
+// and sentence() closes a sentence without doubling a period that is already
+// there ("3:45 p.m." never becomes "3:45 p.m..", "declined." never
+// "declined..").
+// ---------------------------------------------------------------------------
+
+export const OFFICE_TZ = 'America/Toronto';
+
+function asDate(d) {
+  if (!d) return null;
+  const date = d instanceof Date ? d : new Date(d);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function zoneOr(tz) {
+  if (tz) {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: tz });
+      return tz;
+    } catch {
+      /* fall back to the office zone */
+    }
+  }
+  return OFFICE_TZ;
+}
+
+function partsIn(date, tz) {
+  const out = {};
+  for (const p of new Intl.DateTimeFormat('en-US', {
+    timeZone: zoneOr(tz),
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).formatToParts(date)) {
+    if (p.type !== 'literal') out[p.type] = p.value;
+  }
+  return out;
+}
+
+// "3:45 p.m." (office time unless another zone is given); '' for no date.
+// A no-break space keeps "a.m." / "p.m." on the line of its time.
+export function clockText(d, tz) {
+  const date = asDate(d);
+  if (!date) return '';
+  const p = partsIn(date, tz);
+  const h = Number(p.hour) % 24;
+  return `${h % 12 === 0 ? 12 : h % 12}:${p.minute}\u00a0${h < 12 ? 'a.m.' : 'p.m.'}`;
+}
+
+// "Dec 17, 3:45 p.m."; the year is added when it is not this year
+// ("Dec 17, 2025, 3:45 p.m."). '' for no date.
+export function whenText(d, tz, now = new Date()) {
+  const date = asDate(d);
+  if (!date) return '';
+  const p = partsIn(date, tz);
+  const thisYear = partsIn(now, tz).year;
+  return `${p.month} ${p.day}${p.year === thisYear ? '' : `, ${p.year}`}, ${clockText(date, tz)}`;
+}
+
+// "Dec 17" / "Dec 17, 2025" (office time).
+export function dayText(d, tz, now = new Date()) {
+  const date = asDate(d);
+  if (!date) return '';
+  const p = partsIn(date, tz);
+  return `${p.month} ${p.day}${p.year === partsIn(now, tz).year ? '' : `, ${p.year}`}`;
+}
+
+// Close a sentence: adds a period unless it already ends with . ? or …
+// (closing quotes and brackets allowed after it). Never adds "!".
+export function sentence(text) {
+  const s = String(text == null ? '' : text).trim();
+  if (!s) return '';
+  return /[.?…]["'”’)\]]*$/.test(s) ? s : `${s}.`;
+}
+
+// Sentences joined with one space, empty parts left out, each closed once.
+export function sentences(...parts) {
+  return parts
+    .flat()
+    .map(sentence)
+    .filter(Boolean)
+    .join(' ');
+}
+
+const MINUTE = 60 * 1000;
+
+// "just now", "4 min ago", "2 h ago", "3 days ago"; '' for no date.
+export function agoText(d, now = new Date()) {
+  const date = asDate(d);
+  if (!date) return '';
+  const ms = now.getTime() - date.getTime();
+  if (ms < MINUTE) return 'just now';
+  if (ms < 60 * MINUTE) return `${Math.round(ms / MINUTE)} min ago`;
+  if (ms < 24 * 60 * MINUTE) return `${Math.round(ms / (60 * MINUTE))} h ago`;
+  const days = Math.round(ms / (24 * 60 * MINUTE));
+  return `${days} ${days === 1 ? 'day' : 'days'} ago`;
+}
+
+// "in about 11 min", "in about 2 h", "any moment now" (due or past); '' for no date.
+export function untilText(d, now = new Date()) {
+  const date = asDate(d);
+  if (!date) return '';
+  const ms = date.getTime() - now.getTime();
+  if (ms <= 30 * 1000) return 'any moment now';
+  if (ms < 60 * MINUTE) return `in about ${Math.max(1, Math.round(ms / MINUTE))} min`;
+  const h = Math.round(ms / (60 * MINUTE));
+  return `in about ${h} h`;
+}
+
+// Cents → "$24.99" (always two decimals, no currency code).
+export function dollars(cents) {
+  const n = Number(cents);
+  if (cents == null || cents === '' || !Number.isFinite(n)) return '';
+  const neg = n < 0;
+  const abs = Math.abs(Math.round(n));
+  const whole = Math.floor(abs / 100).toLocaleString('en-CA');
+  return `${neg ? '-' : ''}$${whole}.${String(abs % 100).padStart(2, '0')}`;
+}
+
+// The tax on a monthly price exactly as the server computes it
+// (pricing.taxFor: Math.round(unitCents × bps / 10000), half up).
+export function taxCentsFor(unitCents, taxBps) {
+  const u = Number(unitCents);
+  const b = Number(taxBps);
+  if (!Number.isFinite(u) || !Number.isFinite(b)) return null;
+  return Math.round((u * b) / 10000);
+}
+
+// "$24.99 + HST $3.25 = $28.24" for a price and tax (cents).
+export function priceLine(unitCents, taxCents, taxLabel = 'HST') {
+  if (unitCents == null || taxCents == null) return '';
+  return `${dollars(unitCents)} + ${taxLabel} ${dollars(taxCents)} = ${dollars(Number(unitCents) + Number(taxCents))}`;
+}
+
+// ---------------------------------------------------------------------------
+// Contract history labels: every ContractEvent type
+// (server/src/models/ContractEvent.js) → { label, icon, tone }. `icon` names
+// an icon of LotContractCard's EventIcon; `tone` is ok | err | warn | primary
+// | '' (neutral). The label is never the only signal: the event's own message
+// is printed next to it. eventTitle(event) also reads meta.kind for the
+// events that carry one (admin_action, alert, document_generated, note,
+// portal_request).
+// ---------------------------------------------------------------------------
+
+export const CONTRACT_EVENT_META = {
+  created: { label: 'Agreement prepared', icon: 'file', tone: '' },
+  updated: { label: 'Details updated', icon: 'edit', tone: '' },
+  sent: { label: 'Sent for signature', icon: 'send', tone: 'primary' },
+  resent: { label: 'Signing email sent again', icon: 'send', tone: '' },
+  delivered: { label: 'Opened by a signer', icon: 'mail', tone: '' },
+  recipient_signed: { label: 'Signer signed', icon: 'pen', tone: 'ok' },
+  completed: { label: 'Agreement signed by everyone', icon: 'check', tone: 'ok' },
+  declined: { label: 'Declined', icon: 'x', tone: 'err' },
+  voided: { label: 'Agreement withdrawn', icon: 'x', tone: 'warn' },
+  regenerated: { label: 'New agreement prepared', icon: 'file', tone: '' },
+  paper_signed: { label: 'Paper copy recorded', icon: 'pen', tone: 'ok' },
+  documents_stored: { label: 'Documents stored', icon: 'file', tone: '' },
+  document_uploaded: { label: 'Document uploaded', icon: 'upload', tone: '' },
+  package_set: { label: 'Plan set', icon: 'tag', tone: '' },
+  package_missing: { label: 'Plan missing', icon: 'alert', tone: 'err' },
+  invite_sent: { label: 'Portal invite sent', icon: 'mail', tone: '' },
+  portal_login: { label: 'Signed in to the portal', icon: 'user', tone: '' },
+  password_set: { label: 'Portal password set', icon: 'lock', tone: '' },
+  checkout_started: { label: 'Payment setup started', icon: 'card', tone: '' },
+  checkout_completed: { label: 'Payment setup finished', icon: 'card', tone: 'ok' },
+  checkout_expired: { label: 'Payment setup expired', icon: 'card', tone: 'warn' },
+  subscription_status: { label: 'Subscription changed', icon: 'card', tone: '' },
+  activated: { label: 'Monitoring activated', icon: 'check', tone: 'ok' },
+  payment_succeeded: { label: 'Payment received', icon: 'card', tone: 'ok' },
+  payment_failed: { label: 'Payment failed', icon: 'card', tone: 'err' },
+  payment_refunded: { label: 'Payment refunded', icon: 'card', tone: 'warn' },
+  reminder_sent: { label: 'Payment reminder sent', icon: 'bell', tone: '' },
+  card_expiry_notice: { label: 'Card expiry notice sent', icon: 'card', tone: 'warn' },
+  nudge_sent: { label: 'Payment setup reminder sent', icon: 'bell', tone: '' },
+  invoice_emailed: { label: 'Receipt emailed', icon: 'mail', tone: '' },
+  email_sent: { label: 'Email sent', icon: 'mail', tone: '' },
+  email_failed: { label: 'Email not delivered', icon: 'mail', tone: 'err' },
+  canceled: { label: 'Monitoring cancelled', icon: 'x', tone: 'err' },
+  reconcile_fix: { label: 'Stripe sync correction', icon: 'refresh', tone: 'warn' },
+  admin_action: { label: 'Staff action', icon: 'user', tone: '' },
+  alert: { label: 'Needs attention', icon: 'alert', tone: 'err' },
+  note: { label: 'Note', icon: 'edit', tone: '' },
+  account_assigned: { label: 'Account number assigned', icon: 'hash', tone: 'primary' },
+  codes_generated: { label: 'Panel codes generated', icon: 'key', tone: 'primary' },
+  codes_regenerated: { label: 'Panel codes replaced', icon: 'key', tone: 'warn' },
+  codes_viewed: { label: 'Panel codes shown to staff', icon: 'eye', tone: 'warn' },
+  document_generated: { label: 'Document generated', icon: 'file', tone: 'primary' },
+  paylink_sent: { label: 'Payment link sent', icon: 'link', tone: 'primary' },
+  system_updated: { label: 'Alarm system details updated', icon: 'sliders', tone: '' },
+  installed: { label: 'System installed', icon: 'tool', tone: 'ok' },
+  welcome_packet_sent: { label: 'Welcome packet sent', icon: 'packet', tone: 'ok' },
+  settings_changed: { label: 'Monitoring settings changed', icon: 'sliders', tone: '' },
+  refund_issued: { label: 'Refund issued', icon: 'card', tone: 'warn' },
+  refund_failed: { label: 'Refund failed', icon: 'card', tone: 'err' },
+  restarted: { label: 'Started again', icon: 'refresh', tone: 'primary' },
+  account_number_moved: { label: 'Account number moved', icon: 'hash', tone: '' },
+  offer_updated: { label: 'Plans offered changed', icon: 'tag', tone: '' },
+  setup_contacts_saved: { label: 'Emergency contacts saved', icon: 'user', tone: '' },
+  setup_codes_saved: { label: 'Alarm codes saved', icon: 'key', tone: '' },
+  setup_notes_saved: { label: 'Notes for responders saved', icon: 'edit', tone: '' },
+  setup_submitted: { label: 'Monitoring setup submitted', icon: 'check', tone: 'ok' },
+  setup_confirmed: { label: 'Monitoring setup confirmed', icon: 'check', tone: 'ok' },
+  setup_synced: { label: 'Copied to the monitoring centre', icon: 'check', tone: 'ok' },
+  setup_dropped_new_household: { label: 'Setup cleared for a new household', icon: 'x', tone: 'warn' },
+  contacts_viewed: { label: 'Contacts opened by staff', icon: 'eye', tone: '' },
+  code_sheet_generated: { label: 'Code sheet generated', icon: 'key', tone: 'primary' },
+  portal_request: { label: 'Message from the client', icon: 'mail', tone: 'primary' },
+  portal_request_handled: { label: 'Client message handled', icon: 'check', tone: 'ok' },
+  cancel_requested: { label: 'Client asked to cancel', icon: 'alert', tone: 'warn' },
+  sign_link_opened: { label: 'Signing link opened', icon: 'link', tone: '' },
+  sign_request_sent: { label: 'Signing email sent', icon: 'send', tone: 'primary' },
+  sign_reviewed: { label: 'Agreement reviewed by a signer', icon: 'eye', tone: '' },
+  sign_correction_requested: { label: 'Signer asked for a correction', icon: 'alert', tone: 'warn' },
+  countersigned: { label: 'Countersigned', icon: 'pen', tone: 'ok' },
+  copy_sent: { label: 'Signed copy sent', icon: 'mail', tone: 'ok' },
+  copy_failed: { label: 'Signed copy not delivered', icon: 'mail', tone: 'err' },
+  copy_received: { label: 'Signed copy received', icon: 'check', tone: 'ok' },
+  monitoring_started: { label: 'Monitoring live', icon: 'check', tone: 'ok' },
+  profile_updated: { label: 'Client details updated', icon: 'user', tone: '' },
+  password_changed: { label: 'Portal password changed', icon: 'lock', tone: '' },
+  security_notice_sent: { label: 'Security notice sent', icon: 'lock', tone: '' },
+  secrets_purged: { label: 'Codes and contacts deleted', icon: 'x', tone: '' },
+};
+
+// meta.kind refinements → label (and tone when it differs).
+const EVENT_KIND_META = {
+  admin_action: {
+    withdrawn: { label: 'Agreement withdrawn', icon: 'x', tone: 'warn' },
+    restart_deleted: { label: 'Draft removed to start again', icon: 'x', tone: '' },
+    countersign: { label: 'Countersigned by staff', icon: 'pen', tone: 'ok' },
+    cancel_scheduled: { label: 'Cancellation scheduled', icon: 'bell', tone: 'warn' },
+  },
+  alert: {
+    sign_email_failed: { label: 'Signing email not delivered', icon: 'mail', tone: 'err' },
+    copy_not_delivered: { label: 'Signed copy not delivered', icon: 'mail', tone: 'err' },
+    welcome_packet_failed: { label: 'Welcome packet not delivered', icon: 'packet', tone: 'err' },
+    cancel_request_open: { label: 'Cancel request waiting', icon: 'alert', tone: 'warn' },
+  },
+  document_generated: {
+    code_sheet: { label: 'Code sheet generated', icon: 'key', tone: 'primary' },
+    proof_of_monitoring: { label: 'Proof of monitoring generated', icon: 'file', tone: 'primary' },
+    welcome_packet: { label: 'Welcome packet generated', icon: 'packet', tone: 'primary' },
+  },
+  note: {
+    payment_action: { label: 'Payment needs the client to confirm', icon: 'card', tone: 'warn' },
+  },
+};
+
+// The client's portal message kinds (routes/contractSetup.js REQUEST_LABELS).
+export const PORTAL_REQUEST_LABEL = {
+  question: 'Question',
+  update_details: 'Update my details',
+  service_visit: 'Service visit',
+  system_test: 'Put my system on test',
+  agreement_correction: 'Agreement correction',
+};
+
+/**
+ * { label, icon, tone } for one event ({type, meta}); unknown types get their
+ * type in words. Pure.
+ */
+export function eventMeta(event) {
+  const e = event || {};
+  const base = CONTRACT_EVENT_META[e.type] || { label: String(e.type || 'Event').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()), icon: 'file', tone: '' };
+  const meta = e.meta && typeof e.meta === 'object' ? e.meta : {};
+  const kinds = EVENT_KIND_META[e.type];
+  if (kinds && meta.kind && kinds[meta.kind]) return { ...base, ...kinds[meta.kind] };
+  if (e.type === 'admin_action' && meta.revealed) return { ...base, label: 'Payment link shown to staff', icon: 'link' };
+  if (e.type === 'admin_action' && Array.isArray(meta.invoiceIds)) return { ...base, label: 'Open invoices voided', icon: 'card', tone: 'warn' };
+  if (e.type === 'admin_action' && meta.provider) return { ...base, label: 'Webhook replayed', icon: 'refresh' };
+  if (e.type === 'portal_request') {
+    const kind = meta.requestType || meta.kind;
+    if (kind === 'agreement_correction') return { ...base, label: 'Client asked for a correction', icon: 'alert', tone: 'warn' };
+    if (PORTAL_REQUEST_LABEL[kind]) return { ...base, label: `Client message: ${PORTAL_REQUEST_LABEL[kind]}` };
+  }
+  return base;
+}
+
+// The short label of an event (see eventMeta).
+export const eventTitle = (event) => eventMeta(event).label;
+
+// Contract statuses in lower-case words, for sentences (bits.jsx
+// CONTRACT_STATUS_META has the chip labels; fmt.js stays free of bits.jsx).
+const STATUS_WORDS = {
+  draft: 'draft',
+  sent: 'awaiting signature',
+  declined: 'declined',
+  voided: 'voided',
+  awaiting_payment: 'awaiting payment setup',
+  active: 'active',
+  past_due: 'past due',
+  unpaid: 'unpaid',
+  canceled: 'cancelled',
+};
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * The sentence an event list shows for one event ({type, message,
+ * fromStatus, toStatus}). Some server messages carry raw values: a billing
+ * status change ("Billing status active → past_due") and date-only values
+ * written as "2027-01-01" ("(2027-01-01)", "Monitoring live since
+ * 2026-10-10"). Those read as "Billing status changed from active to past
+ * due." and "Jan 1, 2027" (the date as written, no timezone shift). Full
+ * timestamps are left alone. Everything else is the server's message, closed
+ * with one period. Pure.
+ */
+export function eventMessage(event) {
+  const e = event || {};
+  let text = String(e.message || '');
+  if (e.type === 'subscription_status' && STATUS_WORDS[e.fromStatus] && STATUS_WORDS[e.toStatus]) {
+    text = `Billing status changed from ${STATUS_WORDS[e.fromStatus]} to ${STATUS_WORDS[e.toStatus]}`;
+  }
+  text = text.replace(/\b(\d{4})-(\d{2})-(\d{2})\b(?![T:]\d)/g, (all, y, m, d) => {
+    const month = MONTHS_SHORT[Number(m) - 1];
+    return month && Number(d) >= 1 && Number(d) <= 31 ? `${month} ${Number(d)}, ${y}` : all;
+  });
+  return sentence(text);
 }

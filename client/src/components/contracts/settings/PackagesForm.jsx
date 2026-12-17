@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../../api';
-import { fmtMoney, invalidatePricingConfig } from '../bits.jsx';
+import { StatusChip, fmtMoney, invalidatePricingConfig } from '../bits.jsx';
 import { ShieldIcon } from '../LotContractCard.jsx';
-import { Dot, Field, Help, Problems, SaveBar, Switch, centsToDollars, dollarsToCents, errDetail as errText, fmtWhen, useReportDirty } from './shared.jsx';
+import { Dot, Field, Help, Problems, SaveBar, Switch, centsToDollars, dollarsToCents, errDetail as errText, fmtWhen, useReportDirty, useSeededForm } from './shared.jsx';
 
-// Monitoring → Settings → Packages & pricing. The configurable package table
+// Monitoring → Settings → Plans and pricing ("packages" in the API). The configurable package table
 // (label, description, monthly price, features, on/off), the tax rate and
 // label, and the one-click Stripe catalog sync. PATCH /api/settings/alarm/
 // packages; POST /api/settings/alarm/packages/sync-stripe. Prices are
@@ -36,6 +36,9 @@ function signingOf(alarm) {
 }
 // Mirrors pricing.LIMITS.keyPattern on the server.
 const SLUG_RE = /^[a-z][a-z0-9_]{1,23}$/;
+// Custom one-off plans get server keys c_xxxxxx (offer.js): catalog keys never start with c_.
+const RESERVED_PREFIX = 'c_';
+const MAX_OFFER = 6;
 const DEFAULT_LIMITS = { maxPackages: 12, unitMin: 100, unitMax: 100000, labelMax: 60, descMax: 200, featuresMax: 10, taxBpsMax: 5000 };
 
 function fromAlarm(alarm) {
@@ -104,7 +107,7 @@ function SyncResult({ result, labels }) {
         <div style={{ marginTop: 6, fontSize: 13 }}>
           <span className={`badge ${catalog.ok ? 'ok' : 'err'}`}>{catalog.ok ? 'prices match' : 'catalog mismatch'}</span>{' '}
           <span className="muted" style={{ fontSize: 12 }}>
-            {catalog.ok ? 'Checkout can start for every enabled package.' : 'Checkout stays blocked until this is fixed:'}
+            {catalog.ok ? 'Checkout can start for every plan that is on.' : 'Checkout at the usual prices stays blocked until this is fixed:'}
           </span>
           {!catalog.ok && Array.isArray(catalog.problems) && catalog.problems.length > 0 && (
             <ul className="error" style={{ margin: '4px 0 0', paddingLeft: 18 }}>
@@ -120,7 +123,7 @@ function SyncResult({ result, labels }) {
           <table className="compact-table" style={{ minWidth: 0 }}>
             <thead>
               <tr>
-                <th>Package</th>
+                <th>Plan</th>
                 <th>Stripe price</th>
                 <th>Stripe product</th>
                 <th>Result</th>
@@ -178,6 +181,108 @@ function SyncResult({ result, labels }) {
   );
 }
 
+// Settings → offerDefaults (docs/clients-portal-design.md §2.2): the catalog
+// plans that start ticked in the send dialog and the new-client wizard
+// (enabled keys, at most 6; none ticked = every plan that is on).
+function defaultsOf(alarm) {
+  const on = (Array.isArray(alarm.packages) ? alarm.packages : []).filter((p) => p.enabled !== false).map((p) => String(p.key || p.package || ''));
+  return { keys: (Array.isArray(alarm.offerDefaults) ? alarm.offerDefaults : []).filter((k) => on.includes(k)) };
+}
+
+function OfferDefaults({ alarm, blocked, onSaved, onDirtyChange, taxBps }) {
+  const { form, setForm, dirty, reset, markSaved } = useSeededForm(alarm, defaultsOf);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  useEffect(() => {
+    onDirtyChange(dirty);
+  }, [dirty]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => onDirtyChange(false), []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const on = (Array.isArray(alarm.packages) ? alarm.packages : []).filter((p) => p.enabled !== false);
+  const picked = new Set(form.keys);
+  const tooMany = form.keys.length > MAX_OFFER;
+  const toggle = (key, checked) => {
+    const next = new Set(form.keys);
+    if (checked) next.add(key);
+    else next.delete(key);
+    setForm({ keys: on.map((p) => String(p.key)).filter((k) => next.has(k)) });
+  };
+
+  async function save() {
+    setBusy(true);
+    setMsg('');
+    try {
+      await api.patch('/api/settings/alarm', { offerDefaults: form.keys });
+      markSaved();
+      invalidatePricingConfig();
+      setMsg('Saved. New agreements start with these plans ticked.');
+      onSaved && (await onSaved());
+    } catch (e) {
+      setMsg(`Error: ${errText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="cts-section" aria-labelledby="pk-defaults-title">
+      <h3 id="pk-defaults-title">Plans ticked when you send an agreement</h3>
+      <Help>
+        These start ticked when you send an agreement or add a client. You can still change them for each client. Leave all unticked to start with every
+        plan that is on (up to {MAX_OFFER}).
+      </Help>
+      {on.length === 0 ? (
+        <div className="muted" style={{ fontSize: 13, marginTop: 8 }}>
+          Turn on a plan and save first.
+        </div>
+      ) : (
+        <fieldset className="cts-fieldset" disabled={blocked || busy} style={{ marginTop: 8 }}>
+          <legend className="sr-only">Plans ticked by default</legend>
+          <div className="cts-choice-list">
+            {on.map((p) => {
+              const key = String(p.key);
+              const tax = Math.round((Number(p.unitCents) * Number(taxBps || 0)) / 10000);
+              return (
+                <label key={key} className={`cts-choice-card${picked.has(key) ? ' is-on' : ''}`} htmlFor={`pk-def-${key}`}>
+                  <input type="checkbox" id={`pk-def-${key}`} checked={picked.has(key)} onChange={(e) => toggle(key, e.target.checked)} />
+                  <span>
+                    <span className="cts-choice-label">{p.label || key}</span>
+                    <span className="cts-choice-text">
+                      {fmtMoney(p.unitCents)} a month{Number.isFinite(tax) && taxBps ? ` + tax = ${fmtMoney(Number(p.unitCents) + tax)}` : ''}
+                    </span>
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </fieldset>
+      )}
+      {tooMany && (
+        <div className="cts-field-error" role="alert">
+          Tick at most {MAX_OFFER} plans. An agreement can offer up to {MAX_OFFER}.
+        </div>
+      )}
+      <SaveBar busy={busy} dirty={dirty} msg={msg} onSave={save} saveLabel="Save ticked plans" disabled={blocked || tooMany}>
+        {dirty && (
+          <button type="button" className="secondary" onClick={() => { reset(); setMsg(''); }} disabled={busy}>
+            Discard changes
+          </button>
+        )}
+        {blocked && (
+          <span className="muted" style={{ fontSize: 12.5 }}>
+            Save or discard the plan changes above first.
+          </span>
+        )}
+        {!dirty && !msg && (
+          <span className="muted" style={{ fontSize: 12.5 }}>
+            {form.keys.length ? `${form.keys.length} of ${on.length} ticked` : `None ticked, so every plan that is on starts ticked${on.length > MAX_OFFER ? ` (the first ${MAX_OFFER})` : ''}`}
+          </span>
+        )}
+      </SaveBar>
+    </section>
+  );
+}
+
 export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty, tz }) {
   const [form, setForm] = useState(() => fromAlarm(alarm));
   const [busy, setBusy] = useState('');
@@ -186,9 +291,10 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
   const [add, setAdd] = useState({ label: '', key: '', price: '' });
   const justSaved = useRef(false);
 
+  const [defaultsDirty, setDefaultsDirty] = useState(false);
   const baseline = useMemo(() => JSON.stringify(fromAlarm(alarm)), [alarm]);
   const dirty = JSON.stringify(form) !== baseline;
-  useReportDirty(onDirty, dirty);
+  useReportDirty(onDirty, dirty || defaultsDirty);
   // After our own Save or Stripe sync the page reloads /api/settings; take the
   // server's copy (normalised values, fresh stripePriceIds) as the form state
   // so the baseline and the form move together and nothing reads as dirty.
@@ -210,22 +316,23 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
     const out = [];
     if (!taxOk) out.push(`Tax rate must be between 0 and ${L.taxBpsMax / 100}%.`);
     if (!form.taxLabel.trim()) out.push('Tax label is required (e.g. HST).');
-    if (form.packages.length > L.maxPackages) out.push(`At most ${L.maxPackages} packages.`);
+    if (form.packages.length > L.maxPackages) out.push(`You can have at most ${L.maxPackages} plans.`);
     const keys = new Set();
     for (const p of form.packages) {
       if (!SLUG_RE.test(p.key)) out.push(`“${p.key || '(blank)'}” is not a valid key: 2–24 lowercase letters, digits or _, starting with a letter.`);
-      if (keys.has(p.key)) out.push(`Package key “${p.key}” is used twice.`);
+      else if (p.key.startsWith(RESERVED_PREFIX)) out.push(`“${p.key}”: keys starting with ${RESERVED_PREFIX} are kept for custom plans. Choose another key.`);
+      if (keys.has(p.key)) out.push(`The key “${p.key}” is used twice.`);
       keys.add(p.key);
-      if (!p.label.trim()) out.push(`Package “${p.key}” needs a label.`);
-      if (p.label.trim().length > L.labelMax) out.push(`Package “${p.key}”: label is longer than ${L.labelMax} characters.`);
-      if (p.desc.trim().length > L.descMax) out.push(`Package “${p.key}”: description is longer than ${L.descMax} characters.`);
+      if (!p.label.trim()) out.push(`Plan “${p.key}” needs a name.`);
+      if (p.label.trim().length > L.labelMax) out.push(`Plan “${p.key}”: the name is longer than ${L.labelMax} characters.`);
+      if (p.desc.trim().length > L.descMax) out.push(`Plan “${p.key}”: the description is longer than ${L.descMax} characters.`);
       const cents = dollarsToCents(p.price);
-      if (!Number.isFinite(cents) || cents < L.unitMin || cents > L.unitMax) out.push(`Package “${p.key}”: monthly price must be between ${fmtMoney(L.unitMin)} and ${fmtMoney(L.unitMax)}.`);
+      if (!Number.isFinite(cents) || cents < L.unitMin || cents > L.unitMax) out.push(`Plan “${p.key}”: the monthly price must be between ${fmtMoney(L.unitMin)} and ${fmtMoney(L.unitMax)}.`);
       const feats = p.features.split('\n').map((x) => x.trim()).filter(Boolean);
-      if (feats.length > L.featuresMax) out.push(`Package “${p.key}”: at most ${L.featuresMax} features.`);
+      if (feats.length > L.featuresMax) out.push(`Plan “${p.key}”: at most ${L.featuresMax} features.`);
     }
-    if (form.packages.length && !form.packages.some((p) => p.enabled)) out.push('At least one package must be enabled.');
-    if (!form.packages.length) out.push('Add at least one package.');
+    if (form.packages.length && !form.packages.some((p) => p.enabled)) out.push('Turn on at least one plan.');
+    if (!form.packages.length) out.push('Add at least one plan.');
     // Mirror of pricing.packageSigningProblems, so the message is instant and
     // Save stays off (the switches below are locked; this catches a stored
     // list from an older build and anything the form did not draw).
@@ -256,10 +363,11 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
   function addPackage(e) {
     e.preventDefault();
     const key = add.key || slugify(add.label);
-    if (!SLUG_RE.test(key)) return setMsg('Error: The key must be 2–24 lowercase letters, digits or _ and start with a letter (e.g. premium).');
-    if (form.packages.length >= L.maxPackages) return setMsg(`Error: At most ${L.maxPackages} packages.`);
-    if (form.packages.some((p) => p.key === key)) return setMsg(`Error: A package with key “${key}” already exists.`);
-    if (!add.label.trim()) return setMsg('Error: Give the package a label.');
+    if (!SLUG_RE.test(key)) return setMsg('Error: The key must be 2–24 lowercase letters, digits or _ and start with a letter (for example premium).');
+    if (key.startsWith(RESERVED_PREFIX)) return setMsg(`Error: Keys starting with ${RESERVED_PREFIX} are kept for custom plans. Choose another key.`);
+    if (form.packages.length >= L.maxPackages) return setMsg(`Error: You can have at most ${L.maxPackages} plans.`);
+    if (form.packages.some((p) => p.key === key)) return setMsg(`Error: A plan with the key “${key}” already exists.`);
+    if (!add.label.trim()) return setMsg('Error: Give the plan a name.');
     setMsg('');
     setForm((f) => ({
       ...f,
@@ -294,10 +402,22 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
       // The other admin screens cache the configured names / tax label
       // (bits.jsx usePricingConfig): make them re-read.
       invalidatePricingConfig();
-      setMsg('Saved. New contracts use these prices; existing contracts keep theirs. Run “Sync prices to Stripe” so checkout matches.');
+      setMsg(stripe.configured ? 'Saved. New contracts use these prices; existing contracts keep theirs. Run “Sync prices to Stripe” so checkout matches.' : 'Saved. New contracts use these prices; existing contracts keep theirs.');
       onSaved && onSaved();
     } catch (e) {
-      setMsg(`Error: ${errText(e)}`);
+      const inUse = e && e.status === 409 && e.data && Array.isArray(e.data.inUse) ? e.data.inUse.map(String) : [];
+      if (inUse.length) {
+        // A removed plan that contracts still use: say which, and the way out.
+        const saved = Array.isArray(alarm.packages) ? alarm.packages : [];
+        const names = inUse.map((k) => {
+          const p = saved.find((x) => x && x.key === k);
+          return `“${(p && p.label) || k}”`;
+        });
+        const one = names.length === 1;
+        setMsg(
+          `Error: Not saved. ${names.join(' and ')} ${one ? 'is' : 'are'} used by existing contracts, so ${one ? 'it' : 'they'} cannot be removed. Discard the change, then switch ${one ? 'it' : 'them'} off instead: ${one ? 'it is' : 'they are'} no longer offered and those contracts keep ${one ? 'it' : 'them'}.`
+        );
+      } else setMsg(`Error: ${errText(e)}`);
     } finally {
       setBusy('');
     }
@@ -327,22 +447,22 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
     <div className="card">
       <div className="ct-head">
         <h2>
-          <ShieldIcon /> Packages &amp; pricing
+          <ShieldIcon /> Plans and pricing
         </h2>
         <div style={{ flex: 1 }} />
         {stripe.mode === 'test' && <span className="ct-test-mode">TEST MODE</span>}
       </div>
       <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
-        What homeowners can choose when they sign, and what Stripe charges every month. Tax is added on top and rounded per line the way Stripe
-        does, so the amount shown here is the amount charged.
+        The plans you can offer clients and their monthly prices. Tax is added on top and rounded the way Stripe does, so the amount shown here is
+        the amount charged. You can also give one client a custom plan or price when you send their agreement.
       </p>
       <div className="cts-note warn">
-        <strong>Existing contracts keep their price.</strong> A package’s price is copied onto each agreement when the homeowner chooses it. Changing
-        it here only affects agreements signed from now on; Stripe subscriptions already running are not touched.
+        <strong>Existing contracts keep their price.</strong> A plan’s price is copied onto each agreement when it is sent. Changing it here only
+        affects agreements sent from now on. Stripe subscriptions already running are not touched.
       </div>
       {warnings.length > 0 && (
         <div className="cts-note warn" role="alert">
-          <strong>The saved package list has a problem the agreement cannot work around:</strong>
+          <strong>The saved plan list has a problem the agreement cannot work around:</strong>
           <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
             {warnings.map((w) => (
               <li key={w}>{w}</li>
@@ -360,127 +480,120 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
         </Field>
       </div>
 
-      <div className="ct-table-wrap" style={{ marginTop: 12 }}>
-        <table className="compact-table cts-pkg-table" style={{ minWidth: 980 }}>
-          <thead>
-            <tr>
-              <th style={{ width: 110 }}>Key</th>
-              <th style={{ minWidth: 170 }}>Label</th>
-              <th style={{ minWidth: 200 }}>Description</th>
-              <th style={{ width: 120 }} className="cts-num">
-                Monthly
-              </th>
-              <th style={{ width: 90 }} className="cts-num">
-                {form.taxLabel || 'Tax'}
-              </th>
-              <th style={{ width: 110 }} className="cts-num">
-                Charged
-              </th>
-              <th style={{ minWidth: 190 }}>Features (one per line)</th>
-              <th style={{ width: 150 }}>Stripe</th>
-              <th style={{ width: 80 }}>On</th>
-              <th style={{ width: 110 }} />
-            </tr>
-          </thead>
-          <tbody>
-            {form.packages.map((p, i) => {
-              const cents = dollarsToCents(p.price);
-              const okCents = Number.isFinite(cents) && cents >= L.unitMin && cents <= L.unitMax;
-              const tax = okCents && taxOk ? taxFor(cents, taxBps) : null;
-              return (
-                <tr key={p.key || `new-${i}`} className={p.enabled ? '' : 'is-off'}>
-                  <td className="cts-pkg-key">
-                    {p.key}
-                    {BUILTIN.includes(p.key) && (
-                      <div>
-                        <span className="badge pending" style={{ marginTop: 3 }}>
-                          built-in
-                        </span>
-                      </div>
-                    )}
-                  </td>
-                  <td>
-                    <input value={p.label} onChange={(e) => updateRow(i, { label: e.target.value })} aria-label={`${p.key} label`} maxLength={L.labelMax} />
-                  </td>
-                  <td>
-                    <input value={p.desc} onChange={(e) => updateRow(i, { desc: e.target.value })} aria-label={`${p.key} description`} placeholder="Shown under the name" maxLength={L.descMax} />
-                  </td>
-                  <td>
+      {form.packages.length === 0 ? (
+        <div className="cts-plan-empty muted">{custom ? 'No plans yet. Add one below.' : 'No plans yet. Discard the changes to get the built-in plans back.'}</div>
+      ) : (
+        <ol className="cts-plans" aria-label="Plans">
+          {form.packages.map((p, i) => {
+            const cents = dollarsToCents(p.price);
+            const okCents = Number.isFinite(cents) && cents >= L.unitMin && cents <= L.unitMax;
+            const tax = okCents && taxOk ? taxFor(cents, taxBps) : null;
+            const isLocked = locked.includes(p.key);
+            const name = p.label.trim() || p.key;
+            const id = `pk-${p.key || i}`;
+            return (
+              <li key={p.key || `new-${i}`} className={`cts-plan${p.enabled ? '' : ' is-off'}`}>
+                <div className="cts-plan-head">
+                  <span className="cts-plan-pos" aria-hidden="true">
+                    {i + 1}
+                  </span>
+                  <span className="cts-plan-title">{name}</span>
+                  <code className="cts-key">{p.key}</code>
+                  {!custom && BUILTIN.includes(p.key) && <StatusChip tone="neutral">Built-in</StatusChip>}
+                  <div style={{ flex: 1 }} />
+                  {/* A signable key cannot be switched off (the agreement always offers it); a
+                      stored one that is off (older build) can still be switched back on. */}
+                  <span title={isLocked ? 'Always offered by the agreement’s signing form, so it cannot be switched off' : undefined}>
+                    <Switch
+                      checked={p.enabled}
+                      onChange={(v) => updateRow(i, { enabled: v })}
+                      disabled={isLocked && p.enabled}
+                      label={<span style={{ fontSize: 12.5 }}>{p.enabled ? (isLocked ? 'Always offered' : 'Offered') : 'Not offered'}</span>}
+                      id={`${id}-on`}
+                    />
+                  </span>
+                </div>
+                <div className="cts-plan-grid">
+                  <div className="cts-field">
+                    <label htmlFor={`${id}-label`}>Name</label>
+                    <input id={`${id}-label`} value={p.label} onChange={(e) => updateRow(i, { label: e.target.value })} maxLength={L.labelMax} aria-invalid={p.label.trim() ? undefined : 'true'} />
+                  </div>
+                  <div className="cts-field">
+                    <label htmlFor={`${id}-price`}>Monthly price before tax</label>
                     <div className="cts-money">
-                      <input value={p.price} onChange={(e) => updateRow(i, { price: e.target.value })} onBlur={() => okCents && updateRow(i, { price: centsToDollars(cents) })} inputMode="decimal" aria-label={`${p.key} monthly price in dollars`} style={{ borderColor: okCents ? undefined : 'var(--danger)' }} />
-                    </div>
-                  </td>
-                  <td className="cts-num muted">{tax == null ? '—' : fmtMoney(tax)}</td>
-                  <td className="cts-num">
-                    <strong>{tax == null ? '—' : fmtMoney(cents + tax)}</strong>
-                    <div className="muted" style={{ fontSize: 11 }}>
-                      per month
-                    </div>
-                  </td>
-                  <td>
-                    <textarea value={p.features} onChange={(e) => updateRow(i, { features: e.target.value })} aria-label={`${p.key} features`} placeholder={'24/7 monitoring\nMobile app'} rows={3} />
-                  </td>
-                  <td className="ct-mono" style={{ fontSize: 11 }}>
-                    {p.stripePriceId ? (
-                      <span title={p.lookupKey ? `lookup key ${p.lookupKey}` : ''}>{p.stripePriceId}</span>
-                    ) : (
-                      <span className="muted">
-                        {p.lookupKey || 'not synced yet'}
-                      </span>
-                    )}
-                  </td>
-                  <td>
-                    {/* A signable key cannot be switched off (the agreement always offers it); a
-                        stored one that is off (older build) can still be switched back on. */}
-                    <span title={locked.includes(p.key) ? `Always offered by the agreement’s signing form, so it cannot be switched off` : undefined} style={{ display: 'inline-block' }}>
-                      <Switch
-                        checked={p.enabled}
-                        onChange={(v) => updateRow(i, { enabled: v })}
-                        disabled={locked.includes(p.key) && p.enabled}
-                        label={<span className="muted" style={{ fontSize: 11 }}>{p.enabled ? (locked.includes(p.key) ? 'always on' : 'on') : 'off'}</span>}
-                        id={`pk-on-${p.key}`}
+                      <input
+                        id={`${id}-price`}
+                        value={p.price}
+                        onChange={(e) => updateRow(i, { price: e.target.value })}
+                        onBlur={() => okCents && updateRow(i, { price: centsToDollars(cents) })}
+                        inputMode="decimal"
+                        aria-invalid={okCents ? undefined : 'true'}
+                        aria-describedby={`${id}-total`}
                       />
-                    </span>
-                  </td>
-                  <td className="cts-pkg-actions">
-                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                      <button type="button" className="secondary small" onClick={() => move(i, -1)} disabled={i === 0} aria-label={`Move ${p.key} up`} title="Move up">
-                        ↑
-                      </button>
-                      <button type="button" className="secondary small" onClick={() => move(i, 1)} disabled={i === form.packages.length - 1} aria-label={`Move ${p.key} down`} title="Move down">
-                        ↓
-                      </button>
-                      {!BUILTIN.includes(p.key) && (
-                        <button type="button" className="danger small" onClick={() => removeRow(i)} title="Remove from the list (saved on Save)">
-                          Remove
-                        </button>
+                    </div>
+                    <div className={`cts-help${okCents ? '' : ' cts-field-error'}`} id={`${id}-total`}>
+                      {tax == null ? (
+                        `Enter an amount from ${fmtMoney(L.unitMin)} to ${fmtMoney(L.unitMax)}.`
+                      ) : (
+                        <>
+                          + {form.taxLabel.trim() || 'tax'} {fmtMoney(tax)} = <strong style={{ color: 'var(--text)' }}>{fmtMoney(cents + tax)}</strong> a month
+                        </>
                       )}
                     </div>
-                  </td>
-                </tr>
-              );
-            })}
-            {form.packages.length === 0 && (
-              <tr>
-                <td colSpan={10} className="muted" style={{ textAlign: 'center', padding: 18 }}>
-                  {custom ? 'No packages configured. Add one below.' : 'No packages configured. Discard the changes to get the built-in packages back.'}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+                  </div>
+                  <div className="cts-field cts-wide">
+                    <label htmlFor={`${id}-desc`}>Description</label>
+                    <input id={`${id}-desc`} value={p.desc} onChange={(e) => updateRow(i, { desc: e.target.value })} placeholder="One line shown under the name" maxLength={L.descMax} />
+                  </div>
+                  <div className="cts-field cts-wide">
+                    <label htmlFor={`${id}-features`}>Features, one per line</label>
+                    <textarea id={`${id}-features`} rows={3} value={p.features} onChange={(e) => updateRow(i, { features: e.target.value })} placeholder={'24/7 monitoring\nMobile app'} />
+                  </div>
+                </div>
+                <div className="cts-plan-foot">
+                  <span className="cts-plan-stripe">
+                    Stripe price:{' '}
+                    {p.stripePriceId ? (
+                      <span className="ct-mono" title={p.lookupKey ? `Lookup key ${p.lookupKey}` : undefined}>
+                        {p.stripePriceId}
+                      </span>
+                    ) : (
+                      'not synced yet'
+                    )}
+                  </span>
+                  <div style={{ flex: 1 }} />
+                  <button type="button" className="ct-icon-btn" onClick={() => move(i, -1)} disabled={i === 0} aria-label={`Move ${name} up`} title="Move up">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M12 19V5M5 12l7-7 7 7" />
+                    </svg>
+                  </button>
+                  <button type="button" className="ct-icon-btn" onClick={() => move(i, 1)} disabled={i === form.packages.length - 1} aria-label={`Move ${name} down`} title="Move down">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M12 5v14M19 12l-7 7-7-7" />
+                    </svg>
+                  </button>
+                  {(custom || !BUILTIN.includes(p.key)) && (
+                    <button type="button" className="ct-link-btn danger" onClick={() => removeRow(i)} aria-label={`Remove ${name}`} title="Takes the plan out of the list when you save">
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      )}
       <Help>
         {custom
-          ? 'Built-in packages (basic, smart) can be renamed, re-priced or switched off but not removed: the agreement’s package choice maps to them. Switched-off packages stay on existing contracts.'
+          ? 'A plan that is switched off is no longer offered, but contracts that already have it keep it. A plan that existing contracts use cannot be removed: switch it off instead.'
           : `Built-in packages (${lockedList}) can be renamed and re-priced but not removed or switched off: the agreement’s signing form always offers exactly these. A package that is switched off stays on the contracts that already use it.`}
       </Help>
 
       {custom ? (
         <form className="cts-pkg-add" onSubmit={addPackage}>
           <div>
-            <label htmlFor="pk-add-label">New package label</label>
-            <input id="pk-add-label" value={add.label} onChange={(e) => setAdd((a) => ({ ...a, label: e.target.value, key: a.key && a.key !== slugify(a.label) ? a.key : slugify(e.target.value) }))} placeholder="Premium Monitoring" />
+            <label htmlFor="pk-add-label">New plan name</label>
+            <input id="pk-add-label" value={add.label} onChange={(e) => setAdd((a) => ({ ...a, label: e.target.value, key: a.key && a.key !== slugify(a.label) ? a.key : slugify(e.target.value) }))} placeholder="Premium monitoring" />
           </div>
           <div style={{ flex: '0 1 160px' }}>
             <label htmlFor="pk-add-key">Key (slug)</label>
@@ -494,36 +607,40 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
           </div>
           <div style={{ flex: '0 0 auto' }}>
             <button type="submit" className="secondary">
-              Add package
+              Add plan
             </button>
           </div>
         </form>
       ) : (
         <div className="muted cts-pkg-locked" role="note" style={{ fontSize: 13, marginTop: 10 }}>
-          Custom packages need the signing-form update; the {COUNT_WORDS[locked.length] || locked.length} built-in packages ({lockedList}) can be renamed and
+          New plans need the signing-form update; the {COUNT_WORDS[locked.length] || locked.length} built-in plans ({lockedList}) can be renamed and
           re-priced.
         </div>
       )}
 
       <Problems list={problems} dirty={dirty} />
-      <SaveBar busy={busy === 'save'} dirty={dirty} msg={msg} onSave={save} saveLabel="Save packages" disabled={problems.length > 0}>
+      <SaveBar busy={busy === 'save'} dirty={dirty} msg={msg} onSave={save} saveLabel="Save plans" disabled={problems.length > 0}>
         {dirty && (
           <button type="button" className="secondary" onClick={() => setForm(fromAlarm(alarm))} disabled={!!busy}>
             Discard changes
           </button>
         )}
         <span className="muted" style={{ fontSize: 12 }}>
-          {enabledCount} of {form.packages.length} enabled
-          {alarm.pricingSource === 'code' || alarm.pricingSource === 'defaults' ? ' · code defaults (not saved yet)' : ''}
+          {enabledCount} of {form.packages.length} on
+          {/* The server reports 'default' while nothing is saved yet ('code' / 'defaults' from older builds). */}
+          {['default', 'defaults', 'code'].includes(alarm.pricingSource) ? ' · built-in prices, not saved yet' : ''}
           {alarm.pricingUpdatedAt ? ` · last changed ${fmtWhen(alarm.pricingUpdatedAt, tz)}${alarm.pricingUpdatedBy ? ` by ${alarm.pricingUpdatedBy}` : ''}` : ''}
         </span>
       </SaveBar>
 
+      <OfferDefaults alarm={alarm} blocked={dirty} onSaved={onSaved} onDirtyChange={setDefaultsDirty} taxBps={taxBpsOf(alarm)} />
+
       <div className="cts-section">
         <h3>Stripe catalog</h3>
         <Help>
-          Checkout refuses to start unless Stripe has a price for every enabled package at exactly the amount above and a tax rate matching the
-          percentage. “Sync prices to Stripe” creates or updates those prices (idempotent, by lookup key) and records the ids here.
+          A plan at its usual price is charged with its Stripe price, which must match the amount above. Custom plans and custom prices are charged at
+          the signed amount and need no Stripe price. Every checkout needs a Stripe tax rate that matches the percentage. “Sync prices to Stripe”
+          creates or updates the prices and records their ids here.
         </Help>
         <div style={{ margin: '8px 0' }}>
           <Dot ok={stripe.configured} label="Stripe key" />
@@ -534,7 +651,7 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
           </span>
         </div>
         <div className="cts-inline">
-          <button type="button" onClick={syncStripe} disabled={!!busy || !stripe.configured || dirty} title={dirty ? 'Save your changes first' : !stripe.configured ? 'Set STRIPE_SECRET_KEY in .env first' : 'Create or update the Stripe prices for these packages'}>
+          <button type="button" onClick={syncStripe} disabled={!!busy || !stripe.configured || dirty} title={dirty ? 'Save your changes first' : !stripe.configured ? 'Set STRIPE_SECRET_KEY in .env first' : 'Create or update the Stripe prices for these plans'}>
             {busy === 'sync' ? 'Syncing…' : 'Sync prices to Stripe'}
           </button>
           {dirty && <span className="muted" style={{ fontSize: 12 }}>Save first, then sync.</span>}

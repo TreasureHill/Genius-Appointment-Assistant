@@ -2,12 +2,18 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../../api';
 import { EMAIL_RE, ConfirmPanel, Field, Help, Msg, Switch, Unavailable, fmtWhen, isUnavailable, listOf, putJson, useBeforeUnload, useReportDirty } from './shared.jsx';
 import { errText } from '../fmt.js';
+import { StatusChip } from '../bits.jsx';
 
 // Editor for one DocumentTemplate (email or PDF): fields, body with a
-// placeholder palette that inserts at the cursor, debounced live preview
-// (email → sandboxed iframe, PDF → embedded object), Save (PUT), Reset to
-// default, Send test (email kinds), version history with Restore. Routes:
-// /api/contracts/templates/:key (+ /preview, /reset, /test, /placeholders).
+// placeholder palette that inserts at the cursor, snippet buttons (emails),
+// debounced live preview (email → sandboxed iframe at desktop or phone width,
+// PDF → embedded object) with a choice of sample household or a real
+// contract, Save (PUT), Reset to default, Send test of the unsaved draft
+// (email kinds), the upgrade banner (use the new default / keep my version),
+// Compare with default, the agreement's locked blocks, server validation
+// errors at the field, and version history with Restore. Routes:
+// /api/contracts/templates/:key (+ /preview, /reset, /use-default,
+// /dismiss-upgrade, /test, /placeholders). docs/clients-portal-design.md §6.5.
 
 const PREVIEW_DEBOUNCE = 600;
 const TEXT_FIELDS = ['body', 'subject', 'title', 'subtitle', 'headerNote'];
@@ -59,6 +65,215 @@ const HELPERS = [
   { ins: '{{#each purchasers}}{{name}} {{/each}}', desc: 'repeat for each item of a list' },
 ];
 const EMAIL_HELPERS = [{ ins: '{{{button links.pay "Set up your payment"}}}', desc: 'a branded button (triple braces, email only)' }];
+
+// Snippet buttons above an email body (server helper usage when listed).
+const SNIPPETS = [
+  { name: 'button', label: 'Button', fallback: '{{{button links.portal "Open your portal"}}}' },
+  { name: 'callout', label: 'Callout', fallback: '{{#callout title="Good to know"}}Text{{/callout}}' },
+  { name: 'facts / fact', label: 'Facts table', fallback: '{{#facts}}{{{fact "Plan" package.label}}}{{/facts}}' },
+  { name: 'divider', label: 'Divider', fallback: '{{{divider}}}' },
+];
+// Sample households for the preview (POST /preview signingMode, clientType).
+const SIGNING_SAMPLES = [
+  { value: 'remote', label: 'Signs by email' },
+  { value: 'in_person', label: 'Signs in person' },
+  { value: 'paper', label: 'Signs on paper' },
+];
+const CLIENT_SAMPLES = [
+  { value: 'lot', label: 'Builder lot client' },
+  { value: 'custom', label: 'Custom client' },
+];
+const ISSUE_CODES = ['missing_required_block', 'not_allowed_in_email', 'template_invalid', 'statement_overflow'];
+
+// A template validation answer as { code, field, message, missing, repeated,
+// nested } (shown at the field), or null for any other error.
+function issueOf(e) {
+  const d = (e && e.data) || {};
+  const code = d.error || (e && e.message) || '';
+  if (!ISSUE_CODES.includes(code)) return null;
+  const list = (v) => (Array.isArray(v) ? v.map(String) : []);
+  return {
+    code,
+    field: d.field || 'body',
+    message: d.message || errText(e),
+    missing: list(d.missing),
+    repeated: list(d.repeated),
+    nested: list(d.nested),
+  };
+}
+
+// Server template errors in plain words. The server sends Handlebars' first
+// line ("Body: Parse error on line 3:", "each doesn't match if - 1:6",
+// "Missing helper: \"foo\"", "The partial x could not be found").
+const FIELD_WORDS = { body: 'the body', subject: 'the subject', title: 'the title', subtitle: 'the subtitle', headerNote: 'the header note' };
+function plainTemplateError(message, field) {
+  let text = String(message || '').replace(/^Template error:\s*/i, '');
+  let where = FIELD_WORDS[field] || '';
+  const label = text.match(/^(Body|Subject|Title|Subtitle|Header note):\s*/i);
+  if (label) {
+    where = `the ${label[1].toLowerCase()}`;
+    text = text.slice(label[0].length);
+  }
+  const onLine = (n) => `Line ${n}${where ? ` of ${where}` : ''}`;
+  let m = text.match(/Parse error on line (\d+)/i);
+  if (m) return `${onLine(m[1])}: a placeholder is not written correctly. Check that every {{ has a matching }} and that each {{#if}} or {{#each}} ends with {{/if}} or {{/each}}.`;
+  m = text.match(/^(\S+) doesn't match (\S+) - (\d+):\d+/);
+  if (m) return `${onLine(m[3])}: {{#${m[1]}}} is closed with {{/${m[2]}}}. Close it with {{/${m[1]}}}.`;
+  m = text.match(/^Missing helper: "?([^"]+)"?/);
+  if (m) return `“${m[1]}” is not a placeholder or helper the templates know. Pick one from the Placeholders list.`;
+  m = text.match(/^The partial (\S+) could not be found/);
+  if (m) return `{{> ${m[1]}}} is not a section the templates know. Use the names in the Required sections list.`;
+  const t = text.trim();
+  return t ? (/[.!?]$/.test(t) ? t : `${t}.`) : 'The template could not be read.';
+}
+
+// The message for a template issue (labelOf names an agreement block).
+function issueMessage(it, labelOf = (n) => n) {
+  if (!it) return '';
+  if (it.code === 'template_invalid') return plainTemplateError(it.message, it.field);
+  if (it.code === 'not_allowed_in_email') {
+    const m = String(it.message || '').match(/\("([^"]+)"\)/);
+    return `${m ? `{{${m[1]}}} cannot be used in an email. ` : ''}Codes, emergency contacts and setup details are only shown in the homeowner portal and on the code sheet.`;
+  }
+  if (it.code === 'missing_required_block') {
+    const parts = [];
+    if (it.missing.length) parts.push(`Put back the required ${it.missing.length === 1 ? 'section' : 'sections'}: ${it.missing.map(labelOf).join(', ')}.`);
+    if (it.repeated.length) parts.push(`Keep only one copy of: ${it.repeated.map(labelOf).join(', ')}.`);
+    if (it.nested.length) parts.push(`Move out of the surrounding block: ${it.nested.map(labelOf).join(', ')}.`);
+    if (parts.length) return parts.join(' ');
+  }
+  return String(it.message || '');
+}
+
+// A preview error carries no field: name the field whose braces do not
+// balance when the body's do (else the body).
+function braceTrouble(text) {
+  const t = String(text || '');
+  const count = (re) => (t.match(re) || []).length;
+  return count(/\{\{/g) !== count(/\}\}/g) || count(/\{\{#/g) !== count(/\{\{\//g);
+}
+function placeIssue(it, input) {
+  if (!it || it.field !== 'body' || it.code !== 'template_invalid' || !input || braceTrouble(input.body)) return it;
+  const other = ['subject', 'title', 'subtitle', 'headerNote'].find((k) => braceTrouble(input[k]));
+  return other ? { ...it, field: other } : it;
+}
+
+// Values an email may never name (mirrors the server's EMAIL_FORBIDDEN_PATHS;
+// the server still decides on save). Returns the first such path or ''.
+const EMAIL_FORBIDDEN = ['callList', 'codes', 'setup', 'alarm.users'];
+function forbiddenInEmail(text) {
+  for (const expr of String(text || '').match(/\{\{[^{}]*\}\}/g) || []) {
+    const inner = expr
+      .slice(2, -2)
+      .replace(/"[^"]*"|'[^']*'/g, ' ')
+      .replace(/^[~#/^>&\s]+|[~\s]+$/g, '');
+    for (const tok of inner.split(/[\s()=]+/)) {
+      if (!tok) continue;
+      if (EMAIL_FORBIDDEN.some((f) => tok === f || tok.startsWith(`${f}.`))) return tok;
+    }
+  }
+  return '';
+}
+
+// Server descriptions may end with a design-doc reference such as "(§3.4)".
+function cleanDescription(text) {
+  return String(text || '').replace(/\s*\(§[\d.]+\)/g, '').trim();
+}
+
+// Line diff (longest common subsequence) of two texts:
+// [{ t: ' ' | '-' (only in a) | '+' (only in b), s }]; null when too large.
+function lineDiff(a, b) {
+  const A = String(a || '').split('\n');
+  const B = String(b || '').split('\n');
+  const n = A.length;
+  const m = B.length;
+  if (n * m > 1500000) return null;
+  const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i -= 1) for (let j = m - 1; j >= 0; j -= 1) dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const out = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) {
+      out.push({ t: ' ', s: A[i] });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ t: '-', s: A[i] });
+      i += 1;
+    } else {
+      out.push({ t: '+', s: B[j] });
+      j += 1;
+    }
+  }
+  while (i < n) out.push({ t: '-', s: A[(i += 1) - 1] });
+  while (j < m) out.push({ t: '+', s: B[(j += 1) - 1] });
+  return out;
+}
+
+// Unchanged runs longer than 2×context fold into one "n unchanged lines" row.
+function foldDiff(rows, context = 2) {
+  const out = [];
+  let run = [];
+  const flush = (last) => {
+    if (run.length > context * 2 + 1) {
+      const head = out.length ? run.slice(0, context) : [];
+      const tail = last ? [] : run.slice(-context);
+      out.push(...head, { t: '…', s: `${run.length - head.length - tail.length} unchanged lines` }, ...tail);
+    } else out.push(...run);
+    run = [];
+  };
+  for (const r of rows) {
+    if (r.t === ' ') run.push(r);
+    else {
+      flush(false);
+      out.push(r);
+    }
+  }
+  flush(true);
+  return out;
+}
+
+function CompareView({ mine, theirs }) {
+  const rows = useMemo(() => lineDiff(mine, theirs), [mine, theirs]);
+  if (mine === theirs) return <div className="muted" style={{ fontSize: 13, padding: '8px 0' }}>Your text is the same as the default.</div>;
+  if (!rows) {
+    return (
+      <div className="cts-compare-cols">
+        <div>
+          <div className="cts-subhead">Your text</div>
+          <pre className="cts-default-pre">{mine}</pre>
+        </div>
+        <div>
+          <div className="cts-subhead">Default</div>
+          <pre className="cts-default-pre">{theirs}</pre>
+        </div>
+      </div>
+    );
+  }
+  const removed = rows.filter((r) => r.t === '-').length;
+  const added = rows.filter((r) => r.t === '+').length;
+  return (
+    <>
+      <div className="cts-compare-legend">
+        <span className="cts-diff-key is-del">− {removed} {removed === 1 ? 'line' : 'lines'} only in your text</span>
+        <span className="cts-diff-key is-add">+ {added} {added === 1 ? 'line' : 'lines'} only in the default</span>
+      </div>
+      <div className="cts-diff" role="table" aria-label="Your text compared with the default">
+        {foldDiff(rows).map((r, i) => (
+          <div key={i} role="row" className={`cts-diff-row${r.t === '-' ? ' is-del' : r.t === '+' ? ' is-add' : r.t === '…' ? ' is-fold' : ''}`}>
+            <span role="cell" className="cts-diff-mark" aria-label={r.t === '-' ? 'Only in your text' : r.t === '+' ? 'Only in the default' : undefined}>
+              {r.t === '-' ? '−' : r.t === '+' ? '+' : ''}
+            </span>
+            <span role="cell" className="cts-diff-text">
+              {r.s || ' '}
+            </span>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
 
 function sampleOf(item) {
   const s = item.sample == null ? '' : typeof item.sample === 'object' ? JSON.stringify(item.sample) : String(item.sample);
@@ -152,6 +367,10 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
   const [contract, setContract] = useState(null);
   const [phQuery, setPhQuery] = useState('');
   const [preview, setPreview] = useState({ state: 'idle' });
+  const [sample, setSample] = useState({ signingMode: 'remote', clientType: 'lot' });
+  const [width, setWidth] = useState('desktop');
+  const [issue, setIssue] = useState(null);
+  const [showCompare, setShowCompare] = useState(false);
   const refs = { body: useRef(null), subject: useRef(null), title: useRef(null), subtitle: useRef(null), headerNote: useRef(null) };
   const activeField = useRef('body');
   const previewSeq = useRef(0);
@@ -218,7 +437,19 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
   );
 
   // Debounced live preview of the current (unsaved) fields.
-  const previewInput = form ? JSON.stringify({ body: form.body, subject: form.subject, title: form.title, subtitle: form.subtitle, headerNote: form.headerNote, cover: form.cover, contractId: contract ? contract._id : undefined }) : '';
+  const previewInput = form
+    ? JSON.stringify({
+        body: form.body,
+        subject: form.subject,
+        title: form.title,
+        subtitle: form.subtitle,
+        headerNote: form.headerNote,
+        cover: form.cover,
+        contractId: contract ? contract._id : undefined,
+        signingMode: contract ? undefined : sample.signingMode,
+        clientType: contract ? undefined : sample.clientType,
+      })
+    : '';
   useEffect(() => {
     if (!previewInput || !tpl) return undefined;
     const my = ++previewSeq.current;
@@ -230,6 +461,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
           const r = await api.post(`${url}/preview`, input);
           if (my !== previewSeq.current) return;
           setPreview({ state: 'email', subject: r && r.subject, html: (r && r.html) || '', loading: false });
+          setIssue(null);
           return;
         }
         const res = await api.raw(`${url}/preview?pdf=1`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/pdf' }, body: JSON.stringify(input) });
@@ -241,6 +473,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
           const objectUrl = URL.createObjectURL(blob);
           setPdfUrl(objectUrl);
           setPreview({ state: 'pdf', pdfUrl: objectUrl, loading: false });
+          setIssue(null);
           return;
         }
         // No PDF: show the server's reason and the plain-text rendering.
@@ -252,6 +485,9 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
             // A code (server_error included) as its sentence, like errText.
             reason = data.message || (data.error ? errText({ message: data.error, data }) : '');
             textFromPdfCall = data.text || data.html || '';
+            const found = placeIssue(issueOf({ status: res.status, data }), input);
+            setIssue(found);
+            if (found) reason = issueMessage(found, (n) => ((tpl && tpl.lockedBlocks) || []).find((b) => b.name === n)?.label || n);
           }
         } else if (!res.ok) reason = res.statusText;
         let text = textFromPdfCall;
@@ -266,6 +502,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
       } catch (e) {
         if (my !== previewSeq.current) return;
         setPreview({ state: 'error', error: e, loading: false });
+        setIssue(placeIssue(issueOf(e), input));
       }
     }, PREVIEW_DEBOUNCE);
     return () => clearTimeout(t);
@@ -325,9 +562,14 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
       // someone else saved in between, so nobody silently overwrites an edit.
       await putJson(url, { ...form, version: tpl && tpl.version ? tpl.version : undefined });
       await reload();
-      setMsg('Saved. The next send or generation uses this version.');
+      setIssue(null);
+      setMsg(isEmail ? 'Saved. The next email of this kind uses this version.' : 'Saved. The next document of this kind uses this version.');
     } catch (e) {
-      if (e && e.status === 409) {
+      const found = issueOf(e);
+      if (found) {
+        setIssue(found);
+        setMsg(`Error: Not saved. ${found.field && FIELD_WORDS[found.field] ? `Fix the problem shown under ${FIELD_WORDS[found.field]}, then save again.` : issueMessage(found)}`);
+      } else if (e && e.status === 409) {
         const latest = await reload().catch(() => null);
         setMsg(`Error: ${errText(e)}${latest ? ' The latest version has been loaded; your edits were not saved.' : ''}`);
       } else {
@@ -354,16 +596,47 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
     }
   }
 
+  // The upgrade banner: "Use the new default" saves the new default wording
+  // as a new version; "Keep my version" only hides the notice.
+  async function upgradeAction(kind) {
+    setBusy(kind);
+    setMsg('');
+    try {
+      await api.post(`${url}/${kind}`, { version: tpl && tpl.version ? tpl.version : undefined });
+      await reload();
+      setConfirm('');
+      setIssue(null);
+      setMsg(kind === 'use-default' ? 'The new default wording is in use. Your previous text is in the version history.' : 'Kept your version. The update notice is hidden.');
+    } catch (e) {
+      if (e && e.status === 409) await reload().catch(() => null);
+      setMsg(`Error: ${errText(e)}`);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  // Sends the current draft (saved or not) to the address as a test.
   async function sendTest() {
     const to = testTo.trim();
-    if (!EMAIL_RE.test(to)) return setTestMsg('Error: Enter a valid email address first.');
+    if (!EMAIL_RE.test(to)) return setTestMsg('Test failed: Enter a valid email address first.');
     setBusy('test');
     setTestMsg('');
     try {
-      const r = await api.post(`${url}/test`, { to, contractId: contract ? contract._id : undefined });
-      setTestMsg(r && r.ok === false ? `Test failed: ${r.message || 'unknown error'}` : `Test sent to ${to}${r && r.messageId ? ` (message ${r.messageId})` : ''}.${dirty ? ' Note: the test uses the saved version, not your unsaved edits.' : ''}`);
+      const r = await api.post(`${url}/test`, {
+        to,
+        contractId: contract ? contract._id : undefined,
+        signingMode: contract ? undefined : sample.signingMode,
+        clientType: contract ? undefined : sample.clientType,
+        subject: form.subject,
+        body: form.body,
+      });
+      if (r && r.ok === false) setTestMsg(`Test failed: ${r.message || 'The email could not be sent.'}`);
+      else setTestMsg(`Test sent to ${to}.${dirty ? ' It uses your unsaved changes.' : ''}${contract ? '' : ' It uses the sample household.'}`);
     } catch (e) {
-      setTestMsg(`Test failed: ${errText(e)}`);
+      const found = issueOf(e);
+      if (found) setIssue(found);
+      const notSetUp = e && (e.message === 'not_configured' || (e.data && e.data.error === 'not_configured'));
+      setTestMsg(`Test failed: ${found ? issueMessage(found) : notSetUp ? 'Email sending is not set up yet. Add the Resend key in Settings, Email (Resend), then try again.' : errText(e)}`);
     } finally {
       setBusy('');
     }
@@ -383,6 +656,15 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
     if (refs.body.current) refs.body.current.scrollIntoView({ block: 'nearest' });
   }
 
+  // The "Placeholder…" snippet: jump to the placeholder search (the palette
+  // sits under the editor on narrow screens). The cursor stays where it was.
+  function findPlaceholder() {
+    const el = document.getElementById('te-ph-search');
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.focus({ preventScroll: true });
+  }
+
   function back() {
     if (dirty) return setConfirm('back');
     onBack();
@@ -392,7 +674,9 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
   const groups = useMemo(() => {
     if (!catalog) return [];
     const needle = phQuery.trim().toLowerCase();
+    const hidden = Array.isArray(catalog.emailHiddenGroups) ? catalog.emailHiddenGroups : [];
     return (catalog.groups || [])
+      .filter((g) => !isEmail || (g.emailAllowed !== false && !hidden.includes(g.key)))
       .map((g) => ({
         ...g,
         items: (g.items || []).filter((it) => {
@@ -419,6 +703,14 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
     const fromServer = catalog && Array.isArray(catalog.markup) ? catalog.markup.filter((m) => m && m.syntax).map((m) => [m.syntax, m.description || '']) : null;
     return fromServer && fromServer.length ? fromServer : PDF_CHEATS;
   }, [catalog]);
+  const snippets = useMemo(
+    () =>
+      SNIPPETS.map((sn) => {
+        const h = catalog && Array.isArray(catalog.helpers) ? catalog.helpers.find((x) => x && x.name === sn.name) : null;
+        return { ...sn, ins: (h && h.usage) || sn.fallback, desc: (h && h.description) || '' };
+      }),
+    [catalog]
+  );
 
   // ---- render ------------------------------------------------------------------
   const kindLabel = isEmail ? 'Email' : 'Document';
@@ -426,7 +718,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
     return (
       <div>
         <button type="button" className="secondary small" onClick={onBack} style={{ marginBottom: 10 }}>
-          ← {kindLabel} templates
+          ← All emails and documents
         </button>
         {isUnavailable(loadErr, { resource: true }) ? (
           <Unavailable err={loadErr} what="Template editing" />
@@ -444,7 +736,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
     return (
       <div className="card">
         <button type="button" className="secondary small" onClick={onBack}>
-          ← {kindLabel} templates
+          ← All emails and documents
         </button>
         <div className="muted" style={{ marginTop: 10 }}>
           Loading template…
@@ -458,19 +750,54 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
   const focus = (name) => () => {
     activeField.current = name;
   };
+  // The agreement's required {{> block}} chips (§8.2) and where each stands.
+  const locked = tpl.key === 'agreement' ? (Array.isArray(tpl.lockedBlocks) ? tpl.lockedBlocks : catalog && Array.isArray(catalog.lockedBlocks) ? catalog.lockedBlocks : []) : [];
+  const labelOfBlock = (name) => {
+    const b = locked.find((x) => x.name === name);
+    return (b && b.label) || name;
+  };
+  const lockState = (b) => {
+    const re = new RegExp(`\\{\\{>\\s*${String(b.name).replace(/[^A-Za-z0-9_]/g, '')}\\s*\\}\\}`, 'g');
+    const count = (form.body.match(re) || []).length;
+    if (count === 0 || (issue && issue.missing.includes(b.name))) return { tone: 'err', text: 'Missing', missing: true };
+    if (count > 1 || (issue && issue.repeated.includes(b.name))) return { tone: 'err', text: 'Appears more than once' };
+    if (issue && issue.nested.includes(b.name)) return { tone: 'err', text: 'Inside another block' };
+    return { tone: 'ok', text: 'In place' };
+  };
+  const issueText = (it) => issueMessage(it, labelOfBlock);
+  // Shown before the server is asked: an email naming codes, contacts or setup.
+  const localIssue = (() => {
+    if (!isEmail || issue) return null;
+    for (const field of ['body', 'subject']) {
+      const bad = forbiddenInEmail(form[field]);
+      if (bad) return { code: 'not_allowed_in_email', field, message: `("${bad}")`, missing: [], repeated: [], nested: [] };
+    }
+    return null;
+  })();
+  const shownIssue = issue || localIssue;
+  const bodyIssue = shownIssue && (shownIssue.field === 'body' || !['subject', 'title', 'subtitle', 'headerNote'].includes(shownIssue.field)) ? issueText(shownIssue) : '';
+  const fieldIssue = (name) => (shownIssue && shownIssue.field === name ? issueText(shownIssue) : '');
+  const openCompare = () => {
+    setShowCompare(true);
+    requestAnimationFrame(() => {
+      const el = document.getElementById('te-compare');
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
 
   return (
     <div>
       <div className="card">
         <div className="cts-editor-head">
           <button type="button" className="secondary small" onClick={back}>
-            ← {kindLabel} templates
+            ← All emails and documents
           </button>
           <h2 className="cts-editor-title">
             {tpl.name || tpl.key}
-            <span className={`badge ${isEmail ? 'type-email' : 'scheduled'}`}>{isEmail ? 'email' : 'pdf'}</span>
-            {form.enabled ? <span className="badge ok">on</span> : <span className="badge completed">off</span>}
-            {tpl.isDefault && <span className="badge pending">default text</span>}
+            <StatusChip tone="neutral">{isEmail ? 'Email' : 'PDF document'}</StatusChip>
+            {!form.enabled && <StatusChip tone="muted">Off</StatusChip>}
+            {tpl.isDefault ? <StatusChip tone="neutral">Default text</StatusChip> : <StatusChip tone="info">Edited</StatusChip>}
+            {tpl.upgradeAvailable && <StatusChip tone="warn">Update available</StatusChip>}
           </h2>
           <div style={{ flex: 1 }} />
           <span className="muted" style={{ fontSize: 12 }}>
@@ -479,13 +806,13 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
             {tpl.updatedBy ? ` by ${tpl.updatedBy}` : ''}
           </span>
         </div>
-        {tpl.description && (
+        {cleanDescription(tpl.description) && (
           <p className="muted" style={{ margin: '6px 0 0', fontSize: 13 }}>
-            {tpl.description}
+            {cleanDescription(tpl.description)}
           </p>
         )}
         <div className="ct-actions">
-          <button type="button" onClick={save} disabled={!!busy || !dirty} title="Ctrl/Cmd+S">
+          <button type="button" onClick={save} disabled={!!busy || !dirty} title={dirty ? 'Save (Ctrl/Cmd+S)' : 'Nothing to save yet: edit the template first'}>
             {busy === 'save' ? 'Saving…' : 'Save'}
           </button>
           {dirty && (
@@ -493,21 +820,59 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
               Discard changes
             </button>
           )}
+          {def && (
+            <button type="button" className="secondary" onClick={openCompare} disabled={!!busy}>
+              Compare with default
+            </button>
+          )}
           <button type="button" className="secondary" onClick={() => setConfirm(confirm === 'reset' ? '' : 'reset')} disabled={!!busy}>
             Reset to default
           </button>
           {isEmail && (
-            <div className="cts-inline" style={{ marginLeft: 'auto' }}>
-              <input type="email" value={testTo} onChange={(e) => setTestTo(e.target.value)} placeholder="you@example.com" aria-label="Send a test email to" style={{ maxWidth: 240, padding: '7px 10px' }} />
-              <button type="button" className="secondary" onClick={sendTest} disabled={!!busy || !testTo.trim()} title="Sends the saved version of this email with sample data (or the chosen contract) to the address">
+            <div className="cts-test-send">
+              <label htmlFor="te-test-to">Send a test to</label>
+              <input id="te-test-to" type="email" value={testTo} onChange={(e) => setTestTo(e.target.value)} placeholder="you@example.com" autoComplete="email" />
+              <button type="button" className="secondary" onClick={sendTest} disabled={!!busy || !testTo.trim()} title={testTo.trim() ? 'Sends this email as it is now, unsaved changes included, to the address' : 'Enter an email address first'}>
                 {busy === 'test' ? 'Sending…' : 'Send test'}
               </button>
             </div>
           )}
           {dirty && !busy && <span className="cts-dirty">Unsaved changes</span>}
         </div>
-        <Msg msg={msg} style={{ marginTop: 8 }} />
-        <Msg msg={testMsg} style={{ marginTop: 6 }} />
+        <div aria-live="polite">
+          <Msg msg={msg} style={{ marginTop: 8 }} />
+          <Msg msg={testMsg} style={{ marginTop: 6 }} />
+        </div>
+        {tpl.upgradeAvailable && (
+          <div className="cts-note warn" role="note" style={{ marginTop: 10 }}>
+            <strong>A newer default wording is available.</strong>{' '}
+            {tpl.key === 'agreement'
+              ? 'The agreement is never changed for you. To switch new contracts to the new agreement, publish it in Agreement & legal.'
+              : 'Your text was kept because you edited it. Compare the two, then choose.'}
+            <div className="ct-actions" style={{ marginTop: 8 }}>
+              {def && (
+                <button type="button" className="secondary small" onClick={openCompare}>
+                  Compare with the new default
+                </button>
+              )}
+              <button type="button" className="small" onClick={() => setConfirm('use-default')} disabled={!!busy}>
+                Use the new default
+              </button>
+              <button type="button" className="secondary small" onClick={() => upgradeAction('dismiss-upgrade')} disabled={!!busy}>
+                {busy === 'dismiss-upgrade' ? 'Saving…' : 'Keep my version'}
+              </button>
+            </div>
+          </div>
+        )}
+        {confirm === 'use-default' && (
+          <ConfirmPanel
+            text="Replace your text with the new default wording? It is saved right away as a new version. Your current text stays in the version history."
+            confirmLabel="Use the new default"
+            busy={busy === 'use-default'}
+            onConfirm={() => upgradeAction('use-default')}
+            onCancel={() => setConfirm('')}
+          />
+        )}
         {confirm === 'reset' && <ConfirmPanel text="Replace the current text with the built-in default? This is saved immediately as a new version; your current text stays in the history." confirmLabel="Reset to default" danger busy={busy === 'reset'} onConfirm={resetToDefault} onCancel={() => setConfirm('')} />}
         {confirm === 'back' && (
           <ConfirmPanel
@@ -530,7 +895,12 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
             {isEmail ? (
               <>
                 <Field label="Subject" htmlFor="te-subject" help="Placeholders work here too, e.g. “Your {{brand.companyName}} monitoring is active”.">
-                  <input id="te-subject" ref={refs.subject} value={form.subject} onChange={(e) => set('subject', e.target.value)} onFocus={focus('subject')} spellCheck />
+                  <input id="te-subject" ref={refs.subject} value={form.subject} onChange={(e) => set('subject', e.target.value)} onFocus={focus('subject')} spellCheck aria-invalid={fieldIssue('subject') ? 'true' : undefined} aria-describedby={fieldIssue('subject') ? 'te-subject-err' : undefined} />
+                  {fieldIssue('subject') && (
+                    <div className="cts-field-error" id="te-subject-err" role="alert">
+                      {fieldIssue('subject')}
+                    </div>
+                  )}
                 </Field>
                 <Switch id="te-enabled" checked={form.enabled} onChange={(v) => set('enabled', v)} label="Use this template" help="Off = this email is sent with the built-in wording (the template is kept)." />
               </>
@@ -547,14 +917,85 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
                     <input id="te-headerNote" ref={refs.headerNote} value={form.headerNote} onChange={(e) => set('headerNote', e.target.value)} onFocus={focus('headerNote')} />
                   </Field>
                 </div>
+                {['title', 'subtitle', 'headerNote'].some((k) => fieldIssue(k)) && (
+                  <div className="cts-field-error" role="alert">
+                    {fieldIssue('title') || fieldIssue('subtitle') || fieldIssue('headerNote')}
+                  </div>
+                )}
                 <Switch id="te-cover" checked={form.cover} onChange={(v) => set('cover', v)} label="Cover page" help="Starts with a full-width dark band carrying the logo, title and subtitle (the welcome packet style)." />
                 <Switch id="te-enabled" checked={form.enabled} onChange={(v) => set('enabled', v)} label="Use this template" help="Off = the document is generated from the built-in default text." />
               </>
             )}
+            {locked.length > 0 && (
+              <div className="cts-locked" role="group" aria-labelledby="te-locked-title">
+                <div className="cts-subhead" id="te-locked-title" style={{ marginTop: 12 }}>
+                  Required sections
+                </div>
+                <Help>
+                  The app fills these in, so their wording cannot be changed here. Each must stay in the text once, on its own line, and not inside another
+                  block. You can move them.
+                </Help>
+                <ul className="cts-locked-list">
+                  {locked.map((b) => {
+                    const st = lockState(b);
+                    return (
+                      <li key={b.name} className={`cts-locked-item is-${st.tone}`}>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <rect x="5" y="11" width="14" height="10" rx="2" />
+                          <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                        </svg>
+                        <span className="cts-locked-text">
+                          <span className="cts-locked-name" title={b.description || ''}>
+                            {b.label || b.name}
+                          </span>
+                          <code>{b.chip || `{{> ${b.name}}}`}</code>
+                        </span>
+                        <StatusChip tone={st.tone}>{st.text}</StatusChip>
+                        {st.missing && (
+                          <button type="button" className="ct-link-btn" onClick={() => insertText(b.chip || `{{> ${b.name}}}`, { ownLine: true, field: 'body' })}>
+                            Insert at cursor
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
             <label htmlFor="te-body" style={{ marginTop: 12 }}>
               Body
             </label>
-            <textarea id="te-body" ref={refs.body} className={`cts-body${isEmail ? ' is-email' : ''}`} rows={24} value={form.body} onChange={(e) => set('body', e.target.value)} onFocus={focus('body')} spellCheck={!isEmail} placeholder={isEmail ? '<p>Hi {{homeowner.firstName}},</p>' : '# Heading\n\nParagraph with {{placeholders}}.\n\n[[account]]'} />
+            {isEmail && (
+              <div className="cts-snippets" role="group" aria-label="Insert into the body">
+                <span className="muted">Insert</span>
+                {snippets.map((sn) => (
+                  <button key={sn.name} type="button" className="secondary small" onClick={() => insertText(sn.ins, { ownLine: true, field: 'body' })} title={sn.desc || sn.ins}>
+                    {sn.label}
+                  </button>
+                ))}
+                <button type="button" className="secondary small" onClick={findPlaceholder} title="Search the placeholder list; a click on one inserts it at the cursor">
+                  Placeholder…
+                </button>
+              </div>
+            )}
+            <textarea
+              id="te-body"
+              ref={refs.body}
+              className={`cts-body${isEmail ? ' is-email' : ''}`}
+              rows={24}
+              value={form.body}
+              onChange={(e) => set('body', e.target.value)}
+              onFocus={focus('body')}
+              spellCheck={!isEmail}
+              aria-invalid={bodyIssue ? 'true' : undefined}
+              aria-describedby={bodyIssue ? 'te-body-err' : undefined}
+              placeholder={isEmail ? '<p>Hi {{homeowner.firstName}},</p>' : '# Heading\n\nParagraph with {{placeholders}}.\n\n[[account]]'}
+            />
+            {bodyIssue && (
+              <div className="cts-field-error" id="te-body-err" role="alert">
+                {bodyIssue}
+              </div>
+            )}
             <Help>
               {isEmail
                 ? 'HTML with Handlebars placeholders. Values are escaped; use triple braces for helpers that return HTML (the button). The body is wrapped in the branded header and footer when sent.'
@@ -567,11 +1008,49 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
 
           <div className="card">
             <div className="cts-preview-head">
-              <h3 style={{ margin: 0 }}>Live preview</h3>
+              <h3 style={{ margin: 0 }}>Preview</h3>
               <span className="muted" style={{ fontSize: 12 }}>
-                {contract ? 'real contract data' : 'sample data'} · updates as you type
+                Updates as you type
               </span>
               <div style={{ flex: 1 }} />
+              {isEmail && (
+                <div className="cts-seg" role="group" aria-label="Preview width">
+                  <button type="button" aria-pressed={width === 'desktop'} onClick={() => setWidth('desktop')}>
+                    Desktop
+                  </button>
+                  <button type="button" aria-pressed={width === 'phone'} onClick={() => setWidth('phone')}>
+                    Phone
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="cts-sample-bar">
+              <span className="cts-sample-label">Show with</span>
+              {!contract && (
+                <>
+                  <label className="sr-only" htmlFor="te-sample-client">
+                    Sample client
+                  </label>
+                  <select id="te-sample-client" value={sample.clientType} onChange={(e) => setSample((x) => ({ ...x, clientType: e.target.value }))}>
+                    {CLIENT_SAMPLES.map((o) => (
+                      <option key={o.value} value={o.value}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                  <label className="sr-only" htmlFor="te-sample-signing">
+                    How the sample client signs
+                  </label>
+                  <select id="te-sample-signing" value={sample.signingMode} onChange={(e) => setSample((x) => ({ ...x, signingMode: e.target.value }))}>
+                    {SIGNING_SAMPLES.map((o) => (
+                      <option key={o.value} value={o.value}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="muted">or</span>
+                </>
+              )}
               <ContractPicker value={contract} onChange={setContract} />
             </div>
             {preview.state === 'email' && preview.subject != null && (
@@ -586,10 +1065,14 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
               {preview.state === 'idle' && <div className="cts-preview-empty">Rendering the first preview…</div>}
               {preview.state === 'error' && (
                 <div style={{ padding: 14 }}>
-                  {isUnavailable(preview.error) ? <Unavailable err={preview.error} what="Preview" /> : <div className="error">Preview failed: {errText(preview.error)}</div>}
+                  {isUnavailable(preview.error) ? <Unavailable err={preview.error} what="Preview" /> : <div className="error">Preview failed. {issue ? issueText(issue) : errText(preview.error)}</div>}
                 </div>
               )}
-              {preview.state === 'email' && <iframe title="Email preview" sandbox="" srcDoc={preview.html || '<p style="font-family:sans-serif;color:#64748b;padding:16px">The email body is empty.</p>'} />}
+              {preview.state === 'email' && (
+                <div className={`cts-email-frame${width === 'phone' ? ' is-phone' : ''}`}>
+                  <iframe title={`Email preview, ${width === 'phone' ? 'phone' : 'desktop'} width`} sandbox="" srcDoc={preview.html || '<p style="font-family:sans-serif;color:#64748b;padding:16px">The email body is empty.</p>'} />
+                </div>
+              )}
               {preview.state === 'pdf' && (
                 <>
                   <object data={preview.pdfUrl} type="application/pdf" aria-label="PDF preview">
@@ -616,8 +1099,8 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
                 <>
                   {preview.error && (
                     <div className="error" style={{ padding: preview.text ? '10px 14px 0' : '10px 14px' }}>
-                      PDF preview failed: {preview.error}
-                      {preview.text ? ' — showing the text rendering instead.' : ''}
+                      PDF preview failed. {preview.error}
+                      {preview.text ? ' Showing the text version instead.' : ''}
                     </div>
                   )}
                   {preview.text ? <pre className="cts-preview-text">{preview.text}</pre> : !preview.error ? <div className="cts-preview-empty">The server returned no PDF for this template.</div> : null}
@@ -625,6 +1108,32 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
               )}
             </div>
           </div>
+
+          {def && (
+            <div className="card" id="te-compare">
+              <details open={showCompare} onToggle={(e) => setShowCompare(e.currentTarget.open)}>
+                <summary className="cts-compare-summary">Compare with default</summary>
+                <Help style={{ margin: '6px 0 8px' }}>Your current text (unsaved changes included) next to the built-in default.</Help>
+                {def.subject != null && def.subject !== '' && def.subject !== form.subject && (
+                  <div className="cts-compare-subject">
+                    <div>
+                      <span className="ct-label">Your subject</span> {form.subject || <span className="muted">(empty)</span>}
+                    </div>
+                    <div>
+                      <span className="ct-label">Default subject</span> {def.subject}
+                    </div>
+                  </div>
+                )}
+                {showCompare && <CompareView mine={form.body} theirs={def.body || ''} />}
+                <div className="ct-actions">
+                  <button type="button" className="secondary small" onClick={() => restore({ version: 'default', ...def })} disabled={!!busy}>
+                    Load the default into the editor
+                  </button>
+                  <Help style={{ margin: 0 }}>Nothing is saved until you Save.</Help>
+                </div>
+              </details>
+            </div>
+          )}
 
           <div className="card">
             <h3 style={{ margin: '0 0 6px' }}>Versions</h3>
@@ -659,33 +1168,13 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
                 </li>
               )}
             </ul>
-            {def && (
-              <details style={{ marginTop: 10 }}>
-                <summary style={{ cursor: 'pointer', fontSize: 13 }}>Built-in default text</summary>
-                {def.subject != null && def.subject !== '' && (
-                  <div style={{ fontSize: 13, marginTop: 6 }}>
-                    <span className="ct-label" style={{ display: 'inline', marginRight: 6 }}>
-                      Subject
-                    </span>
-                    {def.subject}
-                  </div>
-                )}
-                <pre className="cts-default-pre">{def.body || ''}</pre>
-                <div className="ct-actions">
-                  <button type="button" className="secondary small" onClick={() => restore({ version: 'default', ...def })} disabled={!!busy}>
-                    Load default into the editor
-                  </button>
-                  <Help style={{ margin: 0 }}>Unlike “Reset to default”, nothing is saved until you Save.</Help>
-                </div>
-              </details>
-            )}
           </div>
         </div>
 
         <aside className="cts-palette" aria-label="Placeholders">
           <h3>Placeholders</h3>
           <Help style={{ marginBottom: 8 }}>Click one to insert it at the cursor of the field you last edited (body by default).</Help>
-          <input value={phQuery} onChange={(e) => setPhQuery(e.target.value)} placeholder="Search placeholders…" aria-label="Search placeholders" style={{ marginBottom: 6 }} />
+          <input id="te-ph-search" type="search" value={phQuery} onChange={(e) => setPhQuery(e.target.value)} placeholder="Search placeholders…" aria-label="Search placeholders" style={{ marginBottom: 6 }} />
           {catalogErr && (isUnavailable(catalogErr) ? <Help style={{ color: 'var(--warn)' }}>The placeholder list is not available (server endpoint missing). You can still type {'{{path}}'} by hand.</Help> : <div className="error">{errText(catalogErr)}</div>)}
           {!catalog && !catalogErr && <div className="muted" style={{ fontSize: 12 }}>Loading…</div>}
           {catalog && groups.length === 0 && <div className="muted" style={{ fontSize: 12 }}>No placeholder matches.</div>}

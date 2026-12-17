@@ -1,47 +1,62 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, Navigate, useLocation, useSearchParams } from 'react-router-dom';
-import { api } from '../api';
-import { fmtMoney } from '../components/contracts/bits.jsx';
-import PortalShell from './PortalShell.jsx';
-import { usePortalAuth, useBrand, usePortalTitle, errText, fmtDate, dayOrdinal, readHashToken, stripHash, isPayScope, unlockAction, welcomePacketFollowsPayment } from './portalAuth.jsx';
+import Icon from './icons.jsx';
+import { papi } from './portalApi.js';
+import PortalShell, { PortalLoadingScreen, PublicShell } from './PortalShell.jsx';
+import { PortalDataProvider } from './PortalData.jsx';
+import { errText, isPayScope, loginPathFor, readHashToken, stripHash, unlockAction, useBrand, usePortalAuth, usePortalTitle, welcomePacketFollowsPayment } from './portalAuth.jsx';
+import { cardBrand, dateLong, dayOrdinalOf, money, taxRate } from './format.js';
+import { AgreementLine, Card, KeepTogether, LoadingCard, Notice, PageHeader, Spinner } from './ui.jsx';
 
 const POLL_EVERY_MS = 2000;
 const POLL_FOR_MS = 30000;
 
-// /portal/pay?contract=<id> — the target of every "set up your payment"
-// email, and of the magic pay link /portal/pay?contract=<id>#t=<token>
-// (design §4.5). Checkout sessions are created fresh on each click (their
-// URLs expire), and the page never takes "?checkout=success" at its word:
-// only the server's view of the contract, which the Stripe webhook updates,
-// counts.
+// /portal/pay?contract=<id> — the target of every "set up your payment" email,
+// and of the pay link /portal/pay?contract=<id>#t=<token> (§4.5, §5.4).
+// Checkout sessions are made fresh on each click (their URLs expire), and the
+// page never takes "?checkout=success" at its word: only the server's view of
+// the contract, which the Stripe webhook updates, counts.
 //
-// This page is routed OUTSIDE PortalProtected (PortalApp) so the token can
-// be exchanged before any redirect to the login page:
-//   #t= present → POST /api/portal/auth/paylink { token } → session cookie →
-//   refresh /me → the pay page, with a note suggesting a password for later
-//   #t= present but refused (expired, replaced, tampered) → a friendly
-//   "this link has expired" card with the login / forgot links
-//   no token, no session → the login page, remembering this address
+// Routed outside the signed-in pages so the token can be exchanged first:
+//   #t= and no full session for this agreement → POST /auth/paylink → a pay
+//     session (this page only) → the pay page, with the way to a full account
+//   #t= refused → "this link has expired" (sign in, or get a new link), or
+//     link_not_needed → "this link is no longer needed" (sign in)
+//   no token, no session → the sign-in page, which comes back here
+//   a full session → the pay page inside the normal portal frame
+
 export default function PortalPay() {
   const { me, loading, loginWithPayLink } = usePortalAuth();
   const location = useLocation();
-  // Read once, before the effect below strips it from the address bar.
+  const [params] = useSearchParams();
+  const requested = params.get('contract') || '';
+  // Read once, before it is taken out of the address bar.
   const [token] = useState(() => readHashToken());
-  // exchanging | ok | failed | none
-  const [phase, setPhase] = useState(token ? 'exchanging' : 'none');
+  // waiting | exchanging | ok | failed | skipped | none
+  const [phase, setPhase] = useState(token ? 'waiting' : 'none');
   const [exchangeErr, setExchangeErr] = useState(null);
   const [linkedId, setLinkedId] = useState('');
-  // The one exchange per page load. StrictMode (dev) runs the effect, its
-  // cleanup and the effect again: the POST lives in this ref so it is sent
-  // once (the audit trail stays honest), and every run of the effect
-  // subscribes to the same promise, so the run that survives is the one that
-  // sees the answer; the page never waits on a discarded result.
+  // One exchange per page load. StrictMode (dev) runs effects twice: the POST
+  // lives in this ref so it is sent once, and every run listens to the same
+  // promise.
   const exchangeRef = useRef(null);
 
   useEffect(() => {
     stripHash();
-    if (!token) return undefined;
-    if (!exchangeRef.current) exchangeRef.current = loginWithPayLink(token);
+  }, []);
+
+  useEffect(() => {
+    if (!token || loading) return undefined;
+    // Already signed in with a password for this very agreement: keep that
+    // session (the exchange would replace it with a pay-only one).
+    if (!exchangeRef.current && me && !isPayScope(me) && requested && (me.contracts || []).some((c) => c.id === requested)) {
+      setPhase('skipped');
+      return undefined;
+    }
+    if (!exchangeRef.current) {
+      setPhase('exchanging');
+      exchangeRef.current = loginWithPayLink(token);
+    }
     let cancelled = false;
     exchangeRef.current
       .then((r) => {
@@ -50,303 +65,341 @@ export default function PortalPay() {
         if (m) setLinkedId(decodeURIComponent(m[1]));
         setPhase('ok');
       })
-      .catch((e) => {
+      .catch((err) => {
         if (cancelled) return;
-        setExchangeErr(e);
+        setExchangeErr(err);
         setPhase('failed');
       });
     return () => {
       cancelled = true;
     };
-  }, [token]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [token, loading]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (loading || phase === 'exchanging') {
-    // Branded from the first paint: the emailed link lands here.
+  if (loading || phase === 'waiting' || phase === 'exchanging') {
+    return <PortalLoadingScreen label={phase === 'exchanging' || phase === 'waiting' ? 'Opening your payment page' : 'Loading your account'} />;
+  }
+  if (phase === 'failed') {
     return (
-      <PortalShell plain>
-        <h1>Set up payment</h1>
-        <div className="card portal-banner" role="status">
-          <h3>{phase === 'exchanging' ? 'Opening your payment page…' : 'Loading…'}</h3>
-          <p className="muted">{phase === 'exchanging' ? 'Checking your payment link. This only takes a moment.' : 'One moment, please.'}</p>
-          <div className="portal-progress" aria-hidden="true">
-            <span />
-          </div>
-        </div>
-      </PortalShell>
+      <PublicShell aside={<HeaderSignIn />}>
+        <PayLinkProblem error={exchangeErr} contractId={requested} />
+      </PublicShell>
     );
   }
-  if (!me) {
-    if (phase === 'failed') {
-      return (
-        <PortalShell>
-          <PayLinkExpired error={exchangeErr} returnTo={location.pathname + location.search} />
-        </PortalShell>
-      );
-    }
-    return <Navigate to="/portal/login" replace state={{ from: location }} />;
+  if (!me) return <Navigate to={loginPathFor(location)} replace />;
+  const id = requested || linkedId;
+  if (isPayScope(me)) {
+    return (
+      <PublicShell aside={<HeaderSignIn />}>
+        <PayPage preferredId={id} />
+      </PublicShell>
+    );
   }
   return (
-    <PortalShell>
-      <PayPage viaPayLink={phase === 'ok'} preferredId={linkedId} />
-    </PortalShell>
+    <PortalDataProvider>
+      <PortalShell>
+        <PayPage preferredId={id} />
+      </PortalShell>
+    </PortalDataProvider>
   );
 }
 
-// 401 / 400 from the token exchange: the link is expired, replaced or
-// incomplete. Password login and "Forgot password" (which emails a fresh
-// link) are the ways forward.
-function PayLinkExpired({ error, returnTo }) {
-  const brand = useBrand();
-  usePortalTitle('Payment link expired');
-  const status = Number(error && error.status);
-  const serverText = status === 401 || status === 400 ? errText(error, '') : '';
+function HeaderSignIn() {
+  const { me } = usePortalAuth();
+  const unlock = unlockAction(me);
+  const to = me && me.hasPassword === false ? unlock.to : '/portal/login';
   return (
-    <>
-      <h1>Set up payment</h1>
-      <div className="card alert alert-warn portal-banner" role="alert">
-        <h3>This payment link has expired</h3>
-        <p className="muted">
-          {serverText ? `${serverText} ` : ''}
-          Payment links work for a limited time. Log in with your email and password to continue, or use <em>Forgot password</em> to get a new
-          link by email.
-        </p>
-        <div className="portal-actions">
-          <Link to="/portal/login" state={{ from: { pathname: '/portal/pay', search: returnTo.includes('?') ? returnTo.slice(returnTo.indexOf('?')) : '' } }} className="btn-link portal-cta">
-            Log in
-          </Link>
-          <Link to="/portal/forgot" className="btn-link">
-            Forgot password / get a new link
+    <Link to={to} className="pt-btn pt-btn-secondary pt-btn-sm">
+      <Icon name="user" size={16} />
+      <span>{me && me.hasPassword === false ? 'Create a password' : 'Sign in'}</span>
+    </Link>
+  );
+}
+
+// The exchange was refused: expired, replaced or incomplete (sign in, or get
+// a new link), or no longer needed because the payment is already set up.
+function PayLinkProblem({ error, contractId }) {
+  const brand = useBrand();
+  const notNeeded = error && error.message === 'link_not_needed';
+  usePortalTitle(notNeeded ? 'Payment link no longer needed' : 'Payment link expired');
+  const back = contractId ? `/portal/login?next=${encodeURIComponent(`/portal/pay?contract=${contractId}`)}` : '/portal/login';
+  if (notNeeded) {
+    return (
+      <Card className="pt-center-card">
+        <span className="pt-auth-badge" aria-hidden="true">
+          <Icon name="checkCircle" size={26} />
+        </span>
+        <h1 className="pt-h1">This payment link is no longer needed</h1>
+        {/* The server's message repeats the heading, so the page says what it means. */}
+        <p className="pt-lead">The agreement this link was for no longer needs a payment set up. Sign in to see your account and billing.</p>
+        <div className="pt-center-actions">
+          <Link to="/portal/login" className="pt-btn pt-btn-primary pt-btn-lg">
+            Sign in to your account
           </Link>
         </div>
-      </div>
-      <p className="muted portal-fine">
-        Questions? Contact {brand.companyName}
-        {brand.phone ? ` at ${brand.phone}` : ''}.
+      </Card>
+    );
+  }
+  const serverText = error && [400, 401].includes(Number(error.status)) ? errText(error, '') : '';
+  return (
+    <Card className="pt-center-card">
+      <span className="pt-auth-badge is-warn" aria-hidden="true">
+        <Icon name="clock" size={26} />
+      </span>
+      <h1 className="pt-h1">This payment link has expired</h1>
+      <p className="pt-lead">
+        {serverText ? `${serverText} ` : ''}
+        Payment links work for a limited time. Sign in with your email and password to continue, or ask for a new link.
       </p>
-    </>
+      <div className="pt-center-actions">
+        <Link to={back} className="pt-btn pt-btn-primary pt-btn-lg">
+          Sign in
+        </Link>
+        <Link to="/portal/forgot" className="pt-btn pt-btn-secondary pt-btn-lg">
+          Get a new link
+        </Link>
+      </div>
+      {brand.phone && (
+        <p className="pt-fine">
+          Questions? Call {brand.companyName} at <span className="pt-nowrap">{brand.phone}</span>.
+        </p>
+      )}
+    </Card>
   );
 }
 
-function PayPage({ viaPayLink, preferredId }) {
+// ---------------------------------------------------------------------------
+// The pay page itself
+// ---------------------------------------------------------------------------
+
+function PayPage({ preferredId }) {
   const { me, refresh } = usePortalAuth();
   const brand = useBrand();
   const [params] = useSearchParams();
   const contracts = (me && me.contracts) || [];
   const tz = me && me.timezone;
-  const requested = params.get('contract') || preferredId;
   const checkoutResult = params.get('checkout'); // success | cancel | null
   const sessionId = params.get('session_id') || '';
-  // A magic-link session (GET /me scope 'pay'): the password note shows on
-  // every visit, not only right after the exchange.
   const payScope = isPayScope(me);
-  const summary =
-    contracts.find((x) => x.id === requested) ||
-    contracts.find((x) => x.id === preferredId) ||
-    contracts.find((x) => x.status === 'awaiting_payment') ||
-    contracts[0] ||
-    null;
+  const unlock = unlockAction(me);
+  const summary = contracts.find((x) => x.id === preferredId) || contracts.find((x) => x.status === 'awaiting_payment') || contracts[0] || null;
   const id = summary ? summary.id : '';
-
   const [c, setC] = useState(null);
-  const [loadErr, setLoadErr] = useState('');
+  const [loadErr, setLoadErr] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-
   usePortalTitle('Set up payment');
 
   useEffect(() => {
     if (!id) return undefined;
     let cancelled = false;
     setC(null);
-    setLoadErr('');
-    api
-      .get(`/api/portal/contracts/${id}`)
+    setLoadErr(null);
+    papi
+      .get(`/api/portal/contracts/${encodeURIComponent(id)}`)
       .then((r) => !cancelled && setC(r))
-      .catch((ex) => !cancelled && setLoadErr(errText(ex)));
+      .catch((e) => !cancelled && setLoadErr(e));
     return () => {
       cancelled = true;
     };
   }, [id]);
 
+  const home = payScope ? unlock.to : `/portal?contract=${encodeURIComponent(id)}`;
+  const homeLabel = payScope ? unlock.label : 'Go to my account';
+
   if (!id) {
     return (
       <>
-        <h1>Set up payment</h1>
-        <div className="card">
-          <p className="muted" style={{ margin: 0 }}>
-            There's no monitoring agreement on this account yet. <Link to="/portal">Back to my account</Link>
-          </p>
-        </div>
+        <PageHeader title="Set up payment" />
+        <Card>
+          <p>There is no monitoring agreement on this account yet.</p>
+        </Card>
       </>
     );
   }
 
   if (checkoutResult === 'success') {
-    // packetFollows stays null until the contract payload is in, so the
-    // confirmation never promises an emailed packet that the setting turned off.
-    return <CheckoutConfirm id={id} sessionId={sessionId} tz={tz} contract={c} packetFollows={c ? welcomePacketFollowsPayment(c, me) : null} payScope={payScope} unlock={unlockAction(me)} onSettled={refresh} />;
+    return <CheckoutConfirm id={id} sessionId={sessionId} tz={tz} contract={c} packetFollows={c ? welcomePacketFollowsPayment(c, me) : null} home={home} homeLabel={homeLabel} payScope={payScope} onSettled={refresh} />;
   }
 
   async function startCheckout() {
     setErr('');
     setBusy(true);
     try {
-      const r = await api.post(`/api/portal/contracts/${id}/checkout`);
+      const r = await papi.post(`/api/portal/contracts/${encodeURIComponent(id)}/checkout`);
       if (r && r.url) {
-        // Leave busy on: the browser is navigating to Stripe.
+        // Busy stays on: the browser is leaving for Stripe.
         window.location.assign(r.url);
         return;
       }
       setErr('Payment could not be started. Please try again.');
-    } catch (ex) {
-      setErr(errText(ex));
+    } catch (e) {
+      setErr(e.message === 'not_configured' ? `Online payment is not available right now. Please call us${brand.phone ? ` at ${brand.phone}` : ''}.` : errText(e));
     }
     setBusy(false);
   }
 
-  const pricing = c && c.pricing;
-  const taxLabel = (c && c.taxLabel) || 'HST';
+  const p = c && c.pricing;
+  const tax = (p && p.taxLabel) || (c && c.taxLabel) || 'HST';
+  const today = dayOrdinalOf(new Date(), tz);
+  const lateMonth = Number.parseInt(today, 10) > 28;
+  const subtitle = c ? <AgreementLine c={c} /> : '';
 
   return (
     <>
-      <div className="portal-head">
-        <h1>Set up payment</h1>
-        <Link to={`/portal?contract=${id}`} className="portal-back">
-          Back to my account
-        </Link>
-      </div>
+      <PageHeader title="Set up your monthly payment" subtitle={subtitle} />
+      <div className="pt-stack pt-pay">
+        {payScope && (
+          <Notice
+            tone="info"
+            title="You opened this page from your payment link"
+            quiet
+            actions={
+              <Link to={unlock.to} className="pt-btn pt-btn-secondary pt-btn-sm">
+                {unlock.label}
+              </Link>
+            }
+          >
+            <p>This link only opens the payment page. {me && me.hasPassword ? 'Sign in with your password' : 'Create a password'} to see receipts, documents and your card later.</p>
+          </Notice>
+        )}
 
-      {(viaPayLink || payScope) && (
-        <div className="portal-note" role="note">
-          <div>
-            <strong>You're in through your payment link.</strong>
-            <div className="muted portal-fine" style={{ margin: 0 }}>
-              {unlockAction(me).verb} to come back later for receipts, your documents and your card details.
+        {checkoutResult === 'cancel' && (
+          <Notice tone="warn" title="Payment not completed" quiet>
+            <p>No charge was made. You can try again whenever you are ready.</p>
+          </Notice>
+        )}
+
+        {loadErr && (
+          <Notice
+            tone="danger"
+            title="We could not load your agreement"
+            actions={
+              <button type="button" className="pt-btn pt-btn-secondary" onClick={() => window.location.reload()}>
+                <Icon name="refresh" size={18} />
+                <span>Try again</span>
+              </button>
+            }
+          >
+            <p>{errText(loadErr)}</p>
+          </Notice>
+        )}
+        {!c && !loadErr && <LoadingCard lines={5} label="Loading your payment details" tall />}
+
+        {c && c.status !== 'awaiting_payment' && (
+          <Card>
+            <div className="pt-success is-neutral">
+              <span className="pt-success-icon" aria-hidden="true">
+                <Icon name={['active', 'past_due', 'unpaid'].includes(c.status) ? 'checkCircle' : 'info'} size={28} />
+              </span>
+              <div>
+                <h2 className="pt-success-title">{['active', 'past_due', 'unpaid'].includes(c.status) ? 'Your monthly payment is already set up' : 'There is no payment to set up'}</h2>
+                <p>{['active', 'past_due', 'unpaid'].includes(c.status) ? 'You can see your payments and update your card in your account.' : 'This agreement has no payment waiting.'}</p>
+              </div>
             </div>
-          </div>
-          <Link to={unlockAction(me).to} className="btn-link">
-            {unlockAction(me).label}
-          </Link>
-        </div>
-      )}
+            <div className="pt-form-actions">
+              <Link to={home} className="pt-btn pt-btn-primary">
+                {homeLabel}
+              </Link>
+            </div>
+          </Card>
+        )}
 
-      {checkoutResult === 'cancel' && (
-        <div className="card alert alert-warn portal-banner">
-          <h3>Payment not completed</h3>
-          <p className="muted">No charge was made. You can try again whenever you're ready.</p>
-        </div>
-      )}
+        {c && c.status === 'awaiting_payment' && c.needsAttention === 'package_missing' && (
+          <Notice tone="warn" title="We are confirming your plan" quiet>
+            <p>We need to confirm which plan you chose before payment can be set up. {brand.companyName} will contact you; there is nothing to do yet.</p>
+          </Notice>
+        )}
 
-      {loadErr && <div className="card alert alert-err">{loadErr}</div>}
-      {!c && !loadErr && <div className="muted portal-loading">Loading…</div>}
+        {c && c.status === 'awaiting_payment' && !c.needsAttention && (
+          <Card className="pt-pay-card" title={c.packageLabel || (p && p.label) || 'Home monitoring'} icon="shield" subtitle="Monthly monitoring by our 24/7 monitoring centre">
+            {p && (
+              <>
+                <dl className="pt-price">
+                  <div>
+                    <dt>Monitoring</dt>
+                    <dd>{money(p.unitCents)}</dd>
+                  </div>
+                  <div>
+                    <dt>
+                      {tax} ({taxRate(p.taxBps)})
+                    </dt>
+                    <dd>{money(p.taxCents)}</dd>
+                  </div>
+                  <div className="pt-price-total">
+                    <dt>First payment today</dt>
+                    <dd>{money(p.totalCents)}</dd>
+                  </div>
+                </dl>
+                <p className="pt-pay-then">
+                  <Icon name="calendar" size={18} />
+                  <span>
+                    Then {money(p.totalCents)} (including {tax}) every month on the {today}
+                    {lateMonth ? ', or the last day of shorter months' : ''}. You can update your card or cancel from your account.
+                  </span>
+                </p>
+              </>
+            )}
 
-      {c && c.status !== 'awaiting_payment' && (
-        <div className="card">
-          {['active', 'past_due', 'unpaid'].includes(c.status) ? (
-            <p style={{ margin: 0 }}>
-              Your monthly payment is already set up. <Link to={`/portal?contract=${id}`}>View your account</Link> to see payments or update your
-              card.
-            </p>
-          ) : (
-            <p className="muted" style={{ margin: 0 }}>
-              There's no payment to set up for this agreement right now. <Link to={`/portal?contract=${id}`}>Back to my account</Link>
-            </p>
-          )}
-        </div>
-      )}
-
-      {c && c.status === 'awaiting_payment' && c.needsAttention === 'package_missing' && (
-        <div className="card alert alert-warn portal-banner">
-          <h3>We're confirming your package</h3>
-          <p className="muted">
-            We need to confirm which monitoring package you chose before payment can be set up. {brand.companyName} will contact you shortly.
-          </p>
-        </div>
-      )}
-
-      {c && c.status === 'awaiting_payment' && !c.needsAttention && (
-        <section className="card portal-pay">
-          <div className="portal-pay-pkg">{c.packageLabel || 'Alarm monitoring'}</div>
-          <div className="muted portal-pay-prop">
-            {[c.property.address, c.property.lotNumber ? `Lot ${c.property.lotNumber}` : '', c.accountNumber ? `Account ${c.accountNumber}` : '']
-              .filter(Boolean)
-              .join(' · ')}
-          </div>
-
-          {pricing && (
-            <>
-              <dl className="portal-pay-lines">
-                <div>
-                  <dt>Monitoring</dt>
-                  <dd>{fmtMoney(pricing.unitCents)}</dd>
-                </div>
-                <div>
-                  <dt>
-                    {taxLabel} ({(pricing.taxBps || 1300) / 100}%)
-                  </dt>
-                  <dd>{fmtMoney(pricing.taxCents)}</dd>
-                </div>
-                <div className="portal-pay-total">
-                  <dt>First payment today</dt>
-                  <dd>{fmtMoney(pricing.totalCents)}</dd>
-                </div>
-              </dl>
-              <p className="portal-pay-then">
-                Then {fmtMoney(pricing.totalCents)} (including {taxLabel}) on the {dayOrdinal(new Date(), tz)} of each month. You can update your
-                card at any time from your account.
+            {c.actions && c.actions.checkout ? (
+              <button type="button" className="pt-btn pt-btn-primary pt-btn-lg pt-btn-block" onClick={startCheckout} disabled={busy}>
+                {busy ? <Spinner /> : <Icon name="lock" size={18} />}
+                <span>{busy ? 'Opening secure payment…' : 'Continue to secure payment'}</span>
+              </button>
+            ) : (
+              <>
+                <button type="button" className="pt-btn pt-btn-primary pt-btn-lg pt-btn-block" disabled aria-describedby="pt-pay-why">
+                  <Icon name="lock" size={18} />
+                  <span>Continue to secure payment</span>
+                </button>
+                <p className="pt-hint" id="pt-pay-why">
+                  Online payment is not available right now. We will contact you{brand.phone && <>, or you can call us at <span className="pt-nowrap">{brand.phone}</span></>}.
+                </p>
+              </>
+            )}
+            {err && (
+              <p className="pt-inline-error" role="alert">
+                <Icon name="alert" size={16} />
+                <span>
+                  <KeepTogether text={err} />
+                </span>
               </p>
-            </>
-          )}
-
-          {c.actions.checkout ? (
-            <button className="portal-wide portal-pay-btn" onClick={startCheckout} disabled={busy}>
-              {busy ? 'Opening secure payment…' : 'Continue to secure payment'}
-            </button>
-          ) : (
-            <p className="muted">Online payment setup isn't available right now. Please check back later.</p>
-          )}
-          {err && (
-            <div className="error" role="alert">
-              {err}
-            </div>
-          )}
-          <p className="muted portal-fine">
-            You'll enter your card on a secure page run by Stripe, our payment processor. {brand.companyName} never sees your full card number.
-          </p>
-        </section>
-      )}
+            )}
+            <p className="pt-secure-note">
+              <Icon name="lock" size={16} />
+              <span>You enter your card on a secure page run by Stripe, our payment processor. {brand.companyName} never sees your full card number.</span>
+            </p>
+          </Card>
+        )}
+      </div>
     </>
   );
 }
 
-// After Stripe redirects back: ask the server (checkout-status, which may
-// nudge a reconcile for a genuine session of this contract) until it says
-// the subscription is live, for up to 30 seconds. `packetFollows` says
-// whether the welcome packet is emailed on activation (the owner can switch
-// that off in Monitoring settings; then the company hands it over instead),
-// `payScope` that this is a magic-link session, which still needs a password
-// for receipts, documents and card settings.
-function CheckoutConfirm({ id, sessionId, tz, contract, packetFollows = true, payScope = false, unlock = null, onSettled }) {
+// After Stripe sends the homeowner back: ask the server (checkout-status,
+// which may nudge a reconcile for a genuine session of this contract) until
+// the monthly payment is live, for up to 30 seconds.
+function CheckoutConfirm({ id, sessionId, tz, contract, packetFollows = true, home, homeLabel, payScope, onSettled }) {
   const brand = useBrand();
+  const { me } = usePortalAuth();
   // polling | active | settled_other | timeout | error
   const [phase, setPhase] = useState('polling');
   const [status, setStatus] = useState(null);
   const settledRef = useRef(onSettled);
   settledRef.current = onSettled;
+  const headRef = useRef(null);
 
   useEffect(() => {
     let cancelled = false;
     let timer = null;
     const started = Date.now();
     const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
-
     async function tick() {
       let r = null;
       try {
-        r = await api.get(`/api/portal/contracts/${id}/checkout-status${qs}`);
-      } catch (ex) {
-        // 404 / 401 won't fix themselves; anything else is worth another try.
-        if (!cancelled && (ex.status === 404 || ex.status === 401)) {
+        r = await papi.get(`/api/portal/contracts/${encodeURIComponent(id)}/checkout-status${qs}`);
+      } catch (e) {
+        // 404 and 401 will not fix themselves; anything else is worth another try.
+        if (!cancelled && (e.status === 404 || e.status === 401)) {
           setPhase('error');
           return;
         }
@@ -356,12 +409,12 @@ function CheckoutConfirm({ id, sessionId, tz, contract, packetFollows = true, pa
         setStatus(r);
         if (r.active) {
           setPhase('active');
-          settledRef.current && settledRef.current();
+          if (settledRef.current) settledRef.current();
           return;
         }
         if (['past_due', 'unpaid', 'canceled'].includes(r.status)) {
           setPhase('settled_other');
-          settledRef.current && settledRef.current();
+          if (settledRef.current) settledRef.current();
           return;
         }
       }
@@ -371,7 +424,6 @@ function CheckoutConfirm({ id, sessionId, tz, contract, packetFollows = true, pa
       }
       timer = setTimeout(tick, POLL_EVERY_MS);
     }
-
     tick();
     return () => {
       cancelled = true;
@@ -379,73 +431,106 @@ function CheckoutConfirm({ id, sessionId, tz, contract, packetFollows = true, pa
     };
   }, [id, sessionId]);
 
-  const home = `/portal?contract=${id}`;
-  const total = contract && contract.pricing ? fmtMoney(contract.pricing.totalCents) : '';
+  useEffect(() => {
+    if (phase !== 'polling' && headRef.current) headRef.current.focus();
+  }, [phase]);
 
-  return (
-    <>
-      <h1>Set up payment</h1>
-      {phase === 'polling' && (
-        <div className="card portal-banner" role="status">
-          <h3>Confirming your payment…</h3>
-          <p className="muted">This usually takes a few seconds. Please keep this page open.</p>
-          <div className="portal-progress" aria-hidden="true">
+  const total = contract && contract.pricing ? money(contract.pricing.totalCents) : '';
+  const unlock = unlockAction(me);
+
+  let body;
+  if (phase === 'polling') {
+    body = (
+      <div className="pt-success is-neutral" role="status">
+        <span className="pt-success-icon" aria-hidden="true">
+          <Spinner size={26} />
+        </span>
+        <div>
+          <h2 className="pt-success-title">Confirming your payment…</h2>
+          <p>This usually takes a few seconds. Please keep this page open.</p>
+          <div className="pt-progress" aria-hidden="true">
             <span />
           </div>
         </div>
-      )}
-      {phase === 'active' && (
-        <div className="card alert alert-ok portal-banner" role="status">
-          <h3>Payment set up</h3>
-          <p className="muted">
-            Thank you. Your monitoring is active
-            {status && status.card ? ` and your card ending ${status.card.last4} is on file` : ''}.
-            {status && status.nextChargeAt ? ` Your next payment${total ? ` of ${total}` : ''} is on ${fmtDate(status.nextChargeAt, tz)}.` : ''}
-            {packetFollows === null ? ' A receipt is on its way by email.' : packetFollows ? ' A receipt is on its way by email, and your welcome packet follows.' : ` A receipt is on its way by email. ${brand.companyName} will provide your welcome packet.`}
+      </div>
+    );
+  } else if (phase === 'active') {
+    const card = status && status.card;
+    body = (
+      <div className="pt-success" role="status">
+        <span className="pt-success-icon" aria-hidden="true">
+          <Icon name="checkCircle" size={28} />
+        </span>
+        <div>
+          <h2 className="pt-success-title" tabIndex={-1} ref={headRef}>
+            Your monthly payment is set up
+          </h2>
+          <p>
+            Thank you. {card ? `Your ${cardBrand(card.brand)} ending ${card.last4} is on file. ` : ''}
+            {status && status.nextChargeAt ? `Your next payment${total ? ` of ${total}` : ''} is on ${dateLong(status.nextChargeAt, tz)}. ` : ''}
           </p>
-          {payScope && <p className="muted">{(unlock || unlockAction(null)).verb} to come back for receipts, your documents and your card settings.</p>}
-          <div className="portal-actions">
-            <Link to={home} className="btn-link portal-cta">
-              Go to my account
+          <p>{packetFollows === false ? `A receipt is on its way by email. ${brand.companyName} will give you your welcome packet.` : packetFollows ? 'A receipt is on its way by email, and your welcome packet follows.' : 'A receipt is on its way by email.'}</p>
+          {payScope && <p>{unlock.to === '/portal/login' ? 'Sign in with your password' : 'Create a password'} to come back for receipts, documents and your card.</p>}
+        </div>
+      </div>
+    );
+  } else if (phase === 'settled_other') {
+    body = (
+      <div className="pt-success is-warn" role="status">
+        <span className="pt-success-icon" aria-hidden="true">
+          <Icon name="warning" size={28} />
+        </span>
+        <div>
+          <h2 className="pt-success-title" tabIndex={-1} ref={headRef}>
+            Your payment needs attention
+          </h2>
+          <p>Your card was saved, but the first payment did not go through. Please check your account.</p>
+        </div>
+      </div>
+    );
+  } else if (phase === 'timeout') {
+    body = (
+      <div className="pt-success is-neutral" role="status">
+        <span className="pt-success-icon" aria-hidden="true">
+          <Icon name="clock" size={28} />
+        </span>
+        <div>
+          <h2 className="pt-success-title" tabIndex={-1} ref={headRef}>
+            Confirmation is on its way
+          </h2>
+          <p>Our payment processor has not confirmed it yet. There is no need to pay again: we will email you as soon as it is confirmed, and your account will update.</p>
+        </div>
+      </div>
+    );
+  } else {
+    body = (
+      <div className="pt-success is-danger" role="alert">
+        <span className="pt-success-icon" aria-hidden="true">
+          <Icon name="alert" size={28} />
+        </span>
+        <div>
+          <h2 className="pt-success-title" tabIndex={-1} ref={headRef}>
+            We could not check your payment
+          </h2>
+          <p>Please sign in again and open your account to see its status. Do not pay a second time.</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <PageHeader title="Set up your monthly payment" />
+      <Card>
+        {body}
+        {phase !== 'polling' && (
+          <div className="pt-form-actions">
+            <Link to={phase === 'error' ? '/portal/login' : home} className="pt-btn pt-btn-primary">
+              {phase === 'error' ? 'Sign in' : homeLabel}
             </Link>
-            {payScope && (
-              <Link to={(unlock || unlockAction(null)).to} className="btn-link">
-                {(unlock || unlockAction(null)).label}
-              </Link>
-            )}
           </div>
-        </div>
-      )}
-      {phase === 'settled_other' && (
-        <div className="card alert alert-warn portal-banner" role="status">
-          <h3>Your payment needs attention</h3>
-          <p className="muted">Your card was saved, but the first payment didn't go through. Please check your account.</p>
-          <Link to={home} className="btn-link portal-cta">
-            Go to my account
-          </Link>
-        </div>
-      )}
-      {phase === 'timeout' && (
-        <div className="card alert portal-banner" role="status">
-          <h3>Confirmation is on its way</h3>
-          <p className="muted">
-            We haven't received confirmation from our payment processor yet. There's no need to pay again: we'll email you as soon as it's
-            confirmed, and your account will update.
-          </p>
-          <Link to={home} className="btn-link portal-cta">
-            Go to my account
-          </Link>
-        </div>
-      )}
-      {phase === 'error' && (
-        <div className="card alert alert-err portal-banner" role="alert">
-          <h3>We couldn't check your payment</h3>
-          <p className="muted">Please log in again and open your account to see its status. Don't pay a second time.</p>
-          <Link to="/portal" className="btn-link portal-cta">
-            Go to my account
-          </Link>
-        </div>
-      )}
+        )}
+      </Card>
     </>
   );
 }

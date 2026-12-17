@@ -1,0 +1,241 @@
+/*
+ * The signing pages (/portal/sign, /portal/sign/done) inside the public shell
+ * (narrow column). Builds on portal.css and portal-pages.css; every class
+ * here starts with pt-sign-. Mobile first: one column, full-width actions.
+ */
+
+.pt-sign {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  min-width: 0;
+}
+.pt-sign-head > * + * {
+  margin-top: 8px !important;
+}
+.pt-sign-head .pt-eyebrow {
+  margin-bottom: 0 !important;
+  color: var(--pt-brand-text);
+  font-weight: 600;
+}
+.pt-sign > .pt-sign-call {
+  text-align: center;
+}
+
+/* "You are signing as Pat Example." */
+.pt-sign-who {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--pt-border);
+  border-radius: var(--pt-radius);
+  background: var(--pt-surface);
+  color: var(--pt-text-2);
+}
+.pt-sign-who-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  background: var(--pt-brand-softer);
+  box-shadow: inset 0 0 0 1px var(--pt-brand-soft);
+  color: var(--pt-brand-text);
+}
+.pt-sign-who p {
+  padding-top: 6px;
+}
+.pt-sign-who strong {
+  color: var(--pt-text);
+}
+
+/* Plans with price + tax = total (the server's figures) */
+.pt-sign-plans {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pt-sign-plan {
+  padding: 16px;
+  border: 1px solid var(--pt-border);
+  border-radius: var(--pt-radius);
+  background: var(--pt-surface-2);
+}
+.pt-sign-plan-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 16px;
+}
+.pt-sign-plan-name {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+  color: var(--pt-text);
+}
+.pt-sign-plan-total {
+  color: var(--pt-text-2);
+  white-space: nowrap;
+}
+.pt-sign-plan-total strong {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--pt-text);
+  font-variant-numeric: tabular-nums;
+}
+.pt-sign-plan-desc {
+  margin-top: 4px !important;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--pt-muted);
+}
+.pt-sign-plan .pt-price {
+  margin-top: 8px;
+}
+.pt-sign-plan .pt-price > div {
+  padding: 4px 0;
+}
+.pt-sign-plan .pt-price .pt-price-total {
+  margin-top: 4px;
+  padding-top: 8px;
+}
+.pt-sign-plan .pt-price .pt-price-total dt,
+.pt-sign-plan .pt-price .pt-price-total dd {
+  font-size: 15px;
+}
+
+.pt-sign-doc {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+/* Review and sign, Something is wrong, Decline */
+.pt-sign-action {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+.pt-card.pt-sign-action > * + * {
+  margin-top: 0;
+}
+.pt-sign-go {
+  min-width: 240px;
+  margin-top: 4px;
+}
+.pt-sign-more {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--pt-border);
+}
+/* Ghost buttons: the icons line up with the card's text, on one line or
+   wrapped onto two. */
+.pt-sign-more .pt-btn {
+  margin-left: -8px;
+  margin-right: 8px;
+}
+.pt-sign-decline {
+  color: var(--pt-danger) !important;
+}
+.pt-sign-decline:hover {
+  background: var(--pt-danger-bg) !important;
+  color: var(--pt-danger) !important;
+}
+.pt-sign-reason {
+  min-height: 96px;
+}
+/* An empty live region takes no room; its message brings its own margin. */
+.pt-sign .pt-card > .pt-live {
+  margin-top: 0;
+}
+.pt-sign .pt-sign-action > .pt-live {
+  margin-top: -12px;
+}
+
+/* Result cards */
+.pt-auth-badge.is-ok {
+  background: var(--pt-ok-bg);
+  color: var(--pt-ok);
+  box-shadow: inset 0 0 0 1px var(--pt-ok-line);
+}
+.pt-sign-center .pt-lead {
+  max-width: 52ch;
+}
+.pt-sign-center .pt-muted {
+  max-width: 52ch;
+}
+.pt-sign-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  max-width: 520px;
+  margin: 8px 0 0;
+  padding: 16px;
+  list-style: none;
+  text-align: left;
+  border: 1px solid var(--pt-border);
+  border-radius: var(--pt-radius);
+  background: var(--pt-surface-2);
+}
+.pt-sign-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.pt-sign-step-mark {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  background: var(--pt-surface);
+  box-shadow: inset 0 0 0 1px var(--pt-border);
+  color: var(--pt-brand-text);
+}
+.pt-sign-step-body {
+  min-width: 0;
+}
+.pt-sign-step-title {
+  font-weight: 600;
+  color: var(--pt-text);
+  line-height: 22px;
+}
+.pt-sign-step-text {
+  margin-top: 2px !important;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--pt-text-2);
+}
+
+@media (max-width: 640px) {
+  .pt-sign {
+    gap: 16px;
+  }
+  .pt-sign-go {
+    width: 100%;
+    min-width: 0;
+  }
+  .pt-sign-steps {
+    padding: 12px;
+  }
+}
+
+@media (max-width: 480px) {
+  .pt-sign-call-text {
+    display: none;
+  }
+}

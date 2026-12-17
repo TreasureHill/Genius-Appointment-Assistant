@@ -192,7 +192,9 @@ const ACTION_GUARDS = Object.freeze({
   // restart draft carries the previous agreement's customer id (§3.6) but has
   // no billing yet, so it gets neither the portal nor the sync.
   billing_portal: (c) => Boolean(c && c.billing && c.billing.customerId) && [...SIGNED_LIVE, 'canceled'].includes(st(c)),
-  send_reminder: (c) => ['active', 'past_due'].includes(st(c)),
+  // "Your next payment" now. Not once the service ends at the end of the
+  // paid period: no payment is coming (the reminder worker skips those too).
+  send_reminder: (c) => ['active', 'past_due'].includes(st(c)) && !(c.billing && c.billing.cancelAtPeriodEnd),
   // The Cancel dialog (§3.1): sent → the envelope is voided; awaiting_payment
   // too (a signed contract whose homeowner never sets up payment must be
   // closable); a cancelled contract only while a cancel is left to finish
@@ -229,6 +231,9 @@ function assertCan(action, contract) {
   }
   if (action === 'monitoring_live' && contract && contract.monitoringStartedAt) {
     throw contractError('invalid_state', 'Monitoring is already marked live for this agreement');
+  }
+  if (action === 'send_reminder' && contract && contract.billing && contract.billing.cancelAtPeriodEnd && ['active', 'past_due'].includes(st(contract))) {
+    throw contractError('invalid_state', 'No payment is coming: the service ends at the end of the paid period');
   }
   if (action === 'regenerate' && contract && ['declined', 'voided', 'canceled'].includes(st(contract))) {
     if (contract.isCurrent === false) throw contractError('invalid_state', 'This contract has already been replaced');

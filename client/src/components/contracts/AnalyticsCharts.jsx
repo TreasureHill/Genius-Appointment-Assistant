@@ -451,21 +451,25 @@ export function PackageMixBars({ packageMix = [] }) {
   const max = Math.max(1, ...rows.map((r) => r.count || 0));
   if (!rows.length || !total) return <div className="ct-chart-empty">No billing accounts yet.</div>;
   return (
-    <div role="list" aria-label="Package mix">
+    <div role="list" aria-label="Package mix" className="rv-mix">
       {rows.map((r, i) => {
         const pct = total ? Math.round((100 * (r.count || 0)) / total) : 0;
         const color = MIX_COLORS[i % MIX_COLORS.length];
+        // Label and numbers on one line, the bar under them, so a long plan
+        // name stays readable on a phone instead of being cut off.
         return (
-          <div key={r.key || r.label || i} className="ct-bar-row" role="listitem">
-            <div className="ct-ellipsis" title={r.label || r.key} style={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
-              <span className="ct-swatch" style={{ background: color }} aria-hidden="true" />
-              <span className="ct-ellipsis">{r.label || r.key || '—'}</span>
+          <div key={r.key || r.label || i} className="rv-mix-row" role="listitem">
+            <div className="rv-mix-head">
+              <span className="rv-mix-label">
+                <span className="ct-swatch" style={{ background: color }} aria-hidden="true" />
+                {r.label || r.key || '—'}
+              </span>
+              <span className="rv-mix-hint">
+                {r.count || 0} · {pct}% · {fmtMoney(r.mrrCents || 0)}/mo
+              </span>
             </div>
             <div className="rv-bar" aria-hidden="true">
               <span style={{ width: `${(100 * (r.count || 0)) / max}%`, background: color }} />
-            </div>
-            <div className="muted nowrap" style={{ fontSize: 12 }}>
-              {r.count || 0} · {pct}% · {fmtMoney(r.mrrCents || 0)}/mo
             </div>
           </div>
         );

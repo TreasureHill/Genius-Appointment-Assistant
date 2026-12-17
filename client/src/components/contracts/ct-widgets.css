@@ -1,0 +1,486 @@
+/* Shared staff widgets (v3): status chips, small tags, icon buttons, the
+   DocuSign quick check (RefreshButton) and the plan offer editor
+   (OfferBuilder). Spacing follows the 8-px scale (4 for hairline gaps). */
+
+/* ---- Status chips ------------------------------------------------------ */
+.ct-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px 2px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.ct-chip svg {
+  flex: none;
+}
+.ct-chip.is-ok {
+  background: var(--ok-soft);
+  color: #065f46;
+  border-color: #a7f3d0;
+}
+.ct-chip.is-err {
+  background: var(--danger-soft);
+  color: #991b1b;
+  border-color: #fecaca;
+}
+.ct-chip.is-warn {
+  background: var(--warn-soft);
+  color: #854d0e;
+  border-color: #fde68a;
+}
+.ct-chip.is-info {
+  background: var(--info-soft);
+  color: #1e3a8a;
+  border-color: #bfdbfe;
+}
+.ct-chip.is-neutral {
+  background: #f1f5f9;
+  color: #334155;
+  border-color: #e2e8f0;
+}
+.ct-chip.is-muted {
+  background: #f8fafc;
+  color: #475569;
+  border-color: #e2e8f0;
+}
+
+/* A small word next to a name ("Custom", "Client price"). */
+.ct-tag {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  vertical-align: 1px;
+}
+.ct-tag.is-info {
+  background: var(--info-soft);
+  color: #1e3a8a;
+}
+
+/* ---- Icon and link buttons --------------------------------------------- */
+button.ct-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  background: #fff;
+  color: var(--text-soft);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  flex: none;
+}
+button.ct-icon-btn:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--text);
+  border-color: var(--muted-light);
+}
+button.ct-link-btn {
+  padding: 4px 8px;
+  background: none;
+  border: 1px solid transparent;
+  box-shadow: none;
+  color: var(--primary-dark);
+  font-weight: 600;
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+button.ct-link-btn:hover:not(:disabled) {
+  background: var(--primary-softer);
+}
+/* .danger also styles filled buttons (styles.css): stay a text link here. */
+button.ct-link-btn.danger {
+  background: none;
+  border-color: transparent;
+  color: #b91c1c;
+}
+button.ct-link-btn.danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+}
+
+/* ---- RefreshButton ------------------------------------------------------ */
+.ct-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  vertical-align: middle;
+}
+.ct-refresh .ct-refresh-btn {
+  gap: 6px;
+  display: inline-flex;
+  align-items: center;
+}
+.ct-refresh .ct-refresh-btn[data-busy="true"] .ct-refresh-icon {
+  animation: ct-spin 0.9s linear infinite;
+}
+.ct-refresh .ct-refresh-btn:disabled[data-busy="true"] {
+  opacity: 0.8;
+  cursor: progress;
+}
+.ct-refresh-status {
+  font-size: 12px;
+  white-space: nowrap;
+}
+@keyframes ct-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ct-refresh .ct-refresh-btn[data-busy="true"] .ct-refresh-icon {
+    animation: none;
+    opacity: 0.5;
+  }
+}
+
+/* The floating bubble (tooltip or result). Fixed to the page so table cells
+   and scroll boxes never clip it; it takes no room where it is anchored. */
+.ct-bubble {
+  position: fixed;
+  z-index: 60;
+  display: block;
+  pointer-events: none;
+  text-align: right;
+}
+.ct-bubble-inner {
+  display: inline-block;
+  max-width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: #1e293b;
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  text-align: left;
+  box-shadow: var(--shadow-md);
+  white-space: normal;
+}
+.ct-bubble.is-info .ct-bubble-inner {
+  background: #fff;
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+}
+.ct-bubble.is-ok .ct-bubble-inner {
+  background: #ecfdf5;
+  color: #064e3b;
+  border: 1px solid #a7f3d0;
+}
+.ct-bubble.is-warn .ct-bubble-inner {
+  background: #fffbeb;
+  color: #78350f;
+  border: 1px solid #fde68a;
+}
+.ct-bubble.is-err .ct-bubble-inner {
+  background: #fef2f2;
+  color: #7f1d1d;
+  border: 1px solid #fecaca;
+}
+
+/* ---- OfferBuilder ------------------------------------------------------- */
+.ct-offer {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.ct-offer-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.main .ct-offer-title,
+.ct-offer-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  text-transform: none;
+  letter-spacing: 0;
+}
+.ct-offer-count {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.ct-offer-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ct-offer-row {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: #fff;
+  padding: 12px 16px;
+}
+.ct-offer-row.is-custom {
+  background: var(--panel-subtle);
+}
+.ct-offer-row.has-error {
+  border-color: #fca5a5;
+}
+.ct-offer-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  min-height: 32px;
+}
+/* On narrow rows the tools move under the name instead of squeezing it. */
+.ct-offer-row-head > .ct-offer-name,
+.ct-offer-row-head > .ct-offer-check {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+.ct-offer .ct-offer-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  min-width: 0;
+}
+.ct-offer .ct-offer-check input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex: none;
+}
+.ct-offer .ct-offer-check.is-disabled {
+  cursor: not-allowed;
+  color: var(--muted);
+}
+.ct-offer-name {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ct-offer-name:focus {
+  outline: none;
+}
+.ct-offer-pos {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--primary-soft);
+  color: var(--primary-dark);
+  font-size: 11px;
+  font-weight: 700;
+}
+.ct-offer-check .ct-offer-pos {
+  margin-right: 0;
+}
+.ct-offer-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-left: auto;
+}
+.ct-offer-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px 16px;
+  margin-top: 8px;
+  align-items: start;
+}
+.ct-offer-field.is-name,
+.ct-offer-field.is-desc {
+  grid-column: span 1;
+}
+.ct-offer-field label {
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+.ct-offer-field input {
+  padding: 8px 10px;
+}
+.ct-money-input {
+  position: relative;
+  display: flex;
+  align-items: center;
+  max-width: 180px;
+}
+.ct-money-input > span {
+  position: absolute;
+  left: 10px;
+  color: var(--muted);
+  font-size: 14px;
+  pointer-events: none;
+}
+.ct-money-input input {
+  padding-left: 22px;
+  font-variant-numeric: tabular-nums;
+}
+.ct-offer-help {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.ct-offer-total {
+  align-self: end;
+  padding-bottom: 8px;
+  font-size: 13px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.ct-offer-total-line {
+  font-weight: 600;
+}
+.ct-offer-desc {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+}
+.ct-offer-error {
+  margin-top: 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #b91c1c;
+}
+.ct-offer-error::before {
+  content: "! ";
+  font-weight: 700;
+}
+.ct-offer-empty {
+  margin: 0;
+  padding: 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-soft);
+  font-size: 13px;
+  text-align: center;
+}
+.ct-offer-more-title {
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+.ct-offer-more ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ct-offer-more li {
+  padding: 8px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+.ct-offer-more .ct-offer-check {
+  font-weight: 500;
+  flex-wrap: wrap;
+  width: 100%;
+}
+.ct-offer-more .ct-offer-name {
+  font-weight: 500;
+}
+.ct-offer-price {
+  margin-left: auto;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ct-offer-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.ct-offer-sentence {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-softer);
+  border: 1px solid #e0e7ff;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+}
+.ct-offer-sentence.is-empty {
+  background: var(--warn-soft);
+  border-color: #fde68a;
+  color: #78350f;
+}
+.ct-offer.is-compact {
+  gap: 12px;
+}
+.ct-offer.is-compact .ct-offer-row {
+  padding: 8px 12px;
+}
+
+.ct-offer-summary ul {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+}
+.ct-offer-summary li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.ct-offer-summary li:last-child {
+  border-bottom: none;
+}
+.ct-offer-summary-name {
+  font-weight: 600;
+}
+.ct-offer-summary-price {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-soft);
+}
+
+@media (max-width: 560px) {
+  .ct-offer-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ct-offer-row {
+    padding: 12px;
+  }
+  .ct-offer-total {
+    padding-bottom: 0;
+  }
+  .ct-money-input {
+    max-width: none;
+  }
+}

@@ -7,6 +7,7 @@ import ContractSendModal from './ContractSendModal.jsx';
 import { useDialogFocus } from './dialog.jsx';
 import { errText, fmtDay } from './fmt.js';
 import './ct-admin.css';
+import './ct-monitoring.css';
 
 // "New contract" from the Contracts page: pick a lot, then the same dialog as
 // the lot page's "Prepare agreement".
@@ -233,7 +234,7 @@ export default function NewContractModal({ onClose, onCreated }) {
                 : LOT_STATUS_LABEL[l.status] || '';
             const projectName = (l.project && (l.project.marketingName || l.project.name)) || '';
             const summary = (
-              <div style={{ flex: 1, minWidth: 0 }}>
+              <div className="ct-lot-pick-sum">
                 <strong>Lot {l.lotNumber}</strong>
                 {projectName ? <span className="muted"> · {projectName}</span> : null}
                 {l.address ? <span className="muted"> · {l.address}</span> : null}
@@ -247,10 +248,12 @@ export default function NewContractModal({ onClose, onCreated }) {
             // where Mark closed is, instead of a row that cannot be picked.
             if (needsClosing && !has) {
               return (
-                <Link key={l._id} to={`/lots/${l._id}`} className="ct-lot-pick-close" title="Open the lot page to mark it closed">
+                <Link key={l._id} to={`/lots/${l._id}`} className="ct-lot-pick-close ct-lot-pick-row" title="Open the lot page to mark it closed">
                   {summary}
-                  <span className="badge pending">not closed</span>
-                  <span className="ct-lot-pick-go">Open lot to close it →</span>
+                  <span className="ct-lot-pick-meta">
+                    <span className="badge pending">not closed</span>
+                    <span className="ct-lot-pick-go">Open lot to close it →</span>
+                  </span>
                 </Link>
               );
             }
@@ -258,22 +261,25 @@ export default function NewContractModal({ onClose, onCreated }) {
               <button
                 key={l._id}
                 type="button"
+                className="ct-lot-pick-row"
                 disabled={has || needsClosing || !!opening}
                 onClick={() => pick(l)}
                 title={has ? 'This lot already has a contract' : needsClosing ? 'Mark the lot closed first (Alarm Monitoring settings require it)' : 'Prepare its agreement'}
               >
                 {summary}
-                {l.closing && l.closing.closed ? <span className="badge closed">Closed</span> : needsClosing ? <span className="badge pending">not closed</span> : null}
-                {has ? (
-                  <>
-                    <span className="muted" style={{ fontSize: 12 }}>
-                      {l.contract.number}
-                    </span>
-                    <ContractStatusBadge status={l.contract.status} />
-                  </>
-                ) : opening === l._id ? (
-                  <span className="muted">Opening…</span>
-                ) : null}
+                <span className="ct-lot-pick-meta">
+                  {l.closing && l.closing.closed ? <span className="badge closed">Closed</span> : needsClosing ? <span className="badge pending">not closed</span> : null}
+                  {has ? (
+                    <>
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        {l.contract.number}
+                      </span>
+                      <ContractStatusBadge status={l.contract.status} />
+                    </>
+                  ) : opening === l._id ? (
+                    <span className="muted">Opening…</span>
+                  ) : null}
+                </span>
               </button>
             );
           })}

@@ -1,0 +1,753 @@
+/*
+ * The Setup page (/portal/setup): the guided steps, the contacts and codes
+ * forms, the masked view after submitting and the code reveal. Builds on the
+ * tokens and components of portal.css (pt- classes, 8 px spacing scale).
+ * Every class here starts with pt-setup-, pt-wiz-, pt-contact-, pt-pin-,
+ * pt-code(s)-, pt-review- or pt-secret.
+ */
+
+/* ---------------------------------------------------------------------------
+   Code inputs: masked text (no password-manager prompts), Show / Hide
+   ------------------------------------------------------------------------ */
+
+.pt-secret-masked {
+  -webkit-text-security: disc;
+}
+.pt-secret-pin {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.2em;
+}
+.pt-secret.is-pin {
+  max-width: 280px;
+}
+
+/* ---------------------------------------------------------------------------
+   Forms shared by the steps and the "Change" panels
+   ------------------------------------------------------------------------ */
+
+.pt-setup-form {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  min-width: 0;
+}
+.pt-setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  padding-top: 24px;
+  border-top: 1px solid var(--pt-border);
+}
+.pt-setup-inline-actions,
+.pt-setup-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pt-setup-consent {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pt-setup-consent.has-error .pt-check {
+  border-color: var(--pt-danger);
+  background: var(--pt-danger-bg);
+}
+.pt-setup-addrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.pt-setup-remove {
+  color: var(--pt-danger) !important;
+}
+.pt-setup-remove:hover {
+  background: var(--pt-danger-bg) !important;
+  color: var(--pt-danger) !important;
+}
+.pt-setup-tool:disabled {
+  opacity: 0.4;
+}
+.pt-setup-undo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 8px 8px 8px 16px;
+  border: 1px solid var(--pt-border);
+  border-radius: var(--pt-radius-sm);
+  background: var(--pt-neutral-bg);
+  color: var(--pt-text-2);
+  font-size: 14px;
+}
+.pt-setup-private,
+.pt-setup-sheet,
+.pt-setup-hidden-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.pt-setup-private svg,
+.pt-setup-sheet svg,
+.pt-setup-hidden-note svg {
+  margin-top: 2px;
+  color: var(--pt-muted);
+}
+.pt-setup-sheet {
+  font-size: 14px;
+  color: var(--pt-text-2);
+}
+.pt-setup-never {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 16px;
+  border: 1px solid var(--pt-warn-line);
+  border-radius: var(--pt-radius-sm);
+  background: var(--pt-warn-bg);
+  color: var(--pt-warn);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.pt-setup-never svg {
+  margin-top: 2px;
+}
+.pt-setup-notes {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--pt-text-2);
+}
+.pt-setup-current {
+  max-width: 440px;
+}
+
+/* The 10-minute window after the password ("Shown for 9:41 · Hide now"). */
+.pt-setup-window {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--pt-brand-soft);
+  border-radius: var(--pt-radius-sm);
+  background: var(--pt-brand-softer);
+  color: var(--pt-text-2);
+  font-size: 14px;
+  line-height: 20px;
+}
+.pt-setup-window > svg {
+  color: var(--pt-brand-text);
+}
+.pt-setup-window > span {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Lists that sit in a card keep the card's spacing between its children
+   (a zero-specificity reset loses to .pt-card > * + *). */
+:where(.pt-setup-contact-list, .pt-code-flags, .pt-codes-values) {
+  margin: 0;
+}
+
+/* ---------------------------------------------------------------------------
+   Contacts: the form rows
+   ------------------------------------------------------------------------ */
+
+.pt-contact-rows,
+.pt-pin-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pt-contact-row,
+.pt-pin-row {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--pt-border);
+  border-radius: var(--pt-radius);
+  background: var(--pt-surface);
+}
+.pt-contact-row > * + * {
+  margin-top: 16px;
+}
+.pt-contact-row-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.pt-contact-num {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--pt-brand-softer);
+  box-shadow: inset 0 0 0 1px var(--pt-brand-soft);
+  color: var(--pt-brand-text);
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.pt-contact-row-title {
+  flex: 1;
+  min-width: 0;
+}
+.pt-contact-row-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  line-height: 22px;
+}
+.pt-contact-row-order {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--pt-muted);
+}
+.pt-contact-row-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.pt-contact-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.pt-setup-key {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+  cursor: pointer;
+}
+.pt-setup-key input {
+  width: 18px !important;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  flex-shrink: 0;
+  accent-color: var(--pt-brand);
+  box-shadow: none !important;
+}
+.pt-setup-key > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+  color: var(--pt-text);
+}
+.pt-setup-key svg {
+  color: var(--pt-muted);
+}
+
+/* ---------------------------------------------------------------------------
+   Codes: the form groups
+   ------------------------------------------------------------------------ */
+
+.pt-setup-group {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.pt-setup-group > * + * {
+  margin-top: 16px;
+}
+.pt-setup-group + .pt-setup-group,
+.pt-setup-form > .pt-notice + .pt-setup-current,
+.pt-setup-group + .pt-setup-current {
+  padding-top: 24px;
+  border-top: 1px solid var(--pt-border);
+}
+/* Floated, so the legend sits inside the group like a heading. A plain
+   legend sits on the group's top border and splits the line between groups. */
+.pt-setup-group-title {
+  float: left;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+  color: var(--pt-text);
+}
+.pt-setup-group-title svg {
+  color: var(--pt-brand-text);
+}
+.pt-setup-group > .pt-setup-group-title + * {
+  clear: both;
+  margin-top: 0;
+}
+.pt-setup-group > .pt-setup-group-lead + .pt-hint {
+  margin-top: 4px;
+}
+.pt-setup-suggest {
+  margin-right: -8px;
+}
+.pt-pin-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+.pt-pin-row-title {
+  font-weight: 600;
+}
+.pt-pin-row-head .pt-setup-remove {
+  margin-left: auto;
+}
+.pt-pin-row-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 280px);
+  gap: 16px;
+  margin-top: 12px;
+}
+.pt-pin-row-fields .pt-secret.is-pin {
+  max-width: none;
+}
+/* The duress PIN's Suggest button stays next to its narrow box. */
+.pt-setup-duress > .pt-label-row {
+  max-width: 280px;
+}
+/* "Name" and "PIN" (with its Suggest button) start their boxes on one line. */
+.pt-pin-row-fields > .pt-field > .pt-label,
+.pt-pin-row-fields > .pt-field > .pt-label-row {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+}
+
+/* ---------------------------------------------------------------------------
+   The masked view: contacts list, code flags, the code reveal
+   ------------------------------------------------------------------------ */
+
+.pt-setup-contact-list {
+  padding: 0;
+  list-style: none;
+}
+.pt-contact-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--pt-border);
+}
+.pt-contact-item:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.pt-contact-item:last-child {
+  padding-bottom: 0;
+}
+.pt-contact-main {
+  flex: 1;
+  min-width: 0;
+}
+.pt-contact-name {
+  font-weight: 600;
+  line-height: 22px;
+  overflow-wrap: anywhere;
+}
+.pt-contact-rel {
+  font-weight: 400;
+  color: var(--pt-muted);
+}
+.pt-contact-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 4px !important;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--pt-text-2);
+}
+.pt-contact-detail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.pt-contact-detail svg {
+  color: var(--pt-muted);
+}
+.pt-contact-email {
+  overflow-wrap: anywhere;
+}
+.pt-contact-key {
+  margin-top: 1px;
+}
+
+.pt-code-flags {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+}
+.pt-code-flag {
+  min-width: 0;
+}
+.pt-code-flag dt {
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--pt-muted);
+}
+.pt-code-flag dd {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 2px 0 0;
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--pt-text);
+  overflow-wrap: anywhere;
+}
+.pt-code-flag dd svg {
+  margin-top: 3px;
+}
+.pt-code-flag dd.is-set svg {
+  color: var(--pt-ok);
+}
+.pt-code-flag dd.is-unset {
+  color: var(--pt-muted);
+  font-weight: 500;
+}
+
+.pt-codes-reveal {
+  padding: 16px;
+  border: 1px solid var(--pt-border-strong);
+  border-radius: var(--pt-radius);
+  background: var(--pt-surface-2);
+}
+.pt-codes-values {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+}
+.pt-codes-values dt {
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--pt-muted);
+}
+.pt-codes-values dd {
+  margin: 2px 0 0;
+}
+.pt-code-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 18px;
+  line-height: 26px;
+  font-weight: 600;
+  color: var(--pt-text);
+  overflow-wrap: anywhere;
+}
+.pt-code-pin {
+  letter-spacing: 0.2em;
+}
+.pt-codes-reveal-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--pt-border);
+}
+.pt-codes-reveal-foot .pt-fine {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* "Your contacts and codes are in" */
+.pt-setup-done .pt-success-text > * + * {
+  margin-top: 8px;
+}
+
+/* ---------------------------------------------------------------------------
+   The guided steps
+   ------------------------------------------------------------------------ */
+
+.pt-wiz {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  min-width: 0;
+  scroll-margin-top: calc(var(--pt-header-h) + 16px);
+}
+.pt-wiz-panel[hidden] {
+  display: none !important;
+}
+.pt-wiz-count {
+  display: none;
+  margin-bottom: 8px !important;
+  font-size: 14px;
+  color: var(--pt-text-2);
+}
+.pt-wiz-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pt-wiz-step-btn {
+  display: flex !important;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 64px;
+  padding: 12px !important;
+  border: 1px solid var(--pt-border) !important;
+  border-radius: var(--pt-radius) !important;
+  background: var(--pt-surface) !important;
+  text-align: left;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.pt-wiz-step-btn:hover {
+  border-color: var(--pt-border-hover) !important;
+}
+.pt-wiz-step.is-current .pt-wiz-step-btn {
+  border-color: var(--pt-brand) !important;
+  background: var(--pt-brand-softer) !important;
+  box-shadow: inset 0 0 0 1px var(--pt-brand);
+}
+.pt-wiz-mark {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border: 2px solid var(--pt-border-strong);
+  border-radius: 50%;
+  background: var(--pt-surface);
+  color: var(--pt-muted);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+}
+.pt-wiz-step.is-current .pt-wiz-mark {
+  border-color: var(--pt-brand);
+  background: var(--pt-brand);
+  color: var(--pt-brand-ink);
+}
+.pt-wiz-step.is-done .pt-wiz-mark {
+  border-color: var(--pt-ok);
+  background: var(--pt-ok);
+  color: #fff;
+}
+.pt-wiz-step-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.pt-wiz-step-label {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--pt-text);
+}
+.pt-wiz-step-state {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--pt-muted);
+}
+.pt-wiz-step.is-done .pt-wiz-step-state {
+  color: var(--pt-ok);
+}
+.pt-wiz-panel > .pt-wiz-head + * {
+  margin-top: 24px;
+}
+.pt-wiz-head .pt-eyebrow {
+  color: var(--pt-brand-text);
+  font-weight: 600;
+}
+.pt-wiz-head .pt-h2 {
+  font-size: 20px;
+  line-height: 28px;
+}
+.pt-wiz-lead {
+  margin-top: 8px;
+  color: var(--pt-text-2);
+}
+.pt-wiz-lead > * + * {
+  margin-top: 16px;
+}
+.pt-wiz-intro,
+.pt-wiz-next {
+  padding: 16px;
+  border: 1px solid var(--pt-border);
+  border-radius: var(--pt-radius);
+  background: var(--pt-surface-2);
+}
+.pt-wiz-intro > * + *,
+.pt-wiz-next > * + * {
+  margin-top: 8px;
+}
+.pt-wiz-intro-title {
+  font-weight: 600;
+  color: var(--pt-text);
+}
+.pt-wiz-why {
+  margin-top: 8px !important;
+  text-align: right;
+}
+
+.pt-review-block {
+  padding: 16px 0;
+  border-top: 1px solid var(--pt-border);
+}
+.pt-review-block:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.pt-review-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.pt-review-missing {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--pt-warn);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.pt-review-missing svg {
+  margin-top: 2px;
+}
+
+/* "Set up after your first payment" */
+.pt-setup-intro-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  background: var(--pt-brand-softer);
+  box-shadow: inset 0 0 0 1px var(--pt-brand-soft);
+  color: var(--pt-brand-text);
+}
+.pt-setup-intro > p {
+  max-width: 640px;
+  color: var(--pt-text-2);
+}
+.pt-setup-intro .pt-setup-intro-actions {
+  justify-content: flex-start;
+  padding-top: 8px;
+  border-top: 0;
+}
+
+/* ---------------------------------------------------------------------------
+   Phones
+   ------------------------------------------------------------------------ */
+
+@media (max-width: 640px) {
+  .pt-setup-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    padding-top: 16px;
+  }
+  .pt-setup-actions .pt-btn {
+    width: 100%;
+  }
+  .pt-setup-intro .pt-setup-intro-actions {
+    flex-direction: column;
+  }
+  .pt-contact-row,
+  .pt-pin-row {
+    padding: 12px;
+  }
+  .pt-contact-grid,
+  .pt-pin-row-fields,
+  .pt-code-flags,
+  .pt-codes-values {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pt-secret.is-pin,
+  .pt-setup-duress > .pt-label-row {
+    max-width: none;
+  }
+  .pt-wiz {
+    gap: 16px;
+  }
+  .pt-wiz-count {
+    display: block;
+  }
+  .pt-wiz-step-btn {
+    justify-content: center;
+    min-height: 48px;
+    padding: 8px !important;
+  }
+  .pt-wiz-step-text {
+    display: none;
+  }
+  .pt-wiz-panel > .pt-wiz-head + * {
+    margin-top: 20px;
+  }
+  .pt-wiz-why {
+    text-align: left;
+  }
+}
+
+@media (max-width: 480px) {
+  .pt-setup-remove-text {
+    display: none;
+  }
+  .pt-setup-remove {
+    width: 40px;
+    min-height: 40px;
+    padding: 0 !important;
+  }
+  /* "Has a key" goes under the phone and email, so they keep the width. */
+  .pt-contact-item {
+    flex-wrap: wrap;
+  }
+  .pt-contact-main {
+    flex-basis: calc(100% - 48px);
+  }
+  .pt-contact-key {
+    margin: 0 0 0 44px;
+  }
+}
+
+/* The summary cards: on phones the Show / Change buttons go under the title. */
+@media (max-width: 640px) {
+  .pt-setup-card > .pt-card-head {
+    flex-wrap: wrap;
+  }
+  .pt-setup-card > .pt-card-head > .pt-card-titles {
+    flex: 1 1 0;
+  }
+  .pt-setup-card > .pt-card-head > .pt-card-actions {
+    flex-basis: 100%;
+    margin-left: 48px;
+  }
+}
+
+/* A card's live region takes no room until it has something to say. */
+.pt-setup-card > .pt-live {
+  margin-top: 0;
+}
+.pt-setup-form > .pt-live {
+  margin-top: -24px;
+}

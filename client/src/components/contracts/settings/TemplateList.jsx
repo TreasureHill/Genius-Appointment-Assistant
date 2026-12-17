@@ -1,41 +1,64 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../../../api';
+import { StatusChip } from '../bits.jsx';
 import { errText } from '../fmt.js';
 import { Help, Unavailable, fmtWhen, isUnavailable, listOf } from './shared.jsx';
 
-// Monitoring → Settings → Email templates / Document templates: the list
-// (GET /api/contracts/templates filtered by kind) that opens TemplateEditor.
+// Monitoring → Settings → Emails and documents: every template
+// (GET /api/contracts/templates) in three groups — the agreement, the other
+// documents (welcome packet, code sheet, proof of monitoring) and the emails —
+// each row opening TemplateEditor. Chips say whether the text is the default
+// or edited, whether a newer default is waiting, and whether it is off.
 
-const KIND_COPY = {
-  email: {
-    title: 'Email templates',
-    intro: 'Every email the monitoring side sends: welcome, pay link, receipts, reminders, failed payments, cancellation. A template that is switched off falls back to the built-in wording. Bodies are HTML with placeholders and are wrapped in the branded layout when sent.',
+const GROUPS = [
+  {
+    key: 'agreement',
+    title: 'Agreement',
+    intro: 'The monitoring agreement clients sign. Its required sections are locked; the rest of the wording is yours.',
   },
-  pdf: {
-    title: 'Document templates',
-    intro: 'The agreement text, the welcome packet and the code sheet. Bodies are plain-text markup (headings, bullets, callouts, definition rows) with placeholders filled from the contract and [[block]] tags that position the generated tables (account details, user codes, call list).',
+  {
+    key: 'documents',
+    title: 'Documents',
+    intro: 'PDFs the app makes for clients: the welcome packet, the code sheet and the proof of monitoring.',
   },
-};
+  {
+    key: 'emails',
+    title: 'Emails',
+    intro: 'Every email clients get about their monitoring, in the order they usually get them. Each is wrapped in your branded header and footer.',
+  },
+];
 
-function DocIcon() {
+function groupOf(t) {
+  const kind = t.kind || (String(t.key || '').startsWith('email_') ? 'email' : 'pdf');
+  if (kind === 'email') return 'emails';
+  return t.key === 'agreement' ? 'agreement' : 'documents';
+}
+
+function DocIcon({ email }) {
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M7 3h7l5 5v13H7z" />
-      <path d="M14 3v5h5M10 13h5M10 17h5" />
+      {email ? (
+        <>
+          <rect x="3" y="5" width="18" height="14" rx="2" />
+          <path d="M3 7l9 6 9-6" />
+        </>
+      ) : (
+        <>
+          <path d="M7 3h7l5 5v13H7z" />
+          <path d="M14 3v5h5M10 13h5M10 17h5" />
+        </>
+      )}
     </svg>
   );
 }
 
-export default function TemplateList({ kind = 'email', onOpen, tz }) {
+export default function TemplateList({ onOpen, tz }) {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState(null);
   const [q, setQ] = useState('');
-  const copy = KIND_COPY[kind] || KIND_COPY.email;
 
   useEffect(() => {
     let live = true;
-    setRows(null);
-    setErr(null);
     api
       .get('/api/contracts/templates')
       .then((r) => live && setRows(listOf(r)))
@@ -43,102 +66,110 @@ export default function TemplateList({ kind = 'email', onOpen, tz }) {
     return () => {
       live = false;
     };
-  }, [kind]);
+  }, []);
 
-  const list = useMemo(() => {
-    const all = (rows || []).filter((t) => (t.kind || (String(t.key || '').startsWith('email_') ? 'email' : 'pdf')) === kind);
-    const needle = q.trim().toLowerCase();
+  const needle = q.trim().toLowerCase();
+  const grouped = useMemo(() => {
+    const out = { agreement: [], documents: [], emails: [] };
     // Server order is the display order (agreement, packet, code sheet; the
     // emails in the order a homeowner receives them), so no re-sort here.
-    return needle ? all.filter((t) => [t.name, t.key, t.description].some((s) => String(s || '').toLowerCase().includes(needle))) : all;
-  }, [rows, kind, q]);
+    for (const t of rows || []) {
+      if (needle && ![t.name, t.key, t.description].some((s) => String(s || '').toLowerCase().includes(needle))) continue;
+      out[groupOf(t)].push(t);
+    }
+    return out;
+  }, [rows, needle]);
+  const shown = GROUPS.reduce((n, g) => n + grouped[g.key].length, 0);
+  const updates = (rows || []).filter((t) => t.upgradeAvailable).length;
 
   return (
     <div className="card">
       <div className="ct-head">
         <h2>
-          <DocIcon /> {copy.title}
+          <DocIcon /> Emails and documents
         </h2>
-        <div style={{ flex: 1 }} />
-        {rows && rows.length > 6 && <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter…" aria-label="Filter templates" style={{ width: 200 }} />}
       </div>
-      <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
-        {copy.intro}
+      <p className="muted" style={{ margin: '0 0 8px', fontSize: 13 }}>
+        The wording of everything the app sends or prints for clients. Changes apply to the next email or document. If a template ever fails, the built-in
+        wording is used instead.
       </p>
+      {updates > 0 && (
+        <div className="cts-note warn" role="note">
+          {updates === 1 ? 'One template has' : `${updates} templates have`} a newer default wording. Open {updates === 1 ? 'it' : 'them'} to compare and
+          choose.
+        </div>
+      )}
+      {rows && rows.length > 6 && (
+        <div className="cts-tlist-filter">
+          <label htmlFor="tl-filter" className="sr-only">
+            Find a template
+          </label>
+          <input id="tl-filter" type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Find a template, for example receipt" />
+        </div>
+      )}
 
       {err && isUnavailable(err) && <Unavailable err={err} what="Template editing" />}
       {err && !isUnavailable(err) && <div className="error">{errText(err)}</div>}
-      {!err && rows == null && <div className="muted">Loading templates…</div>}
-      {!err && rows != null && list.length === 0 && (
-        <div className="muted" style={{ padding: '14px 0' }}>
-          {q ? 'No templates match the filter.' : 'No templates yet. The server seeds the defaults at start-up; restart it and reload.'}
+      {!err && rows == null && (
+        <div className="muted" role="status" style={{ padding: '12px 0' }}>
+          Loading templates…
         </div>
       )}
-      {!err && list.length > 0 && (
-        <div className="ct-table-wrap">
-          <table className="compact-table cts-tlist" style={{ minWidth: 760 }}>
-            <thead>
-              <tr>
-                <th>Template</th>
-                <th>Key</th>
-                <th>Status</th>
-                <th className="cts-num">Version</th>
-                <th>Last change</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {list.map((t) => (
-                // Clicking anywhere on the row opens the editor (pointer
-                // convenience); the Edit button is the keyboard / AT control.
-                <tr key={t.key} onClick={() => onOpen(t.key)}>
-                  <td>
-                    <strong>{t.name || t.key}</strong>
-                    {t.description && (
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        {t.description}
-                      </div>
-                    )}
-                  </td>
-                  <td className="cts-key">{t.key}</td>
-                  <td>
-                    {t.enabled === false ? <span className="badge completed">off · built-in used</span> : <span className="badge ok">on</span>}
-                    {t.isDefault && (
-                      <span className="badge pending" style={{ marginLeft: 6 }}>
-                        default text
-                      </span>
-                    )}
-                  </td>
-                  <td className="cts-num">{t.version ?? 1}</td>
-                  <td className="nowrap">
-                    {t.updatedAt ? fmtWhen(t.updatedAt, tz) : <span className="muted">—</span>}
-                    {t.updatedBy && (
-                      <div className="muted" style={{ fontSize: 11 }}>
-                        {t.updatedBy}
-                      </div>
-                    )}
-                  </td>
-                  <td style={{ textAlign: 'right' }}>
-                    <button
-                      type="button"
-                      className="secondary small"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpen(t.key);
-                      }}
-                    >
-                      Edit
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+      {!err && rows != null && shown === 0 && (
+        <div className="muted" role="status" style={{ padding: '12px 0' }}>
+          {needle ? 'No template matches. Try another word.' : 'No templates yet. The server adds the defaults when it starts; restart it and reload this page.'}
         </div>
       )}
-      <Help style={{ marginTop: 10 }}>
-        Edits apply to the next send or generation. A broken placeholder never stops a send: the built-in wording is used and a warning is logged.
-      </Help>
+
+      {!err &&
+        GROUPS.map((g) => {
+          const list = grouped[g.key];
+          if (!list.length) return null;
+          return (
+            <section key={g.key} className="cts-tgroup" aria-labelledby={`tl-${g.key}`}>
+              <h3 id={`tl-${g.key}`}>
+                {g.title} <span className="muted cts-tgroup-count">{list.length}</span>
+              </h3>
+              <Help>{g.intro}</Help>
+              <ul className="cts-tlist2">
+                {list.map((t) => {
+                  const off = t.enabled === false;
+                  return (
+                    <li key={t.key}>
+                      <button type="button" className="cts-trow" onClick={() => onOpen(t.key)}>
+                        <span className="cts-trow-icon">
+                          <DocIcon email={g.key === 'emails'} />
+                        </span>
+                        <span className="cts-trow-main">
+                          <span className="cts-trow-name">{t.name || t.key}</span>
+                          {t.description && <span className="cts-trow-desc">{String(t.description).replace(/\s*\(§[\d.]+\)/g, '')}</span>}
+                        </span>
+                        <span className="cts-trow-meta">
+                          <span className="cts-trow-chips">
+                            {t.upgradeAvailable && <StatusChip tone="warn">Update available</StatusChip>}
+                            {off ? (
+                              <StatusChip tone="muted" title="Switched off: the built-in wording is used">
+                                Off
+                              </StatusChip>
+                            ) : t.isDefault ? (
+                              <StatusChip tone="neutral">Default</StatusChip>
+                            ) : (
+                              <StatusChip tone="info">Edited</StatusChip>
+                            )}
+                          </span>
+                          <span className="cts-trow-when">{t.updatedAt && !t.isDefault ? `Changed ${fmtWhen(t.updatedAt, tz)}` : `Version ${t.version ?? 1}`}</span>
+                        </span>
+                        <span className="cts-trow-go" aria-hidden="true">
+                          ›
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          );
+        })}
     </div>
   );
 }

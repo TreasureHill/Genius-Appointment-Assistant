@@ -731,10 +731,103 @@ router.get(
   })
 );
 
+// §10 Contracts list: every row also carries `updatedAt` (the newest history
+// event; the contract's own updatedAt moves with each DocuSign poll, so it
+// says nothing to staff) and the facts behind the "Next step" column that
+// metrics.toRow leaves out. Names only: no emails, codes or links.
+const LIST_EXTRA_FIELDS =
+  'status createdAt purchasers.name purchasers.email purchasers.signs purchasers.signStatus purchasers.routingOrder ' +
+  'companySigner.recipientId companySigner.signStatus envelope.status envelope.signEmailProblem.at ' +
+  'documents.copySentAt documents.copyReceivedAt documents.copyAlertAt alarm.setup.pendingSync alarm.setup.purgedAt ' +
+  'portal.openRequests cancelRequest.requestedAt cancelRequest.handledAt monitoringStartedAt offer.key offer.label';
+const SIGNER_DONE = new Set(['signed', 'completed']);
+const SIGNED_STATUSES = ['awaiting_payment', 'active', 'past_due', 'unpaid'];
+
+/**
+ * One list row's extra facts (pure; exported for tests). `c` is a lean
+ * contract with LIST_EXTRA_FIELDS, `last` its newest ContractEvent
+ * ({type, createdAt}) or null.
+ * waitingFor: the name of the purchaser whose turn it is to sign (sent
+ * contracts, routing order); countersignWaiting: every purchaser signed and
+ * the company's countersignature is still open (direct agreements).
+ * offerPlans: before signing (draft / sent), the plans offered, in order
+ * ({key, label}; label '' = the Settings name of a catalog plan), so the
+ * "Plan" column can say "Choice of 2 plans" before the client picks one.
+ */
+function listRowExtras(c, last) {
+  const x = c || {};
+  const envelope = x.envelope || {};
+  const docs = x.documents || {};
+  const setup = (x.alarm && x.alarm.setup) || {};
+  const cancelRequest = x.cancelRequest || {};
+  const company = x.companySigner || {};
+  let waitingFor = '';
+  let countersignWaiting = false;
+  if (x.status === 'sent' && envelope.status !== 'completed') {
+    const next = (x.purchasers || [])
+      .filter((p) => p && p.signs !== false && (p.name || p.email))
+      .map((p, i) => ({ p, i, order: Number.isFinite(p.routingOrder) ? p.routingOrder : i + 1 }))
+      .sort((a, b) => a.order - b.order || a.i - b.i)
+      .find(({ p }) => !SIGNER_DONE.has(p.signStatus));
+    if (next) waitingFor = next.p.name || '';
+    else countersignWaiting = Boolean(company.recipientId) && !SIGNER_DONE.has(company.signStatus);
+  }
+  return {
+    updatedAt: (last && last.createdAt) || x.createdAt || null,
+    lastEventType: (last && last.type) || '',
+    waitingFor,
+    countersignWaiting,
+    signEmailProblem: x.status === 'sent' && Boolean(envelope.signEmailProblem && envelope.signEmailProblem.at),
+    copyMissing: SIGNED_STATUSES.includes(x.status) && Boolean(docs.copyAlertAt) && !docs.copySentAt && !docs.copyReceivedAt,
+    setupPendingSync: Boolean(setup.pendingSync),
+    setupPurged: Boolean(setup.purgedAt),
+    openRequests: Math.max(0, Math.floor(Number(x.portal && x.portal.openRequests) || 0)),
+    cancelRequested: Boolean(cancelRequest.requestedAt) && !cancelRequest.handledAt,
+    monitoringLive: Boolean(x.monitoringStartedAt),
+    offerPlans:
+      (x.status === 'draft' || x.status === 'sent') && Array.isArray(x.offer)
+        ? x.offer.filter((o) => o && o.key).map((o) => ({ key: String(o.key), label: String(o.label || '') }))
+        : [],
+  };
+}
+
+/**
+ * metrics.listRows output → the same with listRowExtras merged into each
+ * row (two small reads for the page's ids). A failed read leaves the rows as
+ * they are: the list still loads, without the extra facts.
+ */
+async function withListExtras(out) {
+  const items = out && Array.isArray(out.items) ? out.items : [];
+  if (!items.length) return out;
+  const ids = items.map((r) => r._id).filter(Boolean);
+  try {
+    const [docs, lasts] = await Promise.all([
+      deps.AlarmContract().find({ _id: { $in: ids } }).select(LIST_EXTRA_FIELDS).lean(),
+      deps.ContractEvent().aggregate([
+        { $match: { contract: { $in: ids } } },
+        { $sort: { contract: 1, createdAt: -1 } },
+        { $group: { _id: '$contract', type: { $first: '$type' }, createdAt: { $first: '$createdAt' } } },
+      ]),
+    ]);
+    const byId = new Map((docs || []).map((d) => [String(d._id), d]));
+    const lastById = new Map((lasts || []).map((e) => [String(e._id), e]));
+    return {
+      ...out,
+      items: items.map((r) => ({
+        ...r,
+        ...listRowExtras(byId.get(String(r._id)) || { status: r.status, createdAt: r.createdAt }, lastById.get(String(r._id)) || null),
+      })),
+    };
+  } catch (err) {
+    console.warn('[contracts] list row extras failed:', err && err.message ? err.message : err);
+    return out;
+  }
+}
+
 router.get(
   '/',
   handle(async (req, res) => {
-    res.json(await metrics.listRows(req.query || {}));
+    res.json(await withListExtras(await metrics.listRows(req.query || {})));
   })
 );
 
@@ -2748,3 +2841,7 @@ module.exports._deps = deps;
 // S2 (§7.4, §9): the refresh planner and the countersigner of a send.
 module.exports.refreshPlan = refreshPlan;
 module.exports.staffOf = staffOf;
+// §10 Contracts list: the extra facts of each row ("Updated", "Next step").
+module.exports.listRowExtras = listRowExtras;
+module.exports.withListExtras = withListExtras;
+module.exports.LIST_EXTRA_FIELDS = LIST_EXTRA_FIELDS;

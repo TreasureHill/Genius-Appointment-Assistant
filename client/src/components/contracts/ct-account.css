@@ -470,3 +470,71 @@ button.ct-acct-iconbtn svg {
     grid-template-columns: 1fr;
   }
 }
+
+/* v3 (contract page): a card that shows only some sections (Billing: pay
+   link, Documents: documents for the client) starts with its first section,
+   without the divider above it. */
+.ct-acct-card.is-part > .ct-acct-sec:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+.ct-acct-meta-note {
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 8px;
+}
+/* Why a button is disabled, written next to it (never colour alone). */
+.ct-acct-why {
+  font-size: 12.5px;
+  color: var(--text-soft);
+}
+.ct-acct-line-actions .ct-acct-why {
+  flex-basis: 100%;
+  text-align: right;
+}
+.ct-acct-card .cd-edit-row-head .ct-acct-iconbtn {
+  flex: none;
+}
+@media (max-width: 760px) {
+  .ct-acct-line-actions {
+    justify-content: flex-start;
+  }
+  .ct-acct-line-actions .ct-acct-why {
+    text-align: left;
+  }
+}
+
+/* Lot page card: the contract page's one-line status under the title. */
+.ct-lot-status-line {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-soft);
+}
+
+/* Status chips keep their tone colour inside headings that colour icons
+   (.ct-head svg, .ct-acct-line-title svg). */
+.ct-head .ct-chip svg,
+.ct-acct-line-title .ct-chip svg {
+  color: inherit;
+}
+
+/* A destructive action that is not the main one: outlined, red text. */
+button.secondary.ct-quiet-danger {
+  color: var(--danger);
+}
+button.secondary.ct-quiet-danger:hover {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger-hover);
+}
+
+/* The four billing tiles (lot card, contract Billing tab): two per row on
+   phones, not one. */
+@media (max-width: 480px) {
+  .tiles.ct-pair-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+}

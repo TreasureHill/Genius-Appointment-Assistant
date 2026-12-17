@@ -172,6 +172,15 @@ t('Stripe sync and the billing portal: a signed (or ended) agreement with a cust
   }
   assert.ok(!S.canPerform('sync_stripe', c('completed', 'active')), 'no customer, nothing to sync');
 });
+t('payment reminder now: active or past due, never once the service ends at the period end (no payment is coming)', () => {
+  for (const b of ['active', 'past_due']) assert.ok(S.canPerform('send_reminder', c('completed', b)), b);
+  for (const b of ['none', 'unpaid', 'canceled']) assert.ok(!S.canPerform('send_reminder', c('completed', b)), b);
+  const ending = c('completed', 'active', { billing: { status: 'active', cancelAtPeriodEnd: true } });
+  assert.strictEqual(ending.status, 'active');
+  assert.ok(!S.canPerform('send_reminder', ending), 'the reminder worker skips these too');
+  assert.throws(() => S.assertCan('send_reminder', ending), (e) => e.code === 'invalid_state' && /ends at the end of the paid period/.test(e.message));
+  assert.throws(() => S.assertCan('send_reminder', c('completed', 'unpaid')), (e) => e.code === 'invalid_state' && /Cannot send reminder/.test(e.message));
+});
 t('purchaser contact can be corrected once signed, not before', () => {
   assert.ok(S.canPerform('update_contact', c('completed', 'none')));
   assert.ok(S.canPerform('update_contact', c('completed', 'active')));

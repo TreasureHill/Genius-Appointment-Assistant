@@ -404,6 +404,16 @@ t('contractSummary: in person comes from the signing mode, never clientUserId', 
   const inPerson = m.contractSummary(contract({ signingMode: 'in_person', purchasers: [{ name: 'Ann', email: 'a@x.com' }] }), { now: NOW });
   assert.strictEqual(inPerson.purchasers[0].inPerson, true);
 });
+t('contractSummary: the envelope says who emails the signing links (§7.1), for the lot card', () => {
+  const app = m.contractSummary(contract({ status: 'sent', envelope: { status: 'sent', delivery: 'app' } }), { now: NOW });
+  assert.strictEqual(app.envelope.delivery, 'app');
+  const docusign = m.contractSummary(contract({ status: 'sent', envelope: { status: 'sent', delivery: 'docusign' } }), { now: NOW });
+  assert.strictEqual(docusign.envelope.delivery, 'docusign');
+  const older = m.contractSummary(contract({ status: 'sent', envelope: { status: 'sent' } }), { now: NOW });
+  assert.strictEqual(older.envelope.delivery, '', "'' = DocuSign (envelopes sent before app delivery)");
+  const draft = m.contractSummary(contract({ status: 'draft', envelope: undefined }), { now: NOW });
+  assert.strictEqual(draft.envelope.delivery, '');
+});
 t('CSV: client type, property and plan appended after the existing columns', () => {
   const header = m.rowsToCsv([]).split('\r\n')[0].split(',');
   assert.deepStrictEqual(header.slice(-3), ['Client type', 'Property', 'Plan']);

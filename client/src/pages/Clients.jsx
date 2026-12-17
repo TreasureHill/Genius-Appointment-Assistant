@@ -4,20 +4,23 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { GuardedLink } from '../components/Access.jsx';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
-import { fmtDateTime } from '../time';
 import Tile from '../components/Tile.jsx';
 import MultiSelect from '../components/MultiSelect.jsx';
 import MonitoringNav, { MonIcon, UnavailableCard, apiUnavailable } from '../components/contracts/MonitoringNav.jsx';
-import { ContractStatusBadge, PACKAGE_LABEL, downloadFile, fmtMoney } from '../components/contracts/bits.jsx';
-import { copyText, errText, fmtDay, fmtDayIn, plural } from '../components/contracts/fmt.js';
+import { ContractStatusChip, PACKAGE_LABEL, StatusChip, downloadFile, fmtMoney } from '../components/contracts/bits.jsx';
+import { copyText, errText, fmtDay, fmtDayIn, plural, whenText } from '../components/contracts/fmt.js';
 import '../components/contracts/ct-admin.css';
 import '../components/contracts/ct-monitoring.css';
+import useAutoRefresh from '../components/contracts/useAutoRefresh.js';
+import NewClientWizard from '../components/contracts/clients/NewClientWizard.jsx';
+import useMediaQuery from '../components/contracts/clients/useMediaQuery.js';
+import '../components/contracts/clients/clients.css';
 
 // Clients: every homeowner monitoring account in one place (design §5
 // Clients, API §4.7 GET /api/contracts/clients). A client is a contract whose
 // agreement has been signed: it has (or is getting) an account number, codes
 // and documents. Same conventions as Contracts.jsx — filters live in the URL,
-// tiles apply a filter (and list exactly what they count), `refreshKey`
+// tiles apply a filter (and list exactly what they count), `reload`
 // reloads after an action — plus per-row document slots (download /
 // generate), a codes Reveal modal (confirm → audited reveal → values dropped
 // after 60 s) and an actions menu (Open · Send pay link · Send welcome
@@ -34,6 +37,13 @@ import '../components/contracts/ct-monitoring.css';
 // (account, installation, documents, codes version). A server without it
 // (404) gets the contracts CSV from /export.csv instead, with a note: that
 // file has none of those columns and knows only status / project / search.
+//
+// Custom clients (§1, §10): a "Custom" tag on rows without a builder lot, a
+// client-type filter, an "In progress" chip (status=in_progress: drafts and
+// agreements out for signature, counted in summary.inProgress) and a New
+// client button that opens the wizard (/contracts/clients/new, rendered by
+// this module's default export with `wizard`). The list re-reads itself every
+// 60 s while visible, quietly (no loading state, old rows stay on a failure).
 
 const PAGE_SIZE = 50;
 const REVEAL_SECONDS = 60;
@@ -44,12 +54,20 @@ const NARROW_QUERY = '(max-width: 700px)';
 // Same status codes as the Contracts page, limited to the post-signature
 // lifecycle (a client exists once the agreement is signed).
 const STATUS_CHIPS = [
-  { value: '', label: 'All' },
+  { value: '', label: 'All signed' },
   { value: 'awaiting_payment', label: 'Awaiting payment' },
   { value: 'active', label: 'Active' },
   { value: 'past_due,unpaid', label: 'Past due' },
   { value: 'canceled', label: 'Cancelled' },
+  { value: 'in_progress', label: 'In progress', title: 'Drafts and agreements waiting for signatures' },
 ];
+const CLIENT_TYPE_OPTIONS = [
+  ['', 'All clients'],
+  ['lot', 'Builder lots'],
+  ['custom', 'Custom clients'],
+];
+// needsAttention codes (AlarmContract.needsAttention) in plain words.
+const ATTENTION_TEXT = { package_missing: 'Plan not set' };
 const INSTALL_META = {
   pending: { label: 'Not installed', badge: 'pending' },
   scheduled: { label: 'Install scheduled', badge: 'contacted' },
@@ -63,11 +81,14 @@ const INSTALL_OPTIONS = [
 ];
 // The four document slots per client, in the order they are produced.
 // `alias` is the kind the download route accepts when the row carries no id;
-// `generate` is the kind POST /documents/generate takes.
+// `generate` is the kind POST /documents/generate takes. The code sheet is
+// made on demand and never stored (design §4.6): its slot opens the
+// contract's Monitoring setup tab, where it is made; only an old stored copy
+// (from before v2) still downloads here.
 const DOC_KINDS = [
   { key: 'signed', label: 'Signed agreement', icon: 'fileSigned', alias: 'signed', file: 'signed', generate: '' },
   { key: 'certificate', label: 'Signing certificate', icon: 'certificate', alias: 'certificate', file: 'certificate', generate: '' },
-  { key: 'codeSheet', label: 'Code sheet', icon: 'key', alias: 'code_sheet', file: 'code-sheet', generate: 'code_sheet' },
+  { key: 'codeSheet', label: 'Code sheet', icon: 'key', alias: 'code_sheet', file: 'code-sheet', generate: '', onDemand: true },
   { key: 'welcomePacket', label: 'Welcome packet', icon: 'packet', alias: 'welcome_packet', file: 'welcome-packet', generate: 'welcome_packet' },
 ];
 // Signed statuses (a client): the server's default list for GET /clients
@@ -81,10 +102,14 @@ const LIVE_STATUSES = ['awaiting_payment', 'active', 'past_due', 'unpaid'];
 // lands. Its label, hint, title and filter all say so, because a client still
 // awaiting payment can show Generate slots in the list without being counted.
 const BILLING_LIVE = ['active', 'past_due', 'unpaid'];
+// Drafts and agreements out for signature (the "In progress" chip): no
+// account, plan, documents or codes yet.
+const UNSIGNED = ['draft', 'sent'];
+const isUnsigned = (r) => UNSIGNED.includes(r.status);
 // Filters a tile replaces (so a tile always shows exactly what it counts).
 const TILE_KEYS = ['status', 'installation', 'docs', 'page'];
 // The list's filter keys, in the order they are sent (list and CSV alike).
-const LIST_KEYS = ['status', 'project', 'q', 'installation', 'docs', 'sort'];
+const LIST_KEYS = ['status', 'project', 'clientType', 'q', 'installation', 'docs', 'sort'];
 // Sort choices in card mode (the table has SortTh headers for the same keys;
 // '' = the server default, newest first).
 const SORT_OPTIONS = [
@@ -115,8 +140,9 @@ export function clientsCsvQuery(f) {
 // apply, for the note shown with the download.
 export function contractsCsvQuery(f) {
   const p = new URLSearchParams();
-  for (const k of ['status', 'project', 'q', 'sort']) if (f && f[k]) p.set(k, f[k]);
+  for (const k of ['status', 'project', 'clientType', 'q', 'sort']) if (f && f[k]) p.set(k, f[k]);
   if (!p.get('status')) p.set('status', CLIENT_STATUSES);
+  else if (p.get('status') === 'in_progress') p.set('status', UNSIGNED.join(',')); // that export knows plain statuses only
   const ignored = [];
   if (f && f.installation) ignored.push('installation');
   if (f && f.docs) ignored.push('documents');
@@ -155,25 +181,6 @@ async function fetchDownload(url, fallbackName) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(href), 1000);
   return { ok: true, status: res.status, error: '' };
-}
-
-// true while the viewport matches `query` (false where matchMedia is missing).
-function useMediaQuery(query) {
-  const supported = typeof window !== 'undefined' && typeof window.matchMedia === 'function';
-  const [matches, setMatches] = useState(() => (supported ? window.matchMedia(query).matches : false));
-  useEffect(() => {
-    if (!supported) return undefined;
-    const mq = window.matchMedia(query);
-    const onChange = (e) => setMatches(e.matches);
-    setMatches(mq.matches);
-    if (mq.addEventListener) mq.addEventListener('change', onChange);
-    else mq.addListener(onChange);
-    return () => {
-      if (mq.removeEventListener) mq.removeEventListener('change', onChange);
-      else mq.removeListener(onChange);
-    };
-  }, [query, supported]);
-  return matches;
 }
 
 function homeowners(r) {
@@ -233,7 +240,7 @@ function computeTiles(items) {
     if (r.status === 'awaiting_payment') s.awaitingPayment += 1;
     if (r.status === 'active') s.active += 1;
     if (r.status === 'past_due' || r.status === 'unpaid') s.pastDue += 1;
-    if (BILLING_LIVE.includes(r.status) && (!docOf(r, 'codeSheet') || !docOf(r, 'welcomePacket'))) s.documentsMissing += 1;
+    if (BILLING_LIVE.includes(r.status) && !docOf(r, 'welcomePacket')) s.documentsMissing += 1;
   }
   return s;
 }
@@ -332,6 +339,7 @@ function RowMenu({ row, busy, onAction }) {
   const anchorRef = useRef(null); // the button's rect when the menu opened
   const canPay = row.status === 'awaiting_payment';
   const canPacket = LIVE_STATUSES.includes(row.status);
+  const unsigned = isUnsigned(row);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -417,7 +425,7 @@ function RowMenu({ row, busy, onAction }) {
   const items = [
     { key: 'open', icon: 'external', label: 'Open contract' },
     { key: 'sep' },
-    { key: 'paylink', icon: 'send', label: 'Send pay link', disabled: !canPay, hint: canPay ? (row.payLink && row.payLink.sentCount ? `sent ${row.payLink.sentCount}×` : '') : 'payment set up' },
+    { key: 'paylink', icon: 'send', label: 'Send pay link', disabled: !canPay, hint: canPay ? (row.payLink && row.payLink.sentCount ? `sent ${row.payLink.sentCount}×` : '') : unsigned ? 'not signed' : 'payment set up' },
     { key: 'packet', icon: 'mail', label: 'Send welcome packet', disabled: !canPacket, hint: canPacket ? (docOf(row, 'welcomePacket') ? 'stored copy' : 'generates first') : 'not signed' },
   ];
 
@@ -509,7 +517,7 @@ export function ConfirmSendModal({ row, action, busy, error, tz, onConfirm, onCl
         )}
         {isPay && row.payLink && row.payLink.lastSentAt && (
           <div className="muted" style={{ fontSize: 12 }}>
-            Last sent {fmtDateTime(row.payLink.lastSentAt, tz)}
+            Last sent {whenText(row.payLink.lastSentAt, tz)}
             {row.payLink.sentCount ? ` · ${plural(row.payLink.sentCount, 'time')} so far` : ''}
           </div>
         )}
@@ -714,7 +722,7 @@ function rowFacts(r) {
   return {
     a,
     im: INSTALL_META[a.installationStatus] || INSTALL_META.pending,
-    address: (r.property && r.property.address) || r.address || '',
+    address: r.clientType === 'custom' ? r.propertyLabel || (r.property && r.property.address) || '' : (r.property && r.property.address) || r.address || '',
     lotNumber: (r.lot && r.lot.lotNumber) || (r.property && r.property.lotNumber) || '',
     emails: homeowners(r).filter((p) => p.email),
     codesVersion: Number(r.codesVersion || (a.codesVersion != null ? a.codesVersion : 0)) || 0,
@@ -740,7 +748,8 @@ function ProjectLotLine({ r, lotNumber }) {
   );
 }
 
-function AccountCell({ a, im }) {
+function AccountCell({ a, im, unsigned }) {
+  if (unsigned) return <span className="muted">After signing</span>;
   return (
     <>
       {a.accountNumber ? <span className="ct-mono ct-account">{a.accountNumber}</span> : <span className="muted">not assigned</span>}
@@ -755,7 +764,7 @@ function AccountCell({ a, im }) {
 function PackageCell({ r }) {
   return (
     <>
-      {packageLabel(r) || <span className="muted">—</span>}
+      {packageLabel(r) || <span className="muted">{isUnsigned(r) ? 'Chosen when signing' : '—'}</span>}
       {r.totalCents != null && <div className="ct-cell-sub nowrap">{fmtMoney(r.totalCents)}/mo incl. tax</div>}
     </>
   );
@@ -764,15 +773,18 @@ function PackageCell({ r }) {
 function StatusCell({ r }) {
   return (
     <>
-      <ContractStatusBadge status={r.status} />
-      {r.needsAttention && (
-        <div>
-          <span className="badge err" style={{ marginTop: 3 }}>
-            {String(r.needsAttention).replace(/_/g, ' ')}
-          </span>
+      <ContractStatusChip status={r.status} />
+      {r.status === 'sent' && Number(r.signersTotal) > 0 && (
+        <div className="ct-cell-sub">
+          {Number(r.signersSigned) || 0} of {Number(r.signersTotal)} signed
         </div>
       )}
-      {r.cancelAtPeriodEnd && <div className="ct-cell-sub">ends at period end</div>}
+      {r.needsAttention && (
+        <div style={{ marginTop: 4 }}>
+          <StatusChip tone="err">{ATTENTION_TEXT[r.needsAttention] || String(r.needsAttention).replace(/_/g, ' ')}</StatusChip>
+        </div>
+      )}
+      {r.cancelAtPeriodEnd && <div className="ct-cell-sub">Ends at period end</div>}
     </>
   );
 }
@@ -784,6 +796,13 @@ function NextChargeCell({ r, tz }) {
 // The four document slots: download (stored), Generate (not stored yet but
 // can be) or not available.
 function DocSlots({ r, tz, busy, onDownload, onGenerate }) {
+  if (isUnsigned(r)) {
+    return (
+      <span className="muted" style={{ fontSize: 12 }}>
+        After signing
+      </span>
+    );
+  }
   return (
     <div className="ct-docs">
       {DOC_KINDS.map((k) => {
@@ -795,13 +814,27 @@ function DocSlots({ r, tz, busy, onDownload, onGenerate }) {
               key={k.key}
               type="button"
               className="ct-doc"
-              title={`${k.label}${doc.createdAt ? ` · stored ${fmtDayIn(doc.createdAt, tz)}` : ''} · download`}
-              aria-label={`Download ${k.label.toLowerCase()} for ${r.number}`}
+              title={`${k.label}${k.onDemand ? ' (old stored copy)' : ''}${doc.createdAt ? ` · stored ${fmtDayIn(doc.createdAt, tz)}` : ''} · download`}
+              aria-label={`Download ${k.onDemand ? 'the old stored ' : ''}${k.label.toLowerCase()} for ${r.number}`}
               disabled={busy === key}
               onClick={() => onDownload(r, k, doc)}
             >
               <MonIcon name={k.icon} />
             </button>
+          );
+        }
+        if (k.onDemand) {
+          return (
+            <Link
+              key={k.key}
+              to={`/contracts/${r._id}?tab=setup`}
+              className="ct-doc is-generate"
+              title={`${k.label}: made on demand from the Monitoring setup tab, never stored`}
+              aria-label={`Open the monitoring setup of ${r.number} to make a ${k.label.toLowerCase()}`}
+            >
+              <MonIcon name={k.icon} />
+              <span>Open</span>
+            </Link>
           );
         }
         if (k.generate) {
@@ -835,7 +868,7 @@ function CodesCell({ r, codesVersion, onReveal }) {
   if (!(codesVersion > 0)) {
     return (
       <span className="muted" style={{ fontSize: 12 }}>
-        not generated
+        {isUnsigned(r) ? 'After signing' : 'not generated'}
       </span>
     );
   }
@@ -864,7 +897,10 @@ function ClientRow({ r, tz, busy, onDownload, onGenerate, onReveal, onAction, on
             {p.email}
           </div>
         ))}
-        <div className="ct-cell-sub">{r.number}</div>
+        <div className="ct-cell-sub ct-num-line">
+          {r.number}
+          {r.clientType === 'custom' && <span className="ct-tag">Custom</span>}
+        </div>
       </td>
       <td style={{ maxWidth: 240 }}>
         {address ? (
@@ -877,7 +913,7 @@ function ClientRow({ r, tz, busy, onDownload, onGenerate, onReveal, onAction, on
         <ProjectLotLine r={r} lotNumber={lotNumber} />
       </td>
       <td className="nowrap">
-        <AccountCell a={a} im={im} />
+        <AccountCell a={a} im={im} unsigned={isUnsigned(r)} />
       </td>
       <td>
         <PackageCell r={r} />
@@ -918,7 +954,10 @@ function ClientCard({ r, tz, busy, onDownload, onGenerate, onReveal, onAction, o
               {p.email}
             </div>
           ))}
-          <div className="ct-cell-sub">{r.number}</div>
+          <div className="ct-cell-sub ct-num-line">
+            {r.number}
+            {r.clientType === 'custom' && <span className="ct-tag">Custom</span>}
+          </div>
         </div>
         <div className="ct-client-card-status">
           <StatusCell r={r} />
@@ -932,7 +971,7 @@ function ClientCard({ r, tz, busy, onDownload, onGenerate, onReveal, onAction, o
         <div>
           <dt>Account</dt>
           <dd>
-            <AccountCell a={a} im={im} />
+            <AccountCell a={a} im={im} unsigned={isUnsigned(r)} />
           </dd>
         </div>
         <div>
@@ -967,7 +1006,13 @@ function ClientCard({ r, tz, busy, onDownload, onGenerate, onReveal, onAction, o
   );
 }
 
-export default function Clients() {
+// /contracts/clients and /contracts/clients/new (App.jsx): the list, or the
+// New client wizard.
+export default function Clients({ wizard = false }) {
+  return wizard ? <NewClientWizard /> : <ClientsList />;
+}
+
+function ClientsList() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const { timezone: tz } = useTimezone();
@@ -977,7 +1022,9 @@ export default function Clients() {
   const [rows, setRows] = useState(null);
   const [listErr, setListErr] = useState(null);
   const [loadingRows, setLoadingRows] = useState(false);
-  const [refreshKey, setRefreshKey] = useState(0);
+  // Bumped to re-read; `quiet` (the 60 s re-read) shows no loading state
+  // and keeps what is on screen when the request fails.
+  const [reload, setReload] = useState({ n: 0, quiet: false });
   const [busy, setBusy] = useState('');
   const [msg, setMsg] = useState(null); // { kind: 'ok'|'err', text, links?: [{ email, url }] }
   const [reveal, setReveal] = useState(null);
@@ -990,6 +1037,7 @@ export default function Clients() {
     () => ({
       status: searchParams.get('status') || '',
       project: searchParams.get('project') || '',
+      clientType: searchParams.get('clientType') || '',
       q: searchParams.get('q') || '',
       installation: searchParams.get('installation') || '',
       docs: searchParams.get('docs') || '',
@@ -1019,7 +1067,7 @@ export default function Clients() {
   }
 
   const listQs = useMemo(() => clientsCsvQuery(f), [f]);
-  const hasFilters = Boolean(f.status || f.q || f.installation || f.docs || f.project);
+  const hasFilters = Boolean(f.status || f.q || f.installation || f.docs || f.project || f.clientType);
   const narrow = useMediaQuery(NARROW_QUERY);
 
   useEffect(() => {
@@ -1035,11 +1083,11 @@ export default function Clients() {
     api
       .get(`/api/contracts/summary${qs}`)
       .then((s) => live && setSummary(s))
-      .catch(() => live && setSummary(null));
+      .catch(() => live && !reload.quiet && setSummary(null));
     return () => {
       live = false;
     };
-  }, [f.project, refreshKey]);
+  }, [f.project, reload]);
 
   // Tile numbers: the server's `summary` over every client of the chosen
   // projects (one row requested; only the summary is used). An older server
@@ -1048,18 +1096,19 @@ export default function Clients() {
     let live = true;
     const p = new URLSearchParams({ limit: '1', page: '1' });
     if (f.project) p.set('project', f.project);
+    if (f.clientType) p.set('clientType', f.clientType);
     api
       .get(`/api/contracts/clients?${p.toString()}`)
       .then((r) => live && setPop(r && Array.isArray(r.items) ? r : null))
-      .catch(() => live && setPop(null));
+      .catch(() => live && !reload.quiet && setPop(null));
     return () => {
       live = false;
     };
-  }, [f.project, refreshKey]);
+  }, [f.project, f.clientType, reload]);
 
   useEffect(() => {
     let live = true;
-    setLoadingRows(true);
+    if (!reload.quiet) setLoadingRows(true);
     const p = new URLSearchParams(listQs);
     p.set('page', String(f.page));
     p.set('limit', String(PAGE_SIZE));
@@ -1070,12 +1119,12 @@ export default function Clients() {
         setRows(r && Array.isArray(r.items) ? r : { items: [], total: 0, page: 1, pages: 1 });
         setListErr(null);
       })
-      .catch((e) => live && setListErr(e))
+      .catch((e) => live && !reload.quiet && setListErr(e))
       .finally(() => live && setLoadingRows(false));
     return () => {
       live = false;
     };
-  }, [listQs, f.page, refreshKey]);
+  }, [listQs, f.page, reload]);
 
   // Debounced search box → URL.
   useEffect(() => {
@@ -1084,10 +1133,13 @@ export default function Clients() {
     return () => clearTimeout(t);
   }, [qDraft]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const refresh = () => setRefreshKey((k) => k + 1);
+  const refresh = () => setReload((r) => ({ n: r.n + 1, quiet: false }));
+  // §9: re-read every 60 s while the page is visible and on focus, quietly;
+  // paused while a dialog is open or an action runs.
+  useAutoRefresh(() => setReload((r) => ({ n: r.n + 1, quiet: true })), 60000, { enabled: !reveal && !confirm && !busy && !exporting });
   function clearFilters() {
     setQDraft('');
-    setParams({ status: '', q: '', installation: '', docs: '', project: '' });
+    setParams({ status: '', q: '', installation: '', docs: '', project: '', clientType: '' });
   }
 
   // Run one action with a busy key; success messages may carry a URL (pay link).
@@ -1193,26 +1245,37 @@ export default function Clients() {
   const testMode = Boolean(summary && summary.testMode);
 
   const items = (rows && rows.items) || [];
-  const projectOptions = projects.map((p) => ({ value: p._id, label: p.name }));
+  // Clients without a builder lot have no project: the server's 'custom'
+  // bucket (the same rows as the Custom clients type filter).
+  const projectOptions = [...projects.map((p) => ({ value: p._id, label: p.name })), { value: 'custom', label: 'Custom clients' }];
   const selectedProjects = f.project ? f.project.split(',') : [];
   const unavailable = listErr && apiUnavailable(listErr);
   // Both layouts render the same rows with the same handlers.
   const rowProps = { tz, busy, onDownload: download, onGenerate: generate, onReveal: setReveal, onAction: onRowAction, onOpen: (r) => navigate(`/contracts/${r._id}`) };
   // What the list says when it holds no rows (shared by both layouts).
+  const inProgressOnly = f.status === 'in_progress';
   const emptyState =
     rows && items.length === 0 ? (
-      hasFilters ? (
+      inProgressOnly && !f.q && !f.project && !f.clientType && !f.installation && !f.docs ? (
+        <>
+          <strong>No agreements in progress.</strong>
+          <div className="muted" style={{ marginTop: 4 }}>
+            Drafts and agreements waiting for signatures show here.
+          </div>
+        </>
+      ) : hasFilters ? (
         <span className="muted">No clients match these filters.</span>
       ) : (
         <>
           <strong>No clients yet.</strong>
           <div className="muted" style={{ marginTop: 4, maxWidth: 560, marginLeft: 'auto', marginRight: 'auto' }}>
-            A homeowner appears here as soon as their monitoring agreement is signed (through DocuSign or an uploaded signed copy). They then get an
-            account number, alarm codes and documents. Prepare agreements from the <Link to="/contracts">Contracts</Link> tab.
+            A client appears here once their monitoring agreement is signed. They then get an account number, alarm codes and documents. Start with{' '}
+            <Link to="/contracts/clients/new">New client</Link>, or prepare a builder lot’s agreement on the <Link to="/contracts">Contracts</Link> tab.
           </div>
         </>
       )
     ) : null;
+  const inProgressCount = tileSummary && tileSummary.inProgress != null ? num(tileSummary.inProgress) : null;
 
   return (
     <div>
@@ -1235,7 +1298,7 @@ export default function Clients() {
         }
       />
 
-      <div className="page-head">
+      <div className="page-head ct-list-head">
         <div>
           <h1 className="ct-title">
             Clients
@@ -1246,9 +1309,15 @@ export default function Clients() {
             )}
           </h1>
           <div className="ct-sub">
-            Every homeowner with a signed monitoring agreement: installation, subscription status, documents and alarm codes. Open a client for the
-            full account.
+            {inProgressOnly
+              ? 'Agreements not signed yet: drafts and agreements waiting for signatures. Open one to send it or check its signing.'
+              : 'Everyone with a signed monitoring agreement: installation, subscription status, documents and alarm codes. Open a client for the full account.'}
           </div>
+        </div>
+        <div className="ct-list-actions">
+          <button type="button" onClick={() => navigate('/contracts/clients/new')}>
+            <MonIcon name="plus" size={14} /> New client
+          </button>
         </div>
       </div>
 
@@ -1303,19 +1372,34 @@ export default function Clients() {
         <Tile
           label="Documents missing"
           value={num(tiles.documentsMissing)}
-          hint={tiles.documentsMissing ? 'billing accounts without a stored code sheet or welcome packet' : scopeHint ? `billing accounts ${scopeHint}` : 'none missing on billing accounts'}
+          hint={tiles.documentsMissing ? 'billing accounts without a welcome packet' : scopeHint ? `billing accounts ${scopeHint}` : 'none missing on billing accounts'}
           accent={tiles.documentsMissing ? 'warn' : ''}
           active={f.docs === 'missing'}
           onClick={() => applyTile({ status: BILLING_LIVE.join(','), docs: 'missing' })}
-          title="Billing accounts only (active, past due, unpaid) without a stored code sheet or welcome packet — click to list them. Clients still awaiting payment are not counted: their welcome packet is generated when the first payment lands; the Generate buttons in the list prepare documents early."
+          title="Billing accounts only (active, past due, unpaid) without a stored welcome packet — click to list them. Clients still awaiting payment are not counted: their welcome packet is generated when the first payment lands; the Generate buttons in the list prepare it early. Code sheets are made on demand and never stored, so they are never missing."
         />
       </div>
 
       <div className="toolbar">
-        <input placeholder="Search name, email, phone, contract #, lot, address…" value={qDraft} onChange={(e) => setQDraft(e.target.value)} style={{ flex: 1, minWidth: 220 }} aria-label="Search clients" />
+        <input
+          type="search"
+          placeholder="Search name, email…"
+          value={qDraft}
+          onChange={(e) => setQDraft(e.target.value)}
+          style={{ flex: 1, minWidth: 220 }}
+          aria-label="Search clients by name, email, phone, contract number, lot or address"
+          title="Name, email, phone, contract number, lot or address"
+        />
         <div style={{ minWidth: 200 }}>
-          <MultiSelect value={selectedProjects} onChange={(v) => setParams({ project: v.join(',') })} options={projectOptions} placeholder="All projects" allLabel="All projects" />
+          <MultiSelect value={selectedProjects} onChange={(v) => setParams({ project: v.join(',') })} options={projectOptions} placeholder="All projects" allLabel="All projects" label="Projects" showSingle />
         </div>
+        <select value={f.clientType} onChange={(e) => setParams({ clientType: e.target.value })} style={{ width: 'auto' }} aria-label="Client type">
+          {CLIENT_TYPE_OPTIONS.map(([v, l]) => (
+            <option key={v || 'any'} value={v}>
+              {l}
+            </option>
+          ))}
+        </select>
         <select value={f.installation} onChange={(e) => setParams({ installation: e.target.value })} style={{ width: 'auto' }} aria-label="Installation">
           {INSTALL_OPTIONS.map(([v, l]) => (
             <option key={v || 'any'} value={v}>
@@ -1327,13 +1411,21 @@ export default function Clients() {
       <div className="toolbar" style={{ marginTop: 0 }}>
         <div className="chip-group ct-chips" role="group" aria-label="Status">
           {STATUS_CHIPS.map((c) => (
-            <button key={c.value || 'all'} type="button" className={`chip${f.status === c.value ? ' active' : ''}`} aria-pressed={f.status === c.value} onClick={() => setParams({ status: c.value })}>
+            <button
+              key={c.value || 'all'}
+              type="button"
+              className={`chip${f.status === c.value ? ' active' : ''}`}
+              aria-pressed={f.status === c.value}
+              onClick={() => setParams({ status: c.value })}
+              title={c.title}
+            >
               {c.label}
+              {c.value === 'in_progress' && inProgressCount != null && <span className="ct-chip-count">{inProgressCount}</span>}
             </button>
           ))}
         </div>
         {f.docs === 'missing' && (
-          <button type="button" className="chip active" aria-pressed="true" onClick={() => applyTile({})} title="Billing accounts without a stored code sheet or welcome packet — click to remove the documents filter">
+          <button type="button" className="chip active" aria-pressed="true" onClick={() => applyTile({})} title="Billing accounts without a stored welcome packet — click to remove the documents filter">
             Documents missing <MonIcon name="x" size={12} />
           </button>
         )}

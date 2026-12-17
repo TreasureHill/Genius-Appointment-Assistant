@@ -591,6 +591,9 @@ function contractSummary(c, { documents = [], events = [], openPayment = null, n
     })),
     envelope: {
       status: (c.envelope && c.envelope.status) || null,
+      // Who emails the signing links (§7.1): 'app', or '' = DocuSign. The lot
+      // card words the signers and Resend from it, like the contract page.
+      delivery: (c.envelope && c.envelope.delivery) || '',
       sentAt: (c.envelope && c.envelope.sentAt) || null,
       completedAt: (c.envelope && c.envelope.completedAt) || null,
       declinedReason: (c.envelope && c.envelope.declinedReason) || '',

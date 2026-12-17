@@ -1,34 +1,48 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../api';
+import { papi, onSessionExpired } from './portalApi.js';
+import { sentence, waitFor } from './format.js';
 
 // Homeowner session, the portal's twin of auth.jsx. It talks only to
-// /api/portal/* (psid cookie, scoped to that path) and never to the admin
-// /api/auth/me or /api/settings, so a homeowner's browser makes no admin
-// calls at all. `me` carries the contracts summary, the support contact, the
-// brand and the business timezone, which is why the portal needs no
-// TimezoneProvider.
+// /api/portal/* (psid cookie, scoped to that path) and never to the staff
+// /api/auth/me or /api/settings, so a homeowner's browser makes no staff
+// calls. `me` (GET /api/portal/me) carries the contract summaries, the brand
+// and the business time zone.
 //
-// Branding (v2): GET /api/portal/brand is public, so the login page is
-// branded too; once logged in, /me carries the same block. Defaults are the
-// server's schema defaults (Apex Surveillance), so nothing is ever unbranded
-// while the request is in flight or if it fails.
+// Session end: any 401 from a session route (portalApi.onSessionExpired)
+// forgets `me` and sets notice 'expired'; the protected pages then go to the
+// sign-in page with a return path (PortalApp). The session is also checked
+// again when the tab comes back after a while, so an old tab does not show a
+// session that ended elsewhere.
+//
+// Branding: GET /api/portal/brand is public, so the sign-in pages are branded
+// too; once signed in, /me carries the same block.
 
 const PortalAuthCtx = createContext(null);
 
+// Shown only until the brand answers (or if it fails); the server always fills
+// every field from its own defaults.
 export const BRAND_FALLBACK = Object.freeze({
   companyName: 'Apex Surveillance',
+  legalName: '',
   tagline: 'Professional alarm monitoring',
-  phone: '1-844-420-APEX (2739)',
-  email: 'Info@apexsurveillance.com',
-  website: 'apexsurveillance.com',
+  phone: '',
+  phoneDigits: '',
+  email: '',
+  website: '',
+  address: '',
   primaryColor: '#F5A800',
   darkColor: '#0B0B0B',
   portalTitle: 'Homeowner portal',
+  monitoringCentreName: '',
+  monitoringCentrePhone: '',
+  monitoringCentrePhoneDigits: '',
+  officeHours: '',
+  emergencyNumber: '911',
   logoUrl: '/api/brand/logo',
 });
 const HEX = /^#[0-9a-f]{6}$/i;
 
-// Server answer → a complete, safe brand object (pure).
+/** Server answer → a complete, safe brand object (pure). */
 export function cleanBrand(b) {
   const out = { ...BRAND_FALLBACK };
   if (b && typeof b === 'object') {
@@ -38,16 +52,19 @@ export function cleanBrand(b) {
   }
   if (!HEX.test(out.primaryColor)) out.primaryColor = BRAND_FALLBACK.primaryColor;
   if (!HEX.test(out.darkColor)) out.darkColor = BRAND_FALLBACK.darkColor;
-  // Same-origin or https only: never a javascript: / data: URL from settings.
+  // Same-origin or https only: never a javascript: or data: URL from settings.
   if (!/^(\/[^/]|https:\/\/)/.test(out.logoUrl)) out.logoUrl = BRAND_FALLBACK.logoUrl;
+  if (!out.legalName) out.legalName = out.companyName;
+  if (!/^\d{1,15}$/.test(out.phoneDigits)) out.phoneDigits = out.phone.replace(/\D/g, '').slice(0, 15);
+  if (!/^\d{1,15}$/.test(out.monitoringCentrePhoneDigits)) out.monitoringCentrePhoneDigits = out.monitoringCentrePhone.replace(/\D/g, '').slice(0, 15);
   return out;
 }
 
-// The company name errText uses in its sentences (kept current by the provider).
+// The company name used inside error sentences (kept current by the provider).
 let brandName = BRAND_FALLBACK.companyName;
 
 // ---------------------------------------------------------------------------
-// Colours → CSS custom properties
+// Colours → CSS custom properties (portal.css reads them)
 // ---------------------------------------------------------------------------
 
 function hexToRgb(hex) {
@@ -64,40 +81,58 @@ function luminance(hex) {
   });
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
-// WCAG contrast ratio between two hex colours.
+/** WCAG contrast ratio between two hex colours (pure). */
 export function contrast(a, b) {
   const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
   return (hi + 0.05) / (lo + 0.05);
 }
-// amount < 0 mixes towards black, > 0 towards white.
-function shade(hex, amount) {
+/** amount < 0 mixes towards black, > 0 towards white (pure). */
+export function shade(hex, amount) {
   const target = amount < 0 ? 0 : 255;
   const p = Math.min(1, Math.abs(amount));
   return rgbToHex(hexToRgb(hex).map((v) => v + (target - v) * p));
 }
-function withAlpha(hex, a) {
-  const [r, g, b] = hexToRgb(hex);
-  return `rgba(${r}, ${g}, ${b}, ${a})`;
+// Darken until the colour reads at 4.5:1 on every given background.
+function readableOn(hex, backgrounds) {
+  let out = hex;
+  for (let i = 0; i < 24 && backgrounds.some((bg) => contrast(out, bg) < 4.5); i += 1) out = shade(out, -0.08);
+  return out;
 }
 
-// The brand as CSS variables for a page root (portal.css reads them): the
-// accent on buttons with an ink colour that stays readable on it (dark text
-// on amber, white on navy), a darker shade for link text on white, a soft
-// tint for focus rings and notes, and the dark header colours.
+/**
+ * The brand as CSS variables for a portal root (pure):
+ *   --pt-brand        the accent (primary buttons, active marks)
+ *   --pt-brand-ink    text on the accent: white or near-black, whichever
+ *                     reads better (one of them always reaches 4.5:1)
+ *   --pt-brand-hover  the accent a little darker
+ *   --pt-brand-soft   a light tint (active navigation, selected rows)
+ *   --pt-brand-softer an even lighter tint (hero wash, notes)
+ *   --pt-brand-text   the accent darkened to 4.5:1 on white, the page
+ *                     background and the soft tint (links, icons, labels)
+ *   --pt-focus        the focus outline colour (= brand text)
+ *   --pt-dark / --pt-dark-ink  the brand's dark colour and the text on it
+ */
 export function brandVars(brand) {
   const b = brand || BRAND_FALLBACK;
-  const accent = b.primaryColor;
-  const ink = contrast(accent, '#0b0b0b') >= contrast(accent, '#ffffff') ? '#0b0b0b' : '#ffffff';
-  let text = accent;
-  for (let i = 0; i < 8 && contrast(text, '#ffffff') < 4.5; i += 1) text = shade(text, -0.12);
+  const accent = HEX.test(b.primaryColor) ? b.primaryColor : BRAND_FALLBACK.primaryColor;
+  const dark = HEX.test(b.darkColor) ? b.darkColor : BRAND_FALLBACK.darkColor;
+  const ink = contrast(accent, '#ffffff') >= contrast(accent, '#0b0b0b') ? '#ffffff' : '#0b0b0b';
+  const soft = shade(accent, 0.88);
+  const softer = shade(accent, 0.95);
+  const text = readableOn(accent, ['#ffffff', '#f4f6f9', soft]);
+  const darkInk = contrast(dark, '#ffffff') >= contrast(dark, '#0b0b0b') ? '#ffffff' : '#0b0b0b';
   return {
-    '--portal-accent': accent,
-    '--portal-accent-ink': ink,
-    '--portal-accent-hover': shade(accent, -0.1),
-    '--portal-accent-text': text,
-    '--portal-accent-soft': withAlpha(accent, 0.16),
-    '--portal-dark': b.darkColor,
-    '--portal-dark-2': shade(b.darkColor, 0.16),
+    '--pt-brand': accent,
+    '--pt-brand-ink': ink,
+    '--pt-brand-hover': shade(accent, ink === '#ffffff' ? -0.12 : -0.08),
+    '--pt-brand-soft': soft,
+    '--pt-brand-softer': softer,
+    '--pt-brand-text': text,
+    '--pt-focus': text,
+    '--pt-dark': dark,
+    '--pt-dark-ink': darkInk,
+    '--pt-dark-muted': darkInk === '#ffffff' ? 'rgba(255, 255, 255, 0.78)' : 'rgba(11, 11, 11, 0.74)',
+    '--pt-dark-line': darkInk === '#ffffff' ? 'rgba(255, 255, 255, 0.16)' : 'rgba(11, 11, 11, 0.14)',
   };
 }
 
@@ -105,15 +140,24 @@ export function brandVars(brand) {
 // Provider
 // ---------------------------------------------------------------------------
 
+const RECHECK_AFTER_MS = 5 * 60 * 1000;
+
 export function PortalAuthProvider({ children }) {
-  const [me, setMe] = useState(null);
+  const [me, setMeState] = useState(null);
   const [loading, setLoading] = useState(true);
   const [publicBrand, setPublicBrand] = useState(null);
+  // Why the sign-in page is shown: '' | 'expired' | 'signed_out' | 'signed_out_all'.
+  const [notice, setNotice] = useState('');
+  const meRef = useRef(null);
+  const lastCheck = useRef(0);
+  const setMe = useCallback((v) => {
+    meRef.current = v;
+    setMeState(v);
+  }, []);
 
-  // Public branding, once per load (also served from the HTTP cache).
   useEffect(() => {
     let live = true;
-    api
+    papi
       .get('/api/portal/brand')
       .then((b) => live && setPublicBrand(cleanBrand(b)))
       .catch(() => live && setPublicBrand(cleanBrand(null)));
@@ -127,69 +171,129 @@ export function PortalAuthProvider({ children }) {
     brandName = brand.companyName;
   }, [brand]);
 
-  // Several /me reads can be in flight at once (the mount read without a
-  // cookie and the one right after a magic-link exchange): only the latest
-  // call's answer counts, so a late 401 never undoes a fresh login.
+  // Several /me reads can be in flight (the first read and the one after a
+  // sign-in): only the latest answer counts, so a late 401 never undoes a
+  // fresh sign-in.
   const seq = useRef(0);
   const refresh = useCallback(async () => {
     const n = (seq.current += 1);
+    lastCheck.current = Date.now();
     try {
-      const data = await api.get('/api/portal/me');
+      const data = await papi.get('/api/portal/me');
       if (n === seq.current) setMe(data);
       return data;
-    } catch {
-      // 401 (no cookie, expired, password changed elsewhere) just means
-      // "logged out"; api.js never redirects, PortalProtected does.
-      if (n === seq.current) setMe(null);
+    } catch (err) {
+      if (n === seq.current) {
+        // A network failure keeps what is on screen; a 401 means signed out.
+        if (err.status === 401 || !meRef.current) {
+          if (err.status === 401 && meRef.current) setNotice('expired');
+          setMe(null);
+        }
+      }
       return null;
     } finally {
       if (n === seq.current) setLoading(false);
     }
-  }, []);
+  }, [setMe]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
 
-  // Each of these sets the cookie server-side and returns { next }; we load
-  // /me straight away so the protected pages render with data, not a flash
-  // of the login screen.
-  async function login(email, password) {
-    const r = await api.post('/api/portal/auth/login', { email, password });
-    await refresh();
-    return r;
-  }
+  // Any session route answering 401: the session is over.
+  useEffect(
+    () =>
+      onSessionExpired(() => {
+        if (!meRef.current) return;
+        seq.current += 1;
+        setNotice('expired');
+        setMe(null);
+      }),
+    [setMe]
+  );
 
-  // The magic "set up your payment" link (/portal/pay#t=…): the token from
-  // the URL fragment becomes a normal session (design §4.5).
-  async function loginWithPayLink(token) {
-    const r = await api.post('/api/portal/auth/paylink', { token });
-    await refresh();
-    return r;
-  }
+  // Back to an old tab: ask again whether the session still holds.
+  useEffect(() => {
+    function onShow() {
+      if (document.visibilityState === 'visible' && meRef.current && Date.now() - lastCheck.current > RECHECK_AFTER_MS) refresh();
+    }
+    document.addEventListener('visibilitychange', onShow);
+    window.addEventListener('focus', onShow);
+    return () => {
+      document.removeEventListener('visibilitychange', onShow);
+      window.removeEventListener('focus', onShow);
+    };
+  }, [refresh]);
 
-  async function setPassword(mode, token, password) {
-    const url = mode === 'reset' ? '/api/portal/auth/reset' : '/api/portal/auth/set-password';
-    const r = await api.post(url, { token, password });
-    await refresh();
-    return r;
-  }
+  // Each sets the cookie server-side and answers {next}; /me is read straight
+  // away so the pages render with data, not a flash of the sign-in form.
+  const login = useCallback(
+    async (email, password, next) => {
+      const r = await papi.post('/api/portal/auth/login', { email, password, ...(next ? { next } : {}) });
+      setNotice('');
+      await refresh();
+      return r;
+    },
+    [refresh]
+  );
 
-  async function logout() {
+  // The emailed "set up your payment" link (/portal/pay#t=…) → a pay session.
+  const loginWithPayLink = useCallback(
+    async (token) => {
+      const r = await papi.post('/api/portal/auth/paylink', { token });
+      setNotice('');
+      await refresh();
+      return r;
+    },
+    [refresh]
+  );
+
+  // Set-password (invite) and reset links. `next` is the link's ?next= (for
+  // example /setup?contract=…), which the server turns into a portal path.
+  const setPassword = useCallback(
+    async (mode, token, password, next) => {
+      const url = mode === 'reset' ? '/api/portal/auth/reset' : '/api/portal/auth/set-password';
+      const r = await papi.post(url, { token, password, ...(next ? { next } : {}) });
+      setNotice('');
+      await refresh();
+      return r;
+    },
+    [refresh]
+  );
+
+  const logout = useCallback(async () => {
     try {
-      await api.post('/api/portal/auth/logout');
+      await papi.post('/api/portal/auth/logout');
     } catch {
       /* the cookie is cleared or already gone either way */
     }
-    seq.current += 1; // a /me read still in flight must not log back in
+    seq.current += 1; // a /me read still in flight must not sign back in
+    setNotice('signed_out');
     setMe(null);
-  }
+  }, [setMe]);
 
-  return (
-    <PortalAuthCtx.Provider value={{ me, loading, brand, brandReady: Boolean(publicBrand || me), refresh, login, loginWithPayLink, setPassword, logout }}>
-      {children}
-    </PortalAuthCtx.Provider>
+  // Every session and every emailed pay link of the account ends.
+  const logoutAll = useCallback(async () => {
+    await papi.post('/api/portal/auth/logout-all');
+    seq.current += 1;
+    setNotice('signed_out_all');
+    setMe(null);
+  }, [setMe]);
+
+  // Profile changes (name, phone) without another round trip.
+  const patchMe = useCallback(
+    (fields) => {
+      if (!meRef.current) return;
+      setMe({ ...meRef.current, ...fields });
+    },
+    [setMe]
   );
+
+  const value = useMemo(
+    () => ({ me, loading, brand, brandReady: Boolean(publicBrand || me), notice, clearNotice: () => setNotice(''), refresh, login, loginWithPayLink, setPassword, logout, logoutAll, patchMe }),
+    [me, loading, brand, publicBrand, notice, refresh, login, loginWithPayLink, setPassword, logout, logoutAll, patchMe]
+  );
+  return <PortalAuthCtx.Provider value={value}>{children}</PortalAuthCtx.Provider>;
 }
 
 export function usePortalAuth() {
@@ -201,7 +305,7 @@ export function useBrand() {
   return (ctx && ctx.brand) || BRAND_FALLBACK;
 }
 
-// "Set up payment · Apex Surveillance" in the browser tab.
+/** "Billing · Northwind Home Security" in the browser tab. */
 export function usePortalTitle(page) {
   const brand = useBrand();
   useEffect(() => {
@@ -210,32 +314,26 @@ export function usePortalTitle(page) {
 }
 
 // ---------------------------------------------------------------------------
-// Session scope and welcome-packet wording (shared by the home and pay pages)
+// Session scope (shared by the shell and the pay page)
 // ---------------------------------------------------------------------------
 
-// GET /me carries `scope`: 'pay' for a session opened through the magic
-// "set up your payment" link (design §4.5), which covers payment setup only.
-// Document downloads, the card settings (billing portal) and reminders
-// answer 403 password_required until the homeowner creates a password, so
-// the pages hide those controls and point at "Create a password" instead.
-// An older server sends no scope: that is a full session.
+// GET /me → scope 'pay': a session opened by the emailed "set up your payment"
+// link. It covers the pay page only (§5.4); everything else answers 403
+// password_required until the homeowner signs in with a password.
 export function isPayScope(me) {
   return Boolean(me && me.scope === 'pay');
 }
 
-// What unlocks the rest of the account for a pay-link session: a homeowner
-// who already has a password logs in with it; anyone else creates one
-// (the forgot/reset flow doubles as "create a password").
+// The way to a full account from a pay-link session: sign in with the
+// password, or create one first (the forgot-password page emails a link).
 export function unlockAction(me) {
-  if (me && me.hasPassword) return { to: '/portal/login', label: 'Log in with your password', verb: 'Log in with your password' };
-  return { to: '/portal/forgot', label: 'Create a password', verb: 'Create a password' };
+  if (me && me.hasPassword) return { to: '/portal/login', label: 'Sign in for your full account' };
+  return { to: '/portal/forgot', label: 'Create a password for your full account' };
 }
 
 // Whether the welcome packet is emailed when the first payment lands
-// (Setting.alarm.sendWelcomePacketOnActivation, exposed to the portal as
-// `welcomePacketOnActivation` on the contract payload; /me is read as a
-// fallback). Only an explicit false switches the promise off: an older
-// server sends no flag, and the setting defaults to on.
+// (Settings → sendWelcomePacketOnActivation, on the contract payload). Only an
+// explicit false turns the promise off.
 export function welcomePacketFollowsPayment(contract, me) {
   if (contract && typeof contract.welcomePacketOnActivation === 'boolean') return contract.welcomePacketOnActivation;
   if (me && typeof me.welcomePacketOnActivation === 'boolean') return me.welcomePacketOnActivation;
@@ -243,11 +341,11 @@ export function welcomePacketFollowsPayment(contract, me) {
 }
 
 // ---------------------------------------------------------------------------
-// Small display helpers shared by the portal pages
+// Links, tokens and return paths
 // ---------------------------------------------------------------------------
 
-// One-time tokens arrive in the URL fragment (#t=…), which browsers never
-// send to a server, so they stay out of access logs and Referer headers.
+// One-time tokens arrive in the URL fragment (#t=…), which browsers never send
+// to a server, so they stay out of access logs and Referer headers.
 export function readHashToken(hash = window.location.hash) {
   try {
     const m = /(?:^#|&)t=([^&]+)/.exec(hash || '');
@@ -265,66 +363,74 @@ export function stripHash() {
   }
 }
 
-// api.js errors keep the short code in err.message and the server's body in
-// err.data; homeowners should see the sentence, never "invalid_state".
-const FRIENDLY = {
-  invalid_credentials: 'The email or password is incorrect.',
-  account_locked: 'Too many failed attempts. Try again in a few minutes, or reset your password.',
+/**
+ * A portal page to return to after signing in, or '' (pure). Only plain
+ * /portal paths: never another site, never the sign-in pages themselves.
+ * @param {string} p "/portal/billing?contract=…"
+ */
+export function safeReturnPath(p) {
+  const s = String(p || '').trim();
+  if (!/^\/portal(\/|\?|$)/.test(s)) return '';
+  if (/^\/portal\/(login|forgot|set-password|reset)(\/|\?|$)/.test(s)) return '';
+  if (s.includes('..') || s.includes('//') || /%2e|%2f|\\/i.test(s) || s.includes('#')) return '';
+  return s;
+}
+
+/** "/portal/login?next=…" for a page the session was lost on (pure). */
+export function loginPathFor(location) {
+  const here = safeReturnPath(`${(location && location.pathname) || ''}${(location && location.search) || ''}`);
+  return here && here !== '/portal' ? `/portal/login?next=${encodeURIComponent(here)}` : '/portal/login';
+}
+
+// ---------------------------------------------------------------------------
+// Error sentences
+// ---------------------------------------------------------------------------
+
+// api errors keep the short code in err.message and the server's body in
+// err.data; homeowners read a sentence, never "invalid_state". The server's
+// own message is used when it has one (they are written for homeowners),
+// except for the codes below, whose wording is better here.
+const OWN_WORDS = {
+  network_error: 'We could not reach the server. Check your connection and try again.',
+  server_error: 'Something went wrong on our side. Please try again in a few minutes.',
+  upstream_error: 'Something went wrong on our side. Please try again in a few minutes.',
+  unauthenticated: 'Your session has ended. Please sign in again.',
+  session_expired: 'Your session has ended. Please sign in again.',
+  password_required: 'Sign in with your password to open this part of your account.',
+  not_found: 'We could not find that on your account.',
+  not_configured: () => `This is not available online right now. Please call ${brandName}.`,
+};
+const FALLBACK_WORDS = {
+  invalid_credentials: 'The email or password is not right.',
   rate_limited: 'Too many attempts. Please wait a few minutes and try again.',
+  wrong_password: 'That password is not right.',
+  reauth_required: 'Enter your password to continue.',
   invalid_token: 'This link has expired or was already used.',
-  weak_password: 'Choose a longer password (at least 10 characters).',
-  not_configured: () => `Online payments are not available yet. ${brandName} will be in touch.`,
-  stripe_catalog_mismatch: 'Online payments are temporarily unavailable. Please try again later.',
-  already_subscribed: 'Your monthly payment is already set up.',
-  package_missing: () => `We are confirming your monitoring package. ${brandName} will be in touch.`,
-  no_customer: 'There is no card on file yet.',
-  not_found: 'We could not find that agreement on your account.',
-  unauthenticated: 'Your session has ended. Please log in again.',
-  session_expired: 'Your session has ended. Please log in again.',
-  password_required: 'Create a password to open this part of your account: use the "Create a password" link on this page.',
-  'Failed to fetch': 'Could not reach the server. Check your connection and try again.',
+  weak_password: 'Use at least 10 characters.',
+  link_not_needed: 'This link is no longer needed. Sign in to see your account.',
 };
 
+/**
+ * The sentence to show for an API error (pure apart from the brand name).
+ * @param {Error & {data?: object, status?: number}} err
+ * @param {string} [fallback]
+ */
 export function errText(err, fallback = 'Something went wrong. Please try again.') {
   if (!err) return fallback;
-  const code = err.message || '';
-  const friendly = FRIENDLY[code];
-  if (friendly) return typeof friendly === 'function' ? friendly() : friendly;
-  if (err.data && err.data.message) return err.data.message;
+  const code = (err.data && err.data.error) || err.message || '';
+  if (code === 'account_locked') {
+    const wait = err.data && err.data.retryAfter ? waitFor(err.data.retryAfter) : 'a few minutes';
+    return `Too many wrong passwords. For your security, try again in ${wait}, or reset your password.`;
+  }
+  const own = OWN_WORDS[code];
+  if (own) return typeof own === 'function' ? own() : own;
+  if (err.data && typeof err.data.message === 'string' && err.data.message.trim()) return sentence(err.data.message);
+  if (FALLBACK_WORDS[code]) return FALLBACK_WORDS[code];
+  if (err.status >= 500) return OWN_WORDS.server_error;
   return fallback;
 }
 
-function safeTz(tz) {
-  if (!tz) return undefined;
-  try {
-    new Intl.DateTimeFormat('en-CA', { timeZone: tz });
-    return tz;
-  } catch {
-    return undefined;
-  }
-}
-
-// "November 3, 2026" in the business timezone (falls back to the browser's).
-export function fmtDate(d, tz) {
-  if (!d) return '';
-  const date = d instanceof Date ? d : new Date(d);
-  if (Number.isNaN(date.getTime())) return '';
-  return new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: 'long', day: 'numeric', timeZone: safeTz(tz) }).format(date);
-}
-
-// "Nov 3, 2026" for dense table rows.
-export function fmtShortDate(d, tz) {
-  if (!d) return '';
-  const date = d instanceof Date ? d : new Date(d);
-  if (Number.isNaN(date.getTime())) return '';
-  return new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: 'short', day: 'numeric', timeZone: safeTz(tz) }).format(date);
-}
-
-// Day of the month for `d` in `tz`, as "3rd" / "21st" / "30th".
-export function dayOrdinal(d, tz) {
-  const date = d instanceof Date ? d : new Date(d || Date.now());
-  const n = Number(new Intl.DateTimeFormat('en-CA', { day: 'numeric', timeZone: safeTz(tz) }).format(date));
-  const mod100 = n % 100;
-  const suffix = mod100 >= 11 && mod100 <= 13 ? 'th' : { 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th';
-  return `${n}${suffix}`;
+/** The field an error points at (err.data.field), or ''. */
+export function errField(err) {
+  return (err && err.data && typeof err.data.field === 'string' && err.data.field) || '';
 }

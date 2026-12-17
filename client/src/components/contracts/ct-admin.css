@@ -249,3 +249,31 @@
   font-weight: 500;
   white-space: nowrap;
 }
+
+/* Project picker (MultiSelect) inside a list toolbar (Contracts, Clients,
+   Revenue): the global `.toolbar input` rule (min-width 160px) would also
+   size the picker's checkboxes and search box, squeezing the project names
+   into a sliver. Keep them at their natural size. */
+.toolbar .multiselect-option input {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 0;
+}
+.toolbar .multiselect-search {
+  width: 100%;
+  min-width: 0;
+}
+.toolbar .multiselect-option span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* The global `button:hover` gradient would turn the white picker button and
+   its text-style "Select all" / "Clear" links purple, hiding their text. */
+.toolbar .multiselect-control:hover {
+  background: var(--panel);
+  box-shadow: var(--shadow-xs);
+}
+.toolbar .multiselect-actions button:hover {
+  background: var(--accent);
+  box-shadow: none;
+}

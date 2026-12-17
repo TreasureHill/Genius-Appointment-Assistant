@@ -728,7 +728,32 @@ button.ct-iconbtn svg {
   }
 }
 
-/* Package-mix horizontal bars reuse .ct-bar-row; the swatch keys the legend. */
+/* Package mix: label and numbers on one line, the bar under them; the
+   swatch keys the bar colour (the label carries the meaning). */
+.rv-mix {
+  display: grid;
+  gap: 12px;
+}
+.rv-mix-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.rv-mix-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rv-mix-hint {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.rv-mix-row .rv-bar {
+  margin-top: 4px;
+}
 .ct-swatch {
   width: 10px;
   height: 10px;
@@ -756,4 +781,22 @@ button.ct-iconbtn svg {
   .tiles.ct-kpis {
     grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
   }
+}
+
+/* Lot picker rows (NewContractModal): the lot text keeps at least 240 px;
+   on a phone the closing flag, contract number and status move under it
+   instead of squeezing it to one word per line. */
+.ct-lot-pick .ct-lot-pick-row {
+  flex-wrap: wrap;
+}
+.ct-lot-pick-sum {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.ct-lot-pick-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-left: auto;
 }

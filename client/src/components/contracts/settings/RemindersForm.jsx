@@ -309,7 +309,7 @@ export default function RemindersForm({ alarm = {}, onSaved, onReload, onDirty, 
       <Section
         title="Email hours"
         id="rm-hours"
-        hint="Scheduled reminder emails (upcoming payment, card expiring, payment set-up nudges and failed-payment reminders) only go out on the days and between the times below. The reminder worker checks every hour at :23; an email that falls due outside these hours waits for the first check inside them, and an upcoming-payment reminder whose charge comes first is skipped. Emails a person or an event triggers (portal invites, pay links, receipts, welcome packets, staff alerts) are not held by these hours. Signing requests come from DocuSign, not from here."
+        hint="Scheduled reminder emails (upcoming payment, card expiring, payment set-up nudges and failed-payment reminders) only go out on the days and between the times below. The reminder worker checks every hour at :23; an email that falls due outside these hours waits for the first check inside them, and an upcoming-payment reminder whose charge comes first is skipped. Emails a person or an event triggers (portal invites, pay links, receipts, welcome packets, staff alerts) are not held by these hours. Signing emails and their reminders follow the Signing tab."
       >
         <HoursTimezone timezone={timezone} timezoneSource={timezoneSource} />
         {form.sendWindows ? (

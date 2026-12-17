@@ -301,11 +301,20 @@ t('clientsSummary tiles', () => {
     awaitingPayment: 1,
     active: 2,
     pastDue: 1,
-    documentsMissing: 2,
+    // AK4 only: AK2 has its welcome packet, and a code sheet is never stored (§4.6).
+    documentsMissing: 1,
     inProgress: 0,
   });
   // The "In progress" count (drafts + sent) is counted by clientsRows and passed in.
   assert.strictEqual(a.clientsSummary(rows, { inProgress: 3 }).inProgress, 3);
+});
+t('clientsSummary: a missing code sheet never counts as a missing document (made on demand, never stored, §4.6)', () => {
+  const rows = [
+    { status: 'active', alarm: { documents: { welcomePacket: 'w' } } },
+    { status: 'past_due', alarm: { documents: { welcomePacket: 'w', codeSheet: null } } },
+    { status: 'unpaid', alarm: { documents: { codeSheet: 'c' } } },
+  ];
+  assert.strictEqual(a.clientsSummary(rows).documentsMissing, 1, 'only the account without a welcome packet');
 });
 t('clientsFilter: signed statuses by default, status=all lifts it, extra filters validated', () => {
   const f = a.clientsFilter({}, NOW);
@@ -317,7 +326,7 @@ t('clientsFilter: signed statuses by default, status=all lifts it, extra filters
   assert.deepStrictEqual(g.$and, [
     { 'alarm.installationStatus': 'installed' },
     { 'alarm.accountNumber': { $nin: ['', null] } },
-    { $or: [{ 'alarm.documents.welcomePacket': null }, { 'alarm.documents.codeSheet': null }] },
+    { 'alarm.documents.welcomePacket': null },
   ]);
   assert.ok(Array.isArray(g.$or), 'the text search keeps its own $or');
   assert.strictEqual(g.project, P1);

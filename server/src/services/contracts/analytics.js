@@ -591,8 +591,10 @@ function clientsSummary(rows = [], { inProgress = 0 } = {}) {
     if (c.status === 'awaiting_payment') s.awaitingPayment += 1;
     if (c.status === 'active') s.active += 1;
     if (DELINQUENT.includes(c.status)) s.pastDue += 1;
+    // Only the welcome packet can be missing: the code sheet is made on
+    // demand and never stored (clients-portal-design §4.6).
     const docs = a.documents || {};
-    if (BILLING_LIVE.includes(c.status) && (!docs.welcomePacket || !docs.codeSheet)) s.documentsMissing += 1;
+    if (BILLING_LIVE.includes(c.status) && !docs.welcomePacket) s.documentsMissing += 1;
   }
   return s;
 }
@@ -627,7 +629,8 @@ function clientsFilter(f = {}, now = new Date()) {
     extra.push(account === '1' ? { 'alarm.accountNumber': { $nin: ['', null] } } : { 'alarm.accountNumber': { $in: ['', null] } });
   }
   if (pick('docs', ['missing'], 'docs must be "missing"')) {
-    extra.push({ $or: [{ 'alarm.documents.welcomePacket': null }, { 'alarm.documents.codeSheet': null }] });
+    // The welcome packet only, like clientsSummary (§4.6: no stored code sheet).
+    extra.push({ 'alarm.documents.welcomePacket': null });
   }
   if (extra.length) filter.$and = [...(filter.$and || []), ...extra];
   return filter;

@@ -1,4 +1,4 @@
-import { Fragment } from 'react';
+import { Fragment, Suspense, lazy } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from './auth.jsx';
 import Layout from './components/Layout.jsx';
@@ -28,8 +28,19 @@ import ContractDetail from './pages/ContractDetail.jsx';
 import ContractSigningReturn from './pages/ContractSigningReturn.jsx';
 import Users from './pages/Users.jsx';
 import Account from './pages/Account.jsx';
-import PortalApp from './portal/PortalApp.jsx';
 import NotFound from './pages/NotFound.jsx';
+
+// The homeowner portal is its own chunk (§5.1), so staff never download it.
+const PortalApp = lazy(() => import('./portal/PortalApp.jsx'));
+
+// What shows while the portal chunk loads (its stylesheet comes with it).
+function PortalFallback() {
+  return (
+    <div role="status" aria-live="polite" style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: '#f4f6f9', color: '#5b6475', fontSize: 15 }}>
+      Loading…
+    </div>
+  );
+}
 
 // Signed in, and with a password of their own: until then every staff
 // route shows "Set your password" (the server refuses the rest with 403
@@ -94,7 +105,14 @@ export default function App() {
       <Route path="/login" element={<Login />} />
       {/* Homeowner portal: its own login and session, so it sits outside the
           admin Protected layout (whose catch-all would bounce it to /login). */}
-      <Route path="/portal/*" element={<PortalApp />} />
+      <Route
+        path="/portal/*"
+        element={
+          <Suspense fallback={<PortalFallback />}>
+            <PortalApp />
+          </Suspense>
+        }
+      />
       {/* In-person signing return: the PURCHASER is holding the device here,
           so it gets a bare page (no admin navigation) even though the staff
           session is what lets it talk to the API. */}
@@ -135,6 +153,7 @@ export default function App() {
             the dynamic contract page so the intent is explicit. */}
         <Route path="/contracts" element={monitoring(<Contracts />)} />
         <Route path="/contracts/clients" element={monitoring(<Clients />)} />
+        <Route path="/contracts/clients/new" element={monitoring(<Clients wizard />)} />
         <Route path="/contracts/revenue" element={monitoring(<Revenue />, 'manager')} />
         <Route path="/contracts/settings" element={monitoring(<MonitoringSettings />, 'manager')} />
         <Route path="/contracts/:id" element={monitoring(<ContractDetail />)} />
