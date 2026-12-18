@@ -22,6 +22,8 @@ const PRINTED = [
   { key: 'email', label: 'Email', from: 'brand' },
   { key: 'monitoringCentreName', label: 'Monitoring centre name', from: 'brand' },
   { key: 'monitoringCentrePhone', label: 'Monitoring centre phone', from: 'brand' },
+  // Optional (R6-08): printed only when set, so blank is never "missing".
+  { key: 'monitoringCentreCertification', label: 'Monitoring centre certification', from: 'brand', optional: true },
   { key: 'privacyContact', label: 'Privacy contact', from: 'alarm' },
 ];
 const LIMITS = { falseAlarmFeeText: 600, privacyContact: 200, note: 1000 };
@@ -286,13 +288,20 @@ export default function AgreementLegalCard({ alarm = {}, onSaved, onDirty, onNav
         <dl className="cts-facts">
           {PRINTED.map((row) => {
             const value = row.from === 'brand' ? String(brand[row.key] || '') : String(alarm.privacyContact || '');
-            const isMissing = missing.includes(row.key) || !value.trim();
-            const isExample = !isMissing && row.from === 'brand' && defaults[row.key] && value === String(defaults[row.key]);
+            const isBlank = !value.trim();
+            const isMissing = missing.includes(row.key) || (isBlank && !row.optional);
+            const isExample = !isMissing && !isBlank && row.from === 'brand' && defaults[row.key] && value === String(defaults[row.key]);
             return (
               <div key={row.key}>
                 <dt>{row.label}</dt>
                 <dd>
-                  {isMissing ? <StatusChip tone="err">Missing</StatusChip> : <span style={{ whiteSpace: 'pre-line' }}>{value}</span>}
+                  {isMissing ? (
+                    <StatusChip tone="err">Missing</StatusChip>
+                  ) : isBlank ? (
+                    <span className="muted">None. The agreement says nothing about certification.</span>
+                  ) : (
+                    <span style={{ whiteSpace: 'pre-line' }}>{value}</span>
+                  )}
                   {isExample && (
                     <StatusChip tone="warn" title="This is the value the app ships with. Replace it with your own in Branding.">
                       Built-in example

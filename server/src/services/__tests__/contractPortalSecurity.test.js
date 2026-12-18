@@ -1135,7 +1135,9 @@ t('code sheet: the password every time, generated and never stored, logged with 
     assert.strictEqual((await call('POST', path, { token, body: { password: RIGHT, verbal: false } })).status, 200);
     assert.strictEqual((await call('POST', `${path}?verbal=0`, { token, body: { password: RIGHT } })).status, 200);
     const by = { actor: 'homeowner', actorName: 'jane@example.com', log: false };
-    assert.deepStrictEqual(w.sheets, [{ ...by, verbal: true }, { ...by, verbal: false }, { ...by, verbal: false }]);
+    assert.deepStrictEqual(w.sheets.map(({ meta: _m, ...o }) => o), [{ ...by, verbal: true }, { ...by, verbal: false }, { ...by, verbal: false }]);
+    // W1: the render gets where the request came from, for its codes_viewed.
+    assert.deepStrictEqual(w.sheets.map((o) => [o.meta.userAgent, Boolean(o.meta.ip)]), [[UA, true], [UA, true], [UA, true]]);
     const generated = w.events.filter((e) => e.type === 'document_generated');
     assert.deepStrictEqual(generated.map((e) => ({ ...e.meta, ip: Boolean(e.meta.ip) })), [
       { kind: 'code_sheet', stored: false, via: 'portal', ip: true, userAgent: UA },
@@ -1159,13 +1161,73 @@ t('proof of monitoring: generated on demand for an active agreement whose monito
     assert.strictEqual(r.status, 200);
     assert.strictEqual(r.headers.get('content-disposition'), 'attachment; filename="GA-2026-00071-proof-of-monitoring.pdf"');
     assert.strictEqual(r.body.toString(), '%PDF-1.4 proof');
-    assert.deepStrictEqual(w.proofs, [{ actor: 'homeowner', actorName: 'jane@example.com' }]);
+    assert.deepStrictEqual(w.proofs.map(({ meta: _m, ...o }) => o), [{ actor: 'homeowner', actorName: 'jane@example.com' }]);
+    assert.deepStrictEqual([w.proofs[0].meta.userAgent, Boolean(w.proofs[0].meta.ip)], [UA, true], 'W1: the letter is logged with the IP and browser');
     r = await call('GET', `/contracts/${ID.canceled}/documents/proof_of_monitoring`, { token });
     assert.deepStrictEqual([r.status, r.json.error], [409, 'invalid_state']);
     w.contracts[ID.mine].monitoringStartedAt = null;
     r = await call('GET', `/contracts/${ID.mine}/documents/proof_of_monitoring`, { token });
     assert.deepStrictEqual([r.status, r.json.message], [409, 'Your proof of monitoring letter is available once monitoring is live']);
     assert.strictEqual(w.proofs.length, 1);
+  }));
+
+// W1: the real render (contractDocuments) behind the portal routes, with only
+// the templates and the codes box stubbed. The reveal is audited by the real
+// codes.auditCodesViewed, so these are the events staff read.
+t('activity (W9): a custom client reads "System connected", older events included; a builder lot still reads "System installed"', () => {
+  const at = new Date('2026-12-16T15:00:00Z');
+  const ev = { type: 'installed', createdAt: at, meta: { installedBy: 'Sam Example' } };
+  assert.deepStrictEqual(h.activityItem(ev), { at, type: 'installed', text: 'System installed' });
+  assert.strictEqual(h.activityItem(ev, { custom: true }).text, 'System connected');
+  assert.strictEqual(h.activityItem({ ...ev, meta: { connected: true } }).text, 'System connected', 'the server marked it');
+  assert.ok(!JSON.stringify(h.activityItem(ev, { custom: true })).includes('Sam Example'), 'staff names never reach the portal');
+});
+
+t('W1: a code sheet opened by the homeowner records the IP and browser in codes_viewed; the proof letter logs them too; no code value in any event', () =>
+  inWorld(async (w) => {
+    const docs = require('../contracts/contractDocuments');
+    const codesLib = require('../contracts/codes');
+    const saved = { docs: { ...docs._deps }, codes: { ...codesLib._deps } };
+    try {
+      const log = async (ev) => {
+        w.events.push({ ...ev, at: w.now });
+        return ev;
+      };
+      Object.assign(codesLib._deps, { AlarmContract: () => ({ updateOne: async () => ({ matchedCount: 1, modifiedCount: 1 }) }), logContractEvent: log, now: () => w.now });
+      Object.assign(docs._deps, {
+        getSetting: async () => w.setting,
+        codes: () => ({ revealCodes: async (id) => ({ ...codesIn(), version: Number(w.contracts[String(id)].alarm.codesVersion) }), auditCodesViewed: codesLib.auditCodesViewed }),
+        templates: () => ({ renderDocument: async (key) => Buffer.from(`%PDF-1.4 ${key}`) }),
+        logo: async () => null,
+        logContractEvent: log,
+        now: () => w.now,
+      });
+      portalRouter._deps.contractDocuments = () => docs;
+      const token = tokenFor(w.user());
+      for (const body of [{ password: RIGHT }, { password: RIGHT, verbal: false }]) {
+        const before = w.events.length;
+        const r = await call('POST', `/contracts/${ID.mine}/documents/code_sheet`, { token, body });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+        assert.strictEqual(r.body.toString(), '%PDF-1.4 code_sheet');
+        const mine = w.events.slice(before);
+        const viewed = mine.filter((e) => e.type === 'codes_viewed');
+        assert.strictEqual(viewed.length, 1, 'one codes_viewed per sheet');
+        assert.deepStrictEqual([viewed[0].actor, viewed[0].actorName, viewed[0].meta.via, viewed[0].meta.version], ['homeowner', 'jane@example.com', 'code_sheet', 1]);
+        assert.deepStrictEqual([viewed[0].meta.userAgent, Boolean(viewed[0].meta.ip)], [UA, true], 'codes_viewed carries the IP and browser');
+        const generated = mine.filter((e) => e.type === 'document_generated');
+        assert.deepStrictEqual(generated.map((e) => [e.meta.kind, e.meta.stored, e.meta.via, e.meta.userAgent, Boolean(e.meta.ip)]), [['code_sheet', false, 'portal', UA, true]]);
+      }
+      const before = w.events.length;
+      const proof = await call('GET', `/contracts/${ID.mine}/documents/proof_of_monitoring`, { token });
+      assert.strictEqual(proof.status, 200);
+      const letter = w.events.slice(before).filter((e) => e.type === 'document_generated');
+      assert.deepStrictEqual(letter.map((e) => [e.meta.kind, e.meta.stored, e.meta.userAgent, Boolean(e.meta.ip)]), [['proof_of_monitoring', false, UA, true]]);
+      const outbound = JSON.stringify(w.events.map(({ contract: _c, ...e }) => e));
+      for (const s of SECRETS) assert.ok(!outbound.includes(s), `leaked ${s}`);
+    } finally {
+      Object.assign(docs._deps, saved.docs);
+      Object.assign(codesLib._deps, saved.codes);
+    }
   }));
 
 t('sign-link: a fresh personal link only for a signer of a current agreement the app delivers', () =>

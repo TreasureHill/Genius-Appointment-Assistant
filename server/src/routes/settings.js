@@ -256,10 +256,11 @@ async function monitoringSections(s) {
       webhookSecretSet: Boolean(env.stripe.webhookSecret),
       taxRateSet: Boolean(env.stripe.taxRateId),
       priceOverridesSet: Boolean(env.stripe.priceBasic || env.stripe.priceSmart),
-      // The Test button runs the full catalog check; a healthy last check
-      // means the catalog matched then.
-      catalogOk: Boolean(env.stripe.configured && s.stripeHealth?.ok),
-      webhookUrl: `${env.appUrl}/api/webhooks/stripe`,
+      // The Test button runs the full catalog check, then the webhook
+      // endpoint check; "Prices match" is the catalog part alone
+      // (lastCatalogOk).
+      catalogOk: Boolean(env.stripe.configured && lastCatalogOk(s.stripeHealth)),
+      webhookUrl: stripeWebhookUrl(),
       // The events to tick on the Stripe webhook endpoint (refunds and
       // payment_action_required included, §3.1).
       webhookEvents: [...billing.HANDLED_EVENTS],
@@ -1513,12 +1514,60 @@ router.post('/alarm/packages/sync-stripe', handle(async (req, res) => {
 // ---- Provider health checks (Stripe, DocuSign: Alarm Monitoring; SMTP, Twilio,
 // Calendly: Genius Appointments; guarded by MANAGER_PATHS above) -------------------
 
+// The address Stripe must send events to (routes/webhooks.js, mounted at /api/webhooks).
+const stripeWebhookUrl = () => `${env.appUrl}/api/webhooks/stripe`;
+
+// "Prices match": the catalog part of the last check. A test can fail for the
+// webhook endpoint alone, so `ok` is not enough. Test connection stores the
+// catalog's answer as stripeHealth.catalogOk, which the Setting schema keeps
+// only once it has that field (Mongoose drops unknown fields). Without it, the
+// message tells: both writers (Test connection, Sync prices) say "catalog
+// matches" exactly when the catalog matched (stripeClient.verifyStripe).
+const CATALOG_MATCHED = /\bcatalog matches\b/;
+function lastCatalogOk(h) {
+  if (!h) return false;
+  if (typeof h.catalogOk === 'boolean') return h.catalogOk;
+  return Boolean(h.ok) || CATALOG_MATCHED.test(String(h.message || ''));
+}
+
+/**
+ * Pure: one Test connection answer from the key and catalog check
+ * (stripeClient.verifyStripe) and the webhook endpoint check
+ * (stripeClient.checkWebhookEndpoint, null when it did not run). The
+ * endpoint's problems (no endpoint, turned off, events missing) fail the
+ * test and join `problems`; its warnings (could not list, not https,
+ * duplicates) never do. `catalogOk` stays the catalog's own answer.
+ * @param {{ok: boolean, message: string, catalogOk?: boolean, problems?: string[]}} verify
+ * @param {{checked: boolean, problems: string[], warnings: string[], summary: string, missing: string[]}|null} webhook
+ * @returns {object} verify's fields plus ok, message, problems, warnings, webhook
+ */
+function stripeTestResult(verify, webhook) {
+  const v = verify || {};
+  const problems = [...(Array.isArray(v.problems) ? v.problems : [])];
+  if (!webhook) return { ...v, problems, warnings: [], webhook: null };
+  problems.push(...webhook.problems);
+  const ok = Boolean(v.ok) && webhook.problems.length === 0;
+  let message = String(v.message || '');
+  if (webhook.problems.length) message = `${message}; ${webhook.summary || 'the webhook endpoint needs attention'}`;
+  else if (webhook.checked) message = `${message}; the webhook endpoint sends every event the app needs`;
+  return { ...v, ok, message, problems, warnings: [...webhook.warnings], webhook };
+}
+
+// Settings → Stripe → Test connection: the key and the catalog, then the
+// webhook endpoint for stripeWebhookUrl() against billing.HANDLED_EVENTS
+// (docs/vps-deploy-runbook.md, "After you deploy this update"). The endpoint
+// is checked only when Stripe answered: not for a missing or refused key.
+// stripeHealth keeps the whole answer (Last check, the Dashboard); "Prices
+// match" reads the catalog part back with lastCatalogOk.
 router.post('/test/stripe', async (req, res) => {
   const verify = await stripeClient.verifyStripe(); // never throws, never echoes the key
+  const reached = env.stripe.configured && (verify.ok || (Array.isArray(verify.problems) && verify.problems.length > 0));
+  const webhook = reached ? await stripeClient.checkWebhookEndpoint({ url: stripeWebhookUrl(), events: [...billing.HANDLED_EVENTS] }) : null;
+  const result = stripeTestResult(verify, webhook);
   const s = await Setting.getSingleton();
-  s.stripeHealth = { ok: verify.ok, checkedAt: new Date(), message: verify.message };
+  s.stripeHealth = { ok: result.ok, checkedAt: new Date(), message: result.message, catalogOk: Boolean(verify.catalogOk) };
   await s.save();
-  res.json(verify);
+  res.json(result);
 });
 
 router.post('/test/docusign', async (req, res) => {
@@ -1716,4 +1765,7 @@ module.exports.alarmText = alarmText;
 module.exports.offerDefaultsInput = offerDefaultsInput;
 module.exports.AGREEMENT_TERMS_VERSION = AGREEMENT_TERMS_VERSION;
 module.exports.LEGAL_BRAND_FIELDS = LEGAL_BRAND_FIELDS;
+// Stripe Test connection: the answer and the "Prices match" flag (pure).
+module.exports.stripeTestResult = stripeTestResult;
+module.exports.lastCatalogOk = lastCatalogOk;
 module.exports._deps = deps;

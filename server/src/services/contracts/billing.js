@@ -3297,6 +3297,10 @@ module.exports = {
   recomputeBillingAggregates,
   afterBillingWrite,
   sendReceiptForPayment,
+  // The household test of a shared customer (§3.6), pure: also read by
+  // scripts/stripeSharedCustomers.js.
+  signerEmailsOf,
+  sameSigners,
   // Stripe-track extras (reconciler, admin "Email failure notice", tests)
   sendFailureForPayment,
   retryPendingEmails,

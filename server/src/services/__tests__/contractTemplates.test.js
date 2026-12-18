@@ -1273,6 +1273,8 @@ t('test sends are marked as tests, carry the sample welcome packet / agreement, 
   const none = await call('POST', '/email_welcome_packet/test', { to: 'me@example.com' });
   assert.strictEqual(none.status, 503);
   assert.strictEqual(none.json.error, 'not_configured');
+  // W3 / R4-05: the editor is told where the steps are, never a .env name.
+  assert.ok(/^Email sending is not set up yet\./.test(none.json.message) && !/RESEND_|SMTP_|\.env/.test(none.json.message), none.json.message);
   stubEmails({ configured: true });
   for (const to of ['', 'nope', 'a@b.c,d@e.f,g@h.i,j@k.l', ['x']]) {
     const r = await call('POST', '/email_welcome_packet/test', { to });

@@ -141,12 +141,26 @@ function fmtDate(d, tz) {
   });
 }
 
-// "December 14, 2026 at 10:05 AM EST" (security notices: when it happened).
+// "December 14, 2026 at 10:05 a.m." in the schedule timezone (security
+// notices: when it happened). House style, as the staff pages and the portal
+// print times (client fmt.js clockText): a.m. / p.m. after a no-break space,
+// no zone name. Only this helper: sendWindow.formatInTimezone ("9:00 AM
+// EDT", logs and the appointment module) is left as it is.
 function fmtDateTime(d, tz) {
   if (!d) return '';
   const date = d instanceof Date ? d : new Date(d);
   if (Number.isNaN(date.getTime())) return '';
-  return formatInTimezone(date, tz || DEFAULT_TIMEZONE, { weekday: undefined, month: 'long', day: 'numeric', year: 'numeric' });
+  const opts = { hourCycle: 'h23', month: 'long', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' };
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat('en-US', { ...opts, timeZone: tz || DEFAULT_TIMEZONE }).formatToParts(date);
+  } catch {
+    parts = new Intl.DateTimeFormat('en-US', { ...opts, timeZone: DEFAULT_TIMEZONE }).formatToParts(date);
+  }
+  const p = {};
+  for (const x of parts) if (x.type !== 'literal') p[x.type] = x.value;
+  const h = Number(p.hour) % 24;
+  return `${p.month} ${p.day}, ${p.year} at ${h % 12 === 0 ? 12 : h % 12}:${p.minute}\u00a0${h < 12 ? 'a.m.' : 'p.m.'}`;
 }
 
 // Date-only values (closing date, installed on) are stored at 12:00 UTC:

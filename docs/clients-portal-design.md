@@ -1,7 +1,8 @@
 # Alarm Monitoring v3 — custom clients, plan offers, cancel & restart, monitoring setup, portal, emails, documents, DocuSign checks
 
-Status: design v2 (after an adversarial review against the code and the legal
-research), December 2026. Scope: the **Alarm Monitoring** module. Genius
+Status: as built, December 2026 (design v2 after an adversarial review against
+the code and the legal research, then updated where the code review changed the
+behaviour: see *Changes after review* at the end). Scope: the **Alarm Monitoring** module. Genius
 Appointments (SMTP emails, Calendly, projects/lots screens) must not change
 behaviour, except that shared screens must tolerate a contract with no lot.
 
@@ -113,6 +114,15 @@ tolerate `lot/project: null`; project filters gain a “Custom clients” bucket
 (1–12). **Catalog keys may not start with `c_`.** The old constants
 `packageBasic/packageSmart` stay until S2 switches the radios (§14).
 
+The Plans and pricing save (`PATCH /api/settings/alarm/packages`) refuses two
+changes. Deleting a catalog plan that a contract still uses answers 409 naming
+the plan by its label (switch it off instead: it is no longer offered and those
+contracts keep it). A new tax rate while sent agreements, or signed agreements
+waiting for payment, show the current one answers 409 `invalid_state`, field
+`taxBps`, naming at most 5 contract numbers (“and N more”). Drafts are priced
+again at send, custom plans never block, switching a plan off is always
+allowed, and live subscriptions keep the Stripe tax rate they started with.
+
 ### 2.2 The offer
 
 `offer: [{ key, source: 'catalog'|'custom', label, desc, unitCents }]` (max 6):
@@ -171,6 +181,13 @@ schema validator accepts `null`, a catalog key, or a key in this document's
 * Split `assertCatalog` (`stripeClient.js` ~278–295) into `requireTaxRate()`
   (always) and `requirePrice(key)` (catalog mode only). Unsynced/disabled plans
   never block other checkouts.
+* `requireTaxRate()` wants `STRIPE_TAX_RATE_ID` to be an active, exclusive
+  Stripe tax rate with exactly the Settings percentage, in the current mode
+  (`taxRateProblems`). Otherwise checkout is refused with
+  `stripe_catalog_mismatch` (“Online payment is temporarily unavailable (Stripe
+  tax rate check failed)”). A tax change therefore needs a new tax rate id:
+  *Sync prices to Stripe* (`stripeBootstrap.ensureTaxRate`) finds or creates
+  one with the new percentage and shows its id.
 
 ---
 
@@ -211,8 +228,10 @@ schema validator accepts `null`, a catalog key, or a key in this document's
   `payment_intent`, or by `charge` when the payment type is `charge`;
   `metadata.contractId`; idempotency key `cancel-refund-<contractId>-<invoiceId>`.
   The existing refund webhook keeps `totalPaidCents` net — the route never
-  adjusts totals. Add `refund.updated`, `refund.failed`,
-  `invoice.payment_action_required` to `HANDLED_EVENTS` and the Settings list.
+  adjusts totals. `refund.updated`, `refund.failed` and
+  `invoice.payment_action_required` are in `HANDLED_EVENTS` (16 events) and
+  the Settings list; *Test connection* checks that the Stripe endpoint sends
+  every one of them (§10).
 * Refund failure: contract stays canceled, `cancel.refundStatus = 'failed'`,
   event `refund_failed`, `200 {ok: true, refund: {ok: false, message}}`.
 * Every refund: event `refund_issued` + admin alert (amount, kind, staff name).
@@ -236,7 +255,23 @@ rule, endsAt}, minimum: {when, refund, reason}, recommended: {when, refund}}`.
   * `direct_cooling_off` — direct agreement and now < copy received + 10 days;
   * `direct_no_copy` — direct, no copy recorded, now < signedAt + 1 year;
   * `internet_no_copy` — remote, copy not delivered within 15 days, now < signedAt + 30 days;
-  * `late_start` — `monitoringStartedAt` empty and now > signedAt + 30 days (until it starts).
+  * `late_start` — opens only when a recorded `monitoringStartedAt` is later
+    than signedAt + 30 days (open from day 30 until that start). With no start
+    date recorded it never opens; past day 30 it is `unconfirmed`: a staff
+    warning on the contract and in the Cancel dialog, and `review` terms in the
+    portal (§3.5).
+  * Windows are judged on the **notice day** (the portal request, the staff
+    `noticeOn`, or the recorded cancel), not the day staff press the button.
+  * The copy-based windows (`direct_cooling_off`, `direct_no_copy`,
+    `internet_no_copy`) apply only to contracts signed on or after
+    `Setting.alarm.setupFeatureStartedAt`, unless a copy date is known
+    (`documents.copyReceivedAt` / `copySentAt`): older contracts never
+    recorded their copy.
+  * Windows of agreements not sent with the published agreement are warnings
+    only.
+  * Charges made after the notice are refunded in full whatever staff choose
+    (`afterNoticeSplit`). One-off invoices are kept apart (`otherPayments`) and
+    refunded only when staff include them (`includeOtherPayments`).
   When open, anything other than `when: now` + `all_payments` → 409
   `statutory_refund_required`, unless `statutoryOverride.note` (stored), or a
   valid `s83` (direct only; `keepCents ≤ days monitored × daily rate`).
@@ -263,6 +298,12 @@ the agreement was signed or anything paid (no `notify` flag); a restart with
 `send: true` uses `variant: 'restart'` (“Your agreement ended today; a new
 agreement is on its way to sign”).
 
+A cancel email that failed is retried by the Stripe reconciler (hourly, up to 3
+tries, for 7 days). `POST /:id/cancel-email` sends it again by hand
+(`actions.cancel_email`, More → *Send the cancellation email again*); the
+contract shows “The cancellation email did not go out” only for cancellations
+on or after `setupFeatureStartedAt` (older ones never recorded it).
+
 ### 3.5 Customer cancellation from the portal
 
 Full sign-in + password: *Cancel my service* with the effective date (end of
@@ -275,14 +316,27 @@ staff. Staff finish in the Cancel dialog, pre-filled. `requestedAt` is the
 notice date; a charge after it is flagged for refund. Unhandled after 1
 business day → the alert repeats daily.
 
+`billing.customerCancelTerms` decides what the page offers: `statutory` (an
+enforced window is open at the notice: today only, every payment refunded),
+`review` (a window that is not enforced, or a late start nobody confirmed:
+staff decide, the page promises neither a refund nor none), `nothing_paid`, or
+the frozen policy. A past-due or unpaid account can only end **today**
+(`period_end` is refused: nobody paid for that period); the arrears stay due
+unless staff void them in the Cancel dialog (`voidArrears`). A portal *Cancel
+today* voids only invoices whose period starts on or after the notice. Two
+submits at once act once (compare-and-set on the request).
+
 ### 3.6 Start again (`POST /api/contracts/:id/regenerate`, extended)
 
 From `declined | voided | canceled`. Body `{keepAccountNumber = true,
 keepSetup = true, sameHousehold = true, offer?, signingMode?, signingDetails?,
 send?}`. The new contract copies `project, lot, clientType, clientKey,
 property, purchasers` (signing fields reset), `notes, signingMode, offer`,
-`alarm.system, alarm.users, installation*`, `billing.customerId` (new Checkout
-and card authorization still required).
+`alarm.system, alarm.users, installation*`, and `billing.customerId` only for
+the same household with the same signers (new Checkout and card authorization
+still required). A draft PATCH with new signers clears the copied customer and
+the copied setup. `monitoringStartedAt` is never copied: the new agreement
+records its own start.
 
 * `keepAccountNumber`: old `accountNumber → ''`, `previousAccountNumber = n`;
   new gets `n` (unset first; roll back on failure). Event `account_number_moved`.
@@ -368,6 +422,20 @@ lockout (`failedLogins`), the IP limiter (10/15 min) and a per-user limit (5/15 
 (variant `entered_by_staff`, inviting a review). Code reveal stays the existing
 audited action. `POST /:id/requests/:eventId/handled` (portal requests).
 
+* Staff code reveals and both staff code sheets share one budget: 30 an hour
+  per staff user, then 429 `rate_limited` with `retryAfter` and a
+  `Retry-After` header, before anything is decrypted. One admin alert (at most
+  hourly per user) when a user reaches the codes of more than 5 agreements in
+  the hour.
+* The audited reads (`GET /:id/setup`, the setup and documents code-sheet
+  PDFs, `GET /:id`) refuse `Sec-Fetch-Site: cross-site` with 403.
+* `GET /:id` masks the contacts once the agreement is past `sent` and never
+  carries the notes (`setup.hasNotes`, `notesMark`).
+* `contacts_viewed` is written at most every 15 minutes per staff user and
+  contract; `codes_viewed` for a code sheet carries the IP and browser.
+* The budget, the alert spacing and the view spacing live in memory: they
+  reset on restart and assume one server process.
+
 ### 4.5 Reminders
 
 Hourly (`paymentReminderWorker`): `setup_reminder` 2 and 5 days after
@@ -393,6 +461,9 @@ Daily `retentionWorker`: contracts with `isCurrent: false` or status
 `canceled | voided | declined` ended more than `SECRET_RETENTION_DAYS = 30`
 ago (the number the agreement prints) → delete AlarmSecret and any code sheet,
 empty `callList`, set `setup.purgedAt`, event `secrets_purged` (counts only).
+Setups copied into a restart draft that was never sent are purged when the
+replaced agreement passes retention; the draft stays usable (it is not marked
+purged).
 
 ---
 
@@ -409,8 +480,8 @@ navigation on desktop, bottom tabs on phones (≤640 px), usable at 360 px.
 | Page | Contents |
 |---|---|
 | **Overview** | Status hero; “New agreement to sign” card (restarts); next steps (Signed → Payment → Monitoring setup → Installation / Connect & test → Monitoring live); plan + monthly total; next charge; account number; emergency card (emergency number, monitoring centre 24/7 phone, office hours); recent activity |
-| **Setup** | Contacts (add, remove, reorder, consent), codes (disarm phrase, duress word, PINs + duress PIN unless custom monitoring-only, *Suggest*, live rules, show/hide, `autocomplete="off"`), notes for responders, review & submit; afterwards masked view, *Change* and *Show* behind the password |
-| **Billing** | Plan (price + HST = total), card + *Update card* (Stripe billing portal), next charge, payment history with receipts; *Pay now* when awaiting payment; past_due/unpaid → “Payment overdue” + *Pay now* (open invoice's hosted page) + *Update card*; reminder toggle |
+| **Setup** | Contacts (add, remove, reorder, consent), codes (disarm phrase, duress word, PINs + duress PIN unless custom monitoring-only, *Suggest*, live rules, show/hide, `autocomplete="off"`), notes for responders, review & submit; afterwards masked view, *Change* and *Show* behind the password; *Review and confirm* when a restart copied the setup (`needsConfirmation`) |
+| **Billing** | Plan (price + HST = total), card + *Update card* (Stripe billing portal; `actions.manageCard` is false when `billing.customerShare` reports `inherited` or `otherBilling`, or when that check fails, and the page then says “To update your card, call us at … We take the new card by phone. Never email your card number.”), next charge, payment history with receipts; *Pay now* when awaiting payment; past_due/unpaid → “Payment overdue” + *Pay now* (open invoice's hosted page) + *Update card*; reminder toggle |
 | **Documents** | Signed agreement, DocuSign certificate, welcome packet, code sheet (§4.6), proof-of-monitoring letter (active and `monitoringStartedAt` set) |
 | **Help** | When the alarm goes off, false alarms and fees, panic/duress, monthly test (call to put the system on test), fire/CO, contact details, **Send us a message** (question, update my details, service visit, put my system on test), **Cancel my service** (§3.5) |
 | **Profile** | Name (display only), phone, email (read only), change password, sign out, sign out of all devices |
@@ -429,8 +500,9 @@ navigation on desktop, bottom tabs on phones (≤640 px), usable at 360 px.
 * `PATCH /api/portal/me` `{name, phone}` — phone also updates
   `purchasers[i].phone` on the user's current contracts (matched by email), sets
   `pendingSync`, event `profile_updated`, admin alert.
-* `POST /api/portal/me/password` `{currentPassword, newPassword}` — bumps
-  `tokenVersion` and re-issues the caller's cookie.
+* `POST /api/portal/me/password` `{currentPassword, newPassword}` — the same
+  password rule as the emailed reset (400 `weak_password`, field
+  `newPassword`); bumps `tokenVersion` and re-issues the caller's cookie.
 * `POST /api/portal/auth/logout-all` — bumps `tokenVersion` (also ends pay links; the UI says so).
 * `GET /api/portal/contracts/:id/documents/proof_of_monitoring`, code sheet on demand.
 * `security_notice` email (personal, no values) to every portal user of the
@@ -477,7 +549,8 @@ Helpers: `{{{button links.payNow "Pay now"}}}` — **`button(url, label)` keeps
 its argument order**; `{{#callout}}…{{/callout}}`; `{{#facts}}{{{fact "Plan"
 plan.label}}}{{/facts}}`; `{{{divider}}}`. Helpers escape their arguments and
 return SafeString. New URLs live under `links.*` (`links.sign`,
-`links.setup`, `links.invoice`, `links.portal`). A test renders every default
+`links.setup`, `links.invoice`, `links.portal`, `links.portalBilling` =
+`/portal/billing?contract=<id>`). A test renders every default
 and asserts each `href` starts with `https://`, `mailto:` or `tel:`.
 
 ### 6.2 What emails may contain
@@ -507,6 +580,7 @@ Rewrite every monitoring template with the helpers (`welcome`, `pay_link`,
 | `monitoring_started` | staff mark *Monitoring live* | no | always | `{startedAt}` |
 | `payment_action` | `invoice.payment_action_required` | no | `sendFailedPaymentEmails` | `{amountCents, dueAt}`, `links.invoice` |
 | `security_notice` | codes/contacts/password changed, sign-out-all | yes | always | `{what, at}` |
+| `agreement_withdrawn` | staff void or withdraw a sent agreement (app delivery only) | no (To/CC/BCC the household) | always (no toggle) | no prices or codes; the void and withdraw answers carry `{withdrawn: {delivery, email}}` |
 
 `welcome` and `agreement_copy` attach the signed PDF. Each kind needs
 `EMAIL_KINDS`, `BUILDERS`, `KIND_LABEL`, `EVENT_TYPE_FOR_KIND`,
@@ -515,6 +589,15 @@ default template and an editor sample context. `redactTokens` must scrub every
 link token. Fix the welcome packet email's two “Questions?” paragraphs; copy
 that says codes come on a sheet at installation now points to the portal.
 
+The upcoming-payment, failed-payment and card-expiring emails send the client
+to the portal Billing page (`links.portalBilling`), with a line to call when
+*Update card* is not offered there. Every send answers a reason code when it
+does not go out: `resend_not_configured`, `no_recipient`, `disabled`,
+`in_progress`, `already_sent`, `not_available`, `template_error`,
+`provider_error`. `GET /:id` adds `config.monitoringEmail` (configured or not)
+for the contract page. `monitoring_started` and the documents speak of
+monitoring as running only once it has started.
+
 ### 6.4 Upgrading stored templates
 
 `templates.upgradeDefaults()` at boot: for each **email** template whose stored
@@ -522,14 +605,23 @@ body/subject equals a known previous default (sha256 fingerprints in
 `templateDefaults.LEGACY_FINGERPRINTS`), save the new default as a new version
 (author `system-upgrade`). Otherwise mark `upgradeAvailable`. Document
 templates (welcome packet, code sheet) follow the same rule. The **agreement is
-never replaced automatically** (§8.1).
+never replaced automatically** (§8.1). Boot logs: `[templates] seeded N
+document template(s): …`, `[templates] upgraded N template(s) to the new
+defaults: …`, `[templates] new defaults available (edited templates kept): …`.
 
 ### 6.5 Editor
 
 Raw Handlebars HTML stays (ReactQuill breaks tables) plus snippet buttons
 (button, callout, facts, divider, placeholder), desktop/phone preview widths,
 *Send test* of the unsaved draft, *Reset to default*, *Compare with default*,
-the upgrade banner, and locked chips for required agreement blocks (§8.2).
+the upgrade banner (“A newer default wording is available”, *Compare with the
+new default*, *Use the new default*), and locked chips for required agreement
+blocks (§8.2). A placeholder the context does not know
+(`templates.unknownPaths`) is a warning, not an error: `PUT` and the previews
+return `warnings`, PDF previews send them in `X-Template-Warnings`, and the
+editor asks “Save anyway?”. The `sentence` helper ends a value with a full stop
+when it has none. The preview of a draft agreement prints the version it will
+be sent with (`sendSnapshot`).
 
 ---
 
@@ -572,9 +664,13 @@ show the effective mode.
   your turn”). 20/15 min per IP. Event `sign_link_opened`. `returnUrl =
   ${APP_URL}/portal/sign/done?c=<contractId>&r=<recipientId>` (no token).
 * `POST /api/portal/sign/return {token, event}` → after `signing_complete`
-  answers `signed_pending` (“Signed — confirming with DocuSign”) and allows at
-  most 3 DocuSign checks (+0, +10, +30 s); then `{state: 'signed' |
-  'waiting_for_others' | 'declined' | 'not_finished'}`.
+  answers `signed_pending` (“Signed — confirming with DocuSign”); the page
+  re-reads at +0, +10 and +30 s, and those re-reads only read our copy. The
+  server asks DocuSign only through `claimStatusCheck`: at most once per
+  envelope per 15 minutes, shared with Connect, the poller and the other
+  signer. Then `{state: 'signed' | 'waiting_for_others' | 'declined' |
+  'declined_pending' | 'not_finished'}`; `declined_pending` shows “You chose
+  not to sign” without *Return to signing*.
 * A skipped/failed `sign_request` logs `email_failed`, shows “Signing email not
   delivered” on the contract, retries, and alerts staff after 1 h. Staff Resend
   re-sends (DocuSign resend only for `docusign` delivery).
@@ -604,6 +700,14 @@ void reasons use `brand.companyName` (no “Genius”).
   the client on [date]” (sets `documents.copyReceivedAt`).
 * In-person completion asks “Copy given to the client?” (`POST
   /:id/copy-received`).
+* The direct details are required before send or record (400
+  `validation_failed` naming the field, with `problems[]`). “Who explained”
+  and “who completes” default to the signed-in user; their job title is
+  remembered. A paper draft prints fill-in lines for anything not recorded yet
+  (`TITLE_FILL_IN`), never “Not recorded”.
+* Admins can change the countersigner while the company's signature is still
+  open: `POST /api/contracts/:id/countersigner {userId}`
+  (`actions.change_countersigner`).
 
 ### 7.5 Copy of the signed agreement
 
@@ -616,9 +720,12 @@ after 10 days a red banner on the contract.
 
 ### 7.6 Refresh exceptions (see §9)
 
-In-person keeps today's 5-second refresh throttle and the return page keeps
-POSTing `/refresh` up to 12 times in 60 s. Remote app returns: at most 3
-checks per return (§7.2). Everything else follows the 15-minute rule.
+`refreshDecision`: one early check (5-second throttle) per DocuSign return
+from an embedded signing session this server opened (kept in memory, so it
+ends with a restart); `POST /refresh {returnFor, event}`. The return page keeps
+POSTing `/refresh` up to 12 times in 60 s, but only that first check can ask
+DocuSign early. Remote app returns: §7.2. Everything else follows the shared
+15-minute rule. `refreshPlan` itself is unchanged.
 
 ---
 
@@ -631,14 +738,22 @@ Settings → **Agreement & legal** offers *Preview new agreement* and *Publish*.
 Publish requires the brand details below and stores
 `Setting.alarm.agreementApproval {termsVersion: '2026-12', publishedAt,
 publishedBy, lawyerReviewed, reviewedOn, note}`; contracts sent after it get
-`termsVersion = '2026-12'` and `legalRules = 2`. **Custom clients need the
-published agreement** (send answers 409 `agreement_not_published`).
+`termsVersion = '2026-12'` and `legalRules = 2`. Until then lot clients keep
+the existing agreement and terms version (`sendSnapshot`). **Custom clients
+need the published agreement**: send and the paper record answer 409
+`agreement_not_published` (“Publish the new agreement first (Settings →
+Agreement & legal): agreements for custom clients use it”). The lawyer review
+record is optional at publish and can be saved afterwards (*Save review
+record*); publishing cannot be undone.
 
 Required before Publish (409 `brand_incomplete` listing fields):
 `legalName, address, phone, email, monitoringCentreName,
 monitoringCentrePhone, privacyContact` and the checkbox “These details are
-correct” (`legalDetailsConfirmedAt/By`). New brand fields:
-`monitoringCentrePhone`, `monitoringCentrePhoneDigits`, `officeHours`.
+correct” (`legalDetailsConfirmedAt/By`), cleared whenever one of those
+fields changes. New brand fields: `monitoringCentrePhone`,
+`monitoringCentrePhoneDigits`, `officeHours`, and the optional
+`monitoringCentreCertification` (≤ 200 characters, Branding → *Certification
+(only if true)*).
 
 ### 8.2 Required blocks
 
@@ -679,7 +794,13 @@ electronic signatures → if we end it → starting again → moving or selling 
 notices → whole agreement → complaints and Ontario law → accessibility →
 agreement details (date, place, solicited/negotiated/concluded by — direct) →
 plan choice table → signatures (+ company signature for direct agreements).
-No “PLACEHOLDER” text and no hard-coded company names.
+No “PLACEHOLDER” text and no hard-coded company names. The monitoring centre
+paragraph adds “The monitoring centre is <listing>. This listing is a private
+certification: it is not a government or police approval…” only when
+`brand.monitoringCentreCertification` is set; the disclaimer that was always
+printed is gone. The plan box line is “Plan :: {{plan.label}}”.
+`signing.placeText` and `signing.negotiatedByText` are empty when nothing was
+recorded.
 
 New settings: `falseAlarmFeeText` (default: “If police or fire services charge
 a false-alarm fee for your alarm, we pass it on at cost after sending you an
@@ -718,9 +839,19 @@ Helvetica; no new dependency):
 * **Code sheet** (on demand): “CONFIDENTIAL — keep in a safe place”, account
   number, monitoring centre phone, disarm phrase and duress word (optional),
   PIN table, duress PIN, contacts in call order, instructions. Never emailed.
+  The PIN rows follow `codes.pinsRequired`: lot clients always, custom
+  clients with `programCustomPanels`, and anyone who already has PINs on file
+  (`client.pinsRequired` is the rule alone, without the PINs on file).
+* **Logo plate**: a see-through logo goes on a white plate in PDFs and emails
+  when at least 25% of its ink has less than 2:1 contrast with the dark band
+  and less of it would be faint on white (`templateDefaults.logoNeedsPlate`).
+  JPEG, opaque and unreadable logos stay as they are. The Branding preview
+  uses the same rule.
 * **Proof of monitoring** (template `proof_of_monitoring`, on demand): letterhead,
   date, property monitored under account N since `monitoringStartedAt`, status
-  today, contact for verification, “This letter is not a ULC certificate.”
+  today (“Active until <date> (cancellation scheduled)” when an end is set:
+  `monitoring.ending`, `monitoring.endsAt`), contact for verification, “This
+  letter is not a ULC certificate.”
 
 ### 8.6 Monitoring live
 
@@ -728,6 +859,13 @@ Helvetica; no new dependency):
 (`POST /:id/monitoring-live`) emails `monitoring_started`. The plan box, the
 statutory `late_start` rule and the proof letter use it. Migration: active
 legacy contracts get `installedOn || billing.firstPaidAt`.
+
+It can also be recorded on a cancelled contract that is still to finish (More →
+*Record when monitoring started…*): the date must be in the past and at most
+one day after the end of service, and no email goes out. From day 21 without a
+start date the contract shows “No monitoring start date recorded” (a warning;
+an error after day 30), and the Contracts list's next step is “Record when
+monitoring started (30-day start rule)”.
 
 ---
 
@@ -742,10 +880,11 @@ DocuSign allows one status check per envelope per 15 minutes (none after a final
   lastErrorAt, checked, changed}`.
 * `POST /api/contracts/:id/refresh` keeps `{refresh: {envelope, stripe,
   warnings}, ...detail}` and adds inside `refresh`: `checked`, `reason`
-  (`checked | too_soon | final | no_envelope`), `lastCheckedAt`, `nextCheckAt`.
-  Never asks DocuSign about final envelopes. Throttle on `max(lastSyncedAt,
-  lastConnectAt)`: 15 min remote; in-person 5 s (unchanged); the stuck-completion
-  bypass at most every 2 min.
+  (`checked | too_soon | final | no_envelope | not_configured`), `lastCheckedAt`,
+  `nextCheckAt`. Never asks DocuSign about final envelopes. Throttle on
+  `max(lastSyncedAt, lastConnectAt)`: 15 min, except one early check (5 s
+  spacing) per return from an embedded signing session this server opened
+  (`refreshDecision`, §7.6); the stuck-completion bypass at most every 2 min.
 * List rows add `envelopeStatus, sentAt, lastCheckedAt, nextCheckAt,
   signersSigned, signersTotal, setupStatus`.
 * UI: ↻ on awaiting-signature rows and in the contract header; tooltip
@@ -754,7 +893,8 @@ DocuSign allows one status check per envelope per 15 minutes (none after a final
   pages re-read (GET) every 60 s while visible and on focus.
 * Settings → DocuSign: “Checks every 5 minutes (each agreement at most every 15
   minutes — DocuSign's limit). Instant updates: On/Off (Connect)”, last run and
-  error, Connect steps. Replace every “20 minutes” text.
+  error, Connect steps. No screen or document says “20 minutes” for the
+  checks any more (the completion retry above is a different, internal delay).
 
 ---
 
@@ -778,12 +918,21 @@ DocuSign allows one status check per envelope per 15 minutes (none after a final
   progress” chip (draft/sent).
 * **Offer builder** (send dialog and wizard): catalog checkboxes, per-client
   price, *Add custom plan*, sentence “The client chooses between … / signs for …”.
-* **Settings**: Packages (add plans), **Agreement & legal** (brand legal
+* **Settings**: Plans and pricing (add plans), **Agreement & legal** (brand legal
   details + confirmation, fee text, refund policy, privacy contact, number
   prefix, publish new agreement + lawyer review record), **Monitoring setup**
   (codes source, reminders, program custom panels), signing email mode +
-  DocuSign subject/blurb, DocuSign check status, Stripe instructions (14 events,
-  Snapshot payload).
+  DocuSign subject/blurb, DocuSign check status, Stripe instructions (16 events,
+  Snapshot payload, a note for endpoints set up before this release). *Test
+  connection* also reads the webhook endpoints from Stripe
+  (`stripeClient.checkWebhookEndpoint`) and reports, as problems, no endpoint
+  for `APP_URL/api/webhooks/stripe`, an endpoint that is turned off, or the
+  events it does not send (with a copy button); a key that may not list
+  endpoints, or a listing that fails, is only a warning. “Prices match” comes
+  from the catalog check alone (`settings.lastCatalogOk`: the stored
+  `stripeHealth.catalogOk` once the Setting schema has that field, else
+  “catalog matches” in the stored message), so a test that fails for the
+  webhook alone leaves it on.
 * Phones: sidebar → top bar + drawer under 900 px; monitoring tabs scroll.
 
 ## 11. Other fixes
@@ -851,3 +1000,47 @@ features the agreement promises; code sheet on demand; consent record;
 reminder pacing; link contrast; overdue payment; profile phone; request limits;
 “Genius” strings; setup invites; duplicate clients; packet contents; portal
 after restart; refund alerts.
+
+#### Changes after review
+
+The code review changed the behaviour described in these sections, which now
+read as built: status line; §2.1 (plan deletion and tax change guards); §2.3
+(tax rate check); §3.1 (16 Stripe events); §3.3 (notice day, copy-based windows
+for older contracts, late start, warnings only, refunds after the notice,
+one-off invoices); §3.4 (cancel email retries and resend); §3.5 (portal cancel
+terms, arrears, concurrent submits); §3.6 (Stripe customer and setup copied
+only for the same household); §4.4 (reveal budget, cross-site guard, masked
+contacts, view records); §4.7 (restart drafts); §5.1 (card updates by phone,
+review and confirm); §5.2 (password rule); §6.1 (`links.portalBilling`); §6.3
+(`agreement_withdrawn`, Billing page links, reason codes); §6.4 and §6.5 (boot
+logs, upgrade banner, unknown placeholders, `sentence`, draft agreement
+preview); §7.2 (return checks through `claimStatusCheck`,
+`declined_pending`); §7.4 (required direct details, fill-in lines,
+countersigner change); §7.6 (`refreshDecision`); §8.1 (before publishing,
+certification field); §8.3 (certification wording, plan line); §8.5 (PIN rows,
+logo plate, scheduled end); §8.6 (start date on cancelled contracts, banners);
+§9 (no “20 minutes”, the refresh throttle); §10 (Plans and pricing, 16
+events, webhook check, “Prices match”).
+
+#### Owner decisions still open
+
+* The start-again cancellation email says alarms are “not monitored under an
+  agreement with us” until the client signs and pays: confirm with the
+  monitoring centre (§3.4).
+* The certification wording and the codes clause (the same for custom clients
+  whose keypad PINs we do not hold) need the lawyer's review before
+  publishing (§8.1, §8.3).
+* Contracts signed before `setupFeatureStartedAt` get no copy-based windows
+  unless the copy date is recorded (§3.3): record it where it is known, or
+  decide on a one-off backfill of `documents.copySentAt` from the welcome
+  emails already sent (they attached the signed PDF).
+* Stripe customers shared by more than one household (older restarts):
+  `npm run stripe:shared-customers -w server` lists them (read only). Their
+  card updates go by phone (§5.1); a newer agreement not paid yet gets its own
+  customer at Checkout (`ensureCustomer`). Moving a paying household to its
+  own customer is a data change the app does not offer: decide whether it is
+  worth doing.
+* One run in Stripe test mode before going live: invoice payments, refund
+  idempotency, voiding open invoices, `cancel_at_period_end`.
+* A paper draft printed before a tax change and recorded after it shows the
+  old rate: print it again (§2.1).

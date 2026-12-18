@@ -911,8 +911,8 @@ function sendPdf(res, pdf, filename) {
 }
 
 // The code sheet on demand (§4.6): never stored; the render audits the
-// reveal (codes_viewed via code_sheet) and this route logs who, from where,
-// and whether the spoken words were left out (?verbal=0).
+// reveal (codes_viewed via code_sheet, with IP and browser) and this route
+// logs who, from where, and whether the spoken words were left out (?verbal=0).
 router.get(
   '/:id/setup/code-sheet.pdf',
   noCrossSite,
@@ -921,7 +921,7 @@ router.get(
     if (setupOf(c).purgedAt) throw contractError('invalid_state', 'The codes of this agreement were deleted after it ended');
     await guardStaffReveal(req, c);
     const verbal = !['0', 'false', 'no'].includes(S(req.query.verbal).toLowerCase());
-    const pdf = await deps.contractDocuments().renderCodeSheet(c, { actor: 'user', actorName: who(req), verbal, log: false });
+    const pdf = await deps.contractDocuments().renderCodeSheet(c, { actor: 'user', actorName: who(req), verbal, log: false, meta: clientMeta(req) });
     await deps.logContractEvent({
       contract: c,
       type: 'document_generated',
@@ -940,7 +940,7 @@ router.get(
   '/:id/proof-of-monitoring.pdf',
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
-    const pdf = await deps.contractDocuments().renderProofOfMonitoring(c, { actor: 'user', actorName: who(req) });
+    const pdf = await deps.contractDocuments().renderProofOfMonitoring(c, { actor: 'user', actorName: who(req), meta: clientMeta(req) });
     sendPdf(res, pdf, `${S(c.number) || 'agreement'}-proof-of-monitoring.pdf`);
   })
 );

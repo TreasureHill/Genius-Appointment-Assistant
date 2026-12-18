@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../../api';
 import { EMAIL_RE, ConfirmPanel, Field, Help, Msg, Switch, Unavailable, fmtWhen, isUnavailable, listOf, putJson, useBeforeUnload, useReportDirty } from './shared.jsx';
 import { errText } from '../fmt.js';
+import { emailNotSetUpText } from '../emailProblem.js';
 import { StatusChip } from '../bits.jsx';
 
 // Editor for one DocumentTemplate (email or PDF): fields, body with a
@@ -719,8 +720,10 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
     } catch (e) {
       const found = issueOf(e);
       if (found) setIssue(found);
+      // Email sending is set up on the server; the Email (Resend) card has the
+      // steps (the same words as the contract screens, emailProblem.js).
       const notSetUp = e && (e.message === 'not_configured' || (e.data && e.data.error === 'not_configured'));
-      setTestMsg(`Test failed: ${found ? issueMessage(found) : notSetUp ? 'Email sending is not set up yet. Add the Resend key in Settings, Email (Resend), then try again.' : errText(e)}`);
+      setTestMsg(`Test failed: ${found ? issueMessage(found) : notSetUp ? emailNotSetUpText({ canManage: true }) : errText(e)}`);
     } finally {
       setBusy('');
     }

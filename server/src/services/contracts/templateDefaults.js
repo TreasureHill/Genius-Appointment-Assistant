@@ -1021,7 +1021,9 @@ const DEFAULTS = Object.freeze({
       '{{/facts}}',
       // The portal's Billing page has the "Update card" button and the
       // "Payment reminders" switch (client/src/portal/PortalBilling.jsx).
-      p('Nothing to do if your card is up to date. To change it, <a href="{{links.portalBilling}}">log in to your account</a> and choose Update card on the Billing page.'),
+      // No Update card button when the card cannot be changed online for this
+      // agreement (PortalBilling.jsx shows how to call instead): so the phone.
+      p(`Nothing to do if your card is up to date. To change it, <a href="{{links.portalBilling}}">log in to your account</a> and choose Update card on the Billing page. If you do not see Update card, call us at ${PHONE}.`),
       small('To stop these reminders, turn off Payment reminders on the <a href="{{links.portalBilling}}">Billing page</a> of your homeowner account.'),
     ].join('\n'),
   },
@@ -1073,6 +1075,7 @@ const DEFAULTS = Object.freeze({
       p('Please update your card so we can collect the payment and keep your monitoring active.'),
       '{{/if}}',
       '{{{button links.portalBilling "Update your card"}}}',
+      small(`If you do not see Update card on the Billing page, call us at ${PHONE}.`),
       '{{#if payment.invoiceUrl}}',
       small('You can also <a href="{{payment.invoiceUrl}}">pay this invoice online</a>. We never charge late fees.'),
       '{{/if}}',
@@ -1091,6 +1094,7 @@ const DEFAULTS = Object.freeze({
       ),
       p("Please add your new card so your monitoring isn't interrupted."),
       '{{{button links.portalBilling "Update your card"}}}',
+      small(`If you do not see Update card on the Billing page, call us at ${PHONE}.`),
     ].join('\n'),
   },
 
@@ -1369,7 +1373,8 @@ const DEFAULTS = Object.freeze({
     subject: 'Security notice for your {{brand.companyName}} homeowner account',
     body: [
       GREETING,
-      p('{{security.whatText}}{{#if security.at}} on {{security.at}}{{/if}}.'),
+      // security.at ends in "a.m." or "p.m." (templates.fmtDateTime), which closes the sentence.
+      p('{{security.whatText}}{{#if security.at}} on {{security.at}}{{else}}.{{/if}}'),
       p(`If this was you, there is nothing to do. If it was not you, call us right away at ${PHONE} and change your password.`),
       '{{{button links.portal "Open your homeowner account"}}}',
       small(NO_CODES_BY_EMAIL),
@@ -1467,15 +1472,21 @@ const LEGACY_FINGERPRINTS = Object.freeze({
   email_upcoming_payment: Object.freeze([
     'fd46e1f1448f09f9b0cfa1fe951e4e651fac4216f07e6f8aff056e6576aa4e1a',
     '32dd61cec17f1a2fd7eaa2b55942fb7c6a9689ca0d289f048ddaa3587908e564',
+    // v3 before the "call us" line for clients who do not see Update card
+    '22939f69800cdc1b295fd53ca9d5550536603058b037f76168fdfd8c95240979',
   ]),
   email_receipt: Object.freeze(['2e6cf44aad2ef73f02ff9e65f68b3fa4aa1e8ed7142a7c7cbd40a4d29fe22979']),
   email_payment_failed: Object.freeze([
     'f4586b56818eac49053a35f3acd611f639439d20a251c0474d37fa82e92c5fad',
     'e70d22b09c10fd940add178af89418998f0b0921e4de2e615f76bffda06e8be2',
+    // v3 before the "call us" line for clients who do not see Update card
+    '8c39cef3d58f217a012280f365afcf8a03201ebe096f06b765644ecc41e90cb5',
   ]),
   email_card_expiring: Object.freeze([
     '8450b7951b4023bb64130a7fa66f7b932e13e9faba22735acd57ca40a07f8939',
     '2ef480f875f1cd23240240ef80ee6b2d7cf0666981472653924bd3d1138ce2e8',
+    // v3 before the "call us" line for clients who do not see Update card
+    'bfce35e7f53efc6e9a2b8717dd11f78547315ae4e440175eaeccc0dfde6ef574',
   ]),
   email_password_reset: Object.freeze(['e40f8e5036b8f7ece9db439167d29fa52c6555c4f213e81b5943686f99531d2f']),
   email_canceled: Object.freeze([
@@ -1486,6 +1497,8 @@ const LEGACY_FINGERPRINTS = Object.freeze({
   // v3 before the cancel fixes (no statutory refund, no "today" wording)
   email_cancel_requested: Object.freeze(['d8f364a0834a46ac8a3db5f74c29cd4d1bff84aa2145f31119ed8ccaa226f90f']),
   email_admin_alert: Object.freeze(['07fc52a9910567ca5c7509679d50e752d0d4b3a7d1c6904c165659be4d852dda']),
+  // v3 before times printed as "10:05 a.m." (which ends the sentence itself)
+  email_security_notice: Object.freeze(['319c706e6677b6cdbb2d1fbc134849df182fec09f3a01eadf84eb36e0f582799']),
 });
 
 module.exports = {

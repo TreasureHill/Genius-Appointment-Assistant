@@ -26,6 +26,8 @@ const pricing = require('./pricing');
 // plan" product (ensureCustomProduct, one per Stripe mode, id kept in
 // Setting.alarm.stripe.customProduct). verifyCatalog / assertCatalog remain the
 // whole-catalog health check for Settings and the boot log.
+// checkWebhookEndpoint compares the Stripe webhook endpoint for our URL with
+// the events the app handles (Settings → Stripe → Test connection).
 // The caches remember pricing.configVersion(): a price edit here or in another
 // process (pricing.watchConfiguredPricing) makes them stale at once.
 //
@@ -521,6 +523,105 @@ async function verifyStripe() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The webhook endpoint (Settings → Stripe → Test connection)
+// ---------------------------------------------------------------------------
+
+// Stripe keeps an endpoint's URL as it was typed: compare scheme, host, port,
+// path (no trailing slash) and query, ignoring letter case (the Express
+// routes are case-insensitive too).
+function webhookUrlKey(u) {
+  try {
+    const x = new URL(String(u || '').trim());
+    return `${x.protocol}//${x.host}${x.pathname.replace(/\/+$/, '')}${x.search}`.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+const eventsText = (list) => (list.length === 1 ? `this event the app needs: ${list[0]}` : `these ${list.length} events the app needs: ${list.join(', ')}`);
+
+/**
+ * Pure: is the Stripe webhook endpoint for `url` there, turned on, and does
+ * it send every event in `events`? An endpoint that sends '*' (all events)
+ * sends them all. Missing events, no endpoint for the URL or a turned-off
+ * one are problems; several endpoints for the same URL is a warning (only
+ * the one whose signing secret is STRIPE_WEBHOOK_SECRET gets through).
+ * The texts are for the owner: plain words, with what to do in Stripe.
+ * @param {{endpoints?: Array<{id?: string, url?: string, status?: string, enabled_events?: string[]}>,
+ *   url: string, events?: string[], mode?: string}} a
+ * @returns {{matched: string[], missing: string[], problems: string[], warnings: string[], summary: string}}
+ *   summary: one short clause for the status line ('' when nothing is wrong)
+ */
+function webhookEndpointProblems({ endpoints = [], url = '', events = [], mode = '' } = {}) {
+  const key = webhookUrlKey(url);
+  const matching = (Array.isArray(endpoints) ? endpoints : []).filter((e) => e && key && webhookUrlKey(e.url) === key);
+  const enabled = matching.filter((e) => e.status !== 'disabled');
+  const out = { matched: matching.map((e) => String(e.id || '')), missing: [], problems: [], warnings: [], summary: '' };
+  if (!matching.length) {
+    const where = mode === 'live' || mode === 'test' ? ` in ${mode} mode` : '';
+    out.problems.push(
+      `Stripe has no webhook endpoint for ${url}${where}. In the Stripe Dashboard, open Developers → Webhooks and add one for this address with the events listed under “Set up the webhook”. Then put its signing secret in STRIPE_WEBHOOK_SECRET in .env and restart the server.`
+    );
+    out.summary = `Stripe has no webhook endpoint for ${url}${where}`;
+    return out;
+  }
+  if (!enabled.length) {
+    out.problems.push(`The Stripe webhook endpoint for ${url} is turned off. In the Stripe Dashboard, open Developers → Webhooks, open it and turn it back on.`);
+    out.summary = 'the webhook endpoint is turned off in Stripe';
+    return out;
+  }
+  const sent = new Set(enabled.flatMap((e) => (Array.isArray(e.enabled_events) ? e.enabled_events.map(String) : [])));
+  if (!sent.has('*')) out.missing = (Array.isArray(events) ? events : []).map(String).filter((ev) => !sent.has(ev));
+  if (out.missing.length) {
+    out.problems.push(
+      `The Stripe webhook endpoint for ${url} does not send ${eventsText(out.missing)}. In the Stripe Dashboard, open Developers → Webhooks, open this endpoint and add ${out.missing.length === 1 ? 'it' : 'them'} to its events.`
+    );
+    out.summary = `the webhook endpoint does not send ${out.missing.length === 1 ? '1 event' : `${out.missing.length} events`} the app needs (${out.missing.join(', ')})`;
+  }
+  if (enabled.length > 1) {
+    out.warnings.push(
+      `${enabled.length} webhook endpoints in Stripe use ${url}. Keep only one: the app accepts only events signed with the secret in STRIPE_WEBHOOK_SECRET, so the others fail.`
+    );
+  }
+  return out;
+}
+
+/**
+ * The webhook check behind Settings → Stripe → Test connection: lists the
+ * account's webhook endpoints (one page of 100; Stripe allows far fewer per
+ * account) and compares the one for `url` with `events`
+ * (webhookEndpointProblems). Never throws: a list that fails (no network, a
+ * key that may not read endpoints) is a warning, never a failed test. An
+ * APP_URL that is not https is not checked: Stripe cannot reach it.
+ * @param {{url: string, events?: string[]}} a
+ * @returns {Promise<{checked: boolean, url: string, matched: string[], missing: string[], problems: string[], warnings: string[], summary: string}>}
+ */
+async function checkWebhookEndpoint({ url = '', events = [] } = {}) {
+  const base = { checked: false, url, matched: [], missing: [], problems: [], warnings: [], summary: '' };
+  if (!/^https:\/\//i.test(String(url))) {
+    return {
+      ...base,
+      warnings: [
+        `The webhook endpoint was not checked: APP_URL is not a public https address, so Stripe cannot send events to ${url}. For local testing, run: stripe listen --forward-to localhost:4000/api/webhooks/stripe`,
+      ],
+    };
+  }
+  let page;
+  try {
+    page = await requireStripe().webhookEndpoints.list({ limit: 100 });
+  } catch (err) {
+    const why = err && err.type === 'StripePermissionError' ? 'this Stripe key may not read webhook endpoints' : safeStripeMessage(err);
+    return {
+      ...base,
+      warnings: [
+        `Could not check the webhook endpoint (${why}). In the Stripe Dashboard, under Developers → Webhooks, check that ${url} sends every event listed under “Set up the webhook”.`,
+      ],
+    };
+  }
+  return { ...base, checked: true, ...webhookEndpointProblems({ endpoints: (page && page.data) || [], url, events, mode: env.stripe.mode }) };
+}
+
 /** Drop the price + catalog caches (after a Settings price edit or a Stripe sync). */
 function invalidateCatalogCache() {
   priceCache = null;
@@ -551,6 +652,8 @@ module.exports = {
   ensureCustomProduct,
   CUSTOM_PRODUCT_NAME,
   verifyStripe,
+  webhookEndpointProblems,
+  checkWebhookEndpoint,
   catalogProblems,
   priceProblems,
   taxRateProblems,

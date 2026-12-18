@@ -1229,7 +1229,7 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
                     )}
                   </>
                 ) : (
-                  'A code word, a duress word, one 4-digit PIN per holder and a duress PIN.'
+                  'A disarm phrase, a duress word, one 4-digit PIN per holder and a duress PIN.'
                 )}
               </div>
             </div>
@@ -1267,7 +1267,7 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
             <div className="ct-acct-confirm" role="group" aria-label="Confirm new codes">
               <strong>Replace the codes?</strong>
               <ul>
-                <li>The current code words and every PIN stop being valid. The client and the monitoring centre need the new set.</li>
+                <li>The current disarm phrase, duress word and every PIN stop being valid. The client and the monitoring centre need the new set.</li>
                 <li>Recorded in the history as codes version {codesVersion + 1}.</li>
               </ul>
               <div className="ct-actions" style={{ marginTop: 6 }}>

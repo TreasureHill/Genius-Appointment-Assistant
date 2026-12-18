@@ -215,13 +215,24 @@ export function MonitoringBillingCard({ alarm = {}, onSaved }) {
   );
 }
 
+// The Test connection answer (POST /api/settings/test/stripe) as lists of
+// plain strings: problems fail the test (the catalog, and the webhook
+// endpoint: none for our address, turned off, events missing); warnings do
+// not (the endpoint list could not be read, APP_URL is not https, two
+// endpoints for one address).
+const textsOf = (list) => (Array.isArray(list) ? list.map((p) => (typeof p === 'string' ? p : p.message || JSON.stringify(p))) : []);
+
 export function StripeCard({ stripe = {}, onSaved }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
   const [copied, setCopied] = useState(false);
+  const [copiedMissing, setCopiedMissing] = useState(false);
   // The server's list is the truth (routes/settings.js stripe.webhookEvents);
   // the local copy only covers an older server.
   const events = Array.isArray(stripe.webhookEvents) && stripe.webhookEvents.length ? stripe.webhookEvents.map(String) : STRIPE_EVENTS;
+  const problems = textsOf(result && result.problems);
+  const warnings = textsOf(result && result.warnings);
+  const missing = result && result.webhook && Array.isArray(result.webhook.missing) ? result.webhook.missing.map(String) : [];
 
   async function test() {
     setBusy(true);
@@ -265,11 +276,41 @@ export function StripeCard({ stripe = {}, onSaved }) {
       <div aria-live="polite">
         {result && (
           <div className={result.ok ? 'success' : 'error'} style={{ marginTop: 6 }}>
-            {result.message}
-            {Array.isArray(result.problems) && result.problems.length > 0 && (
+            {result.ok ? result.message : problems.length ? 'Stripe is connected, but something needs fixing:' : result.message}
+            {problems.length > 0 && (
               <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
-                {result.problems.map((p, i) => (
-                  <li key={i}>{typeof p === 'string' ? p : p.message || JSON.stringify(p)}</li>
+                {problems.map((p, i) => (
+                  <li key={i}>{p}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+        {missing.length > 0 && (
+          <div style={{ marginTop: 6 }}>
+            <button
+              type="button"
+              className="secondary small"
+              onClick={async () => {
+                setCopiedMissing(await copyText(missing.join('\n')));
+                setTimeout(() => setCopiedMissing(false), 1500);
+              }}
+            >
+              {copiedMissing ? 'Copied' : `Copy the ${missing.length === 1 ? 'missing event' : `${missing.length} missing events`}`}
+            </button>
+            <span className="muted" style={{ fontSize: 12.5, marginLeft: 8 }}>
+              Add {missing.length === 1 ? 'it' : 'them'} to the endpoint in Stripe, then test again.
+            </span>
+          </div>
+        )}
+        {warnings.length > 0 && (
+          <div className="cts-note warn" style={{ marginTop: 8 }}>
+            {warnings.length === 1 ? (
+              warnings[0]
+            ) : (
+              <ul style={{ margin: 0, paddingLeft: 18 }}>
+                {warnings.map((w, i) => (
+                  <li key={i}>{w}</li>
                 ))}
               </ul>
             )}
@@ -289,7 +330,8 @@ export function StripeCard({ stripe = {}, onSaved }) {
 
       <h3 style={{ margin: '18px 0 4px' }}>Set up the webhook</h3>
       <div className="muted" style={{ fontSize: 13 }}>
-        Stripe tells the app about payments through a webhook. Without it, payments still work but the app only learns about them on its hourly check.
+        Stripe tells the app about payments and refunds through a webhook. Without it, payments show up late (the app checks Stripe itself every hour
+        and every night), refund updates never arrive and no “confirm your payment” email goes out.
       </div>
       <ol className="cts-steps">
         <li>
@@ -324,10 +366,17 @@ export function StripeCard({ stripe = {}, onSaved }) {
         <li>
           Copy the signing secret (it starts with whsec_) into <strong>STRIPE_WEBHOOK_SECRET</strong> in .env and restart the server.
         </li>
+        <li>
+          Press <strong>Test connection</strong> above. It checks that the endpoint is there and sends every event in this list.
+        </li>
       </ol>
+      <div className="cts-note" style={{ marginTop: 10 }}>
+        <strong>Already set up before this update?</strong> Keep your endpoint. Open it in Stripe (Developers → Webhooks), add any event from this list it
+        does not send yet, and press Test connection. The test names any event that is still missing.
+      </div>
       <div className="muted" style={{ fontSize: 12.5, marginTop: 10 }}>
-        Also in Stripe: turn off Stripe’s own receipt and upcoming-renewal emails (this app sends them), set Smart Retries to end with “mark the subscription
-        unpaid”, and set up the Customer Portal with cancellation and plan switching turned off.
+        Also in Stripe: turn off Stripe’s own receipt and upcoming-renewal emails (this app sends them), and set Smart Retries to end with “mark the
+        subscription unpaid”. Stripe’s customer portal needs no setup: the app makes its own, with card updates and invoices only.
       </div>
     </div>
   );

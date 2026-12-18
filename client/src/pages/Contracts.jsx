@@ -255,7 +255,7 @@ function UpdatedCell({ r, tz, now, inline = false }) {
   const when = new Date(r.updatedAt);
   const recent = now.getTime() - when.getTime() < 7 * DAY_MS;
   const text = recent ? agoText(when, now) : dayText(when, tz, now);
-  const what = r.lastEventType ? eventTitle({ type: r.lastEventType }) : '';
+  const what = r.lastEventType ? eventTitle({ type: r.lastEventType }, { custom: r.clientType === 'custom' }) : '';
   const title = `${what ? `${what} · ` : ''}${whenText(when, tz, now)}`;
   if (inline) {
     return (

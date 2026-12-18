@@ -140,6 +140,11 @@ const SettingSchema = new mongoose.Schema(
       ok: { type: Boolean, default: false },
       checkedAt: { type: Date, default: null },
       message: { type: String, default: '' },
+      // The plan catalog's own answer from the last Test connection, so
+      // "Prices match" stays green when only the webhook endpoint failed.
+      // null on records saved before this field: routes/settings.js
+      // lastCatalogOk then reads ok and the message.
+      catalogOk: { type: Boolean, default: null },
     },
     docusignHealth: {
       ok: { type: Boolean, default: false },

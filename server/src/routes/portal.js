@@ -779,11 +779,16 @@ const PORTAL_ACTIVITY_TYPES = Object.freeze(Object.keys(ACTIVITY_TEXT));
 
 const fmtCents = (cents) => `$${(Math.round(Number(cents) || 0) / 100).toFixed(2)}`;
 
-/** One activity row (pure), or null for a type the portal does not show. */
-function activityItem(ev) {
+/**
+ * One activity row (pure), or null for a type the portal does not show.
+ * custom: the agreement is a custom client's, whose own system is connected
+ * and tested, not installed (older events carry no meta.connected).
+ */
+function activityItem(ev, { custom = false } = {}) {
   if (!ev || !Object.prototype.hasOwnProperty.call(ACTIVITY_TEXT, ev.type)) return null;
   const meta = ev.meta || {};
   let text = ACTIVITY_TEXT[ev.type];
+  if (ev.type === 'installed' && (custom || meta.connected === true)) text = 'System connected';
   const label = setup.REQUEST_LABELS[S(meta.requestType)] || '';
   if (ev.type === 'refund_issued' && Number(meta.cents) > 0) text = `Refund issued: ${fmtCents(meta.cents)}`;
   else if (ev.type === 'portal_request' && label) text = `Message sent: ${label}`;
@@ -1432,7 +1437,7 @@ router.get('/contracts/:id/checkout-status', route(async (req, res) => {
 router.get('/contracts/:id/documents/proof_of_monitoring', requireFullPortalScope, route(async (req, res) => {
   const c = await loadOwnedContract(req);
   if (!proofAvailable(c)) throw contractError('invalid_state', 'Your proof of monitoring letter is available once monitoring is live');
-  const pdf = await deps.contractDocuments().renderProofOfMonitoring(c, { actor: 'homeowner', actorName: req.portalUser.email });
+  const pdf = await deps.contractDocuments().renderProofOfMonitoring(c, { actor: 'homeowner', actorName: req.portalUser.email, meta: clientMeta(req) });
   return sendPdf(res, pdf, `${S(c.number) || 'agreement'}-proof-of-monitoring.pdf`);
 }));
 
@@ -1447,7 +1452,7 @@ const CODE_SHEET_UNAVAILABLE = Object.freeze({
 // The code sheet on demand (§4.6): the password every time, generated and
 // sent, never stored. `verbal: false` (or ?verbal=0) leaves out the spoken
 // words, so the sheet can be kept by the panel. The render audits the reveal
-// (codes_viewed); this logs the generation with IP and browser.
+// (codes_viewed, with IP and browser); this logs the generation the same way.
 router.post('/contracts/:id/documents/code_sheet', requireFullPortalScope, ...passwordLimits, route(async (req, res) => {
   const user = req.portalUser;
   const body = req.body || {};
@@ -1457,7 +1462,7 @@ router.post('/contracts/:id/documents/code_sheet', requireFullPortalScope, ...pa
   await checkPassword(req, res, body.password);
   const flag = body.verbal !== undefined ? body.verbal : req.query.verbal;
   const verbal = !(flag === false || ['0', 'false', 'no'].includes(S(flag).toLowerCase()));
-  const pdf = await deps.contractDocuments().renderCodeSheet(c, { actor: 'homeowner', actorName: user.email, verbal, log: false });
+  const pdf = await deps.contractDocuments().renderCodeSheet(c, { actor: 'homeowner', actorName: user.email, verbal, log: false, meta: clientMeta(req) });
   await deps.logContractEvent({
     contract: c,
     type: 'document_generated',
@@ -1516,7 +1521,8 @@ router.get('/contracts/:id/activity', requireFullPortalScope, route(async (req, 
     .limit(20)
     .select('type createdAt meta')
     .lean();
-  res.json({ events: (rows || []).map(activityItem).filter(Boolean) });
+  const custom = clientTypeOf(c) === 'custom';
+  res.json({ events: (rows || []).map((ev) => activityItem(ev, { custom })).filter(Boolean) });
 }));
 
 // "Send us a message" (§5.2): written to the history directly — a message

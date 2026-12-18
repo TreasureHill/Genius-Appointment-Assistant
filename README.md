@@ -33,6 +33,11 @@ npm run build     # builds client into client/dist
 npm start         # Express serves the SPA + API on $PORT
 ```
 
+The production server is a Windows machine: `docs/vps-deploy-runbook.md`.
+After deploying Alarm Monitoring v3, follow its
+[After you deploy this update](docs/vps-deploy-runbook.md#after-you-deploy-this-update)
+steps.
+
 ## Feature map
 | Area | Where |
 | --- | --- |
@@ -52,6 +57,7 @@ npm start         # Express serves the SPA + API on $PORT
 | **Reviews tab (Google reviews → reps, weekly deck)** | `server/src/routes/reviews.js`, `server/src/services/reviews/`, `server/src/workers/reviewSyncWorker.js`, `client/src/pages/Reviews.jsx`, `client/src/components/reviews/` |
 | **Monitoring contracts (closing → DocuSign → Stripe subscription) + homeowner portal** | `server/src/routes/contracts.js`, `server/src/routes/portal.js`, `server/src/services/contracts/`, `server/src/workers/{docusignPoller,stripeReconciler,paymentReminderWorker,contractTailWorker}.js`, `client/src/pages/Contracts.jsx`, `ContractDetail.jsx`, `client/src/components/contracts/`, `client/src/portal/` |
 | **Monitoring v2: Apex branding, editable templates, panel codes + code sheet / welcome packet PDFs, pay link, Resend, configurable pricing & reminders, Clients and Revenue pages** | `server/src/services/contracts/{templates,documentPdf,codes,alarmAccount,contractDocuments,paylink,analytics,branding}.js`, `server/src/routes/{contractTemplates,contractsExtra,brand}.js`, `client/src/pages/{Clients,Revenue,MonitoringSettings}.jsx`, `docs/alarm-monitoring-v2-design.md` |
+| **Monitoring v3: custom clients, plan offers, cancel and start again, monitoring setup (contacts and codes), the new agreement, app signing links, the bigger portal, DocuSign checks** ([What's new](#whats-new-in-alarm-monitoring-v3)) | `server/src/services/contracts/{offer,clientLabel,setupRules,statutory}.js`, `server/src/routes/{contractSetup,portalSign}.js`, `server/src/workers/{signReminderWorker,retentionWorker}.js`, `client/src/portal/` (with `sign/`), `client/src/lib/setupRules.js`, `docs/clients-portal-design.md`, `docs/legal/ontario-monitoring-clauses.md` |
 
 ## Users, roles and modules
 Design and the full permission table: `docs/users-modules-design.md`.
@@ -64,7 +70,7 @@ Account and Log out.
 | Module | Menu | Settings page (managers) |
 | --- | --- | --- |
 | Genius Appointments | Dashboard, Board, Queue, Activity, Projects, Templates, Import / Export, Calendly events, Reports, Reviews, Settings | *Genius Appointments settings* (`/settings`): Sending schedule (timezone, send windows), Sending controls, Owner, Email (SMTP), SMS (Twilio), Calendly, Aria, Defaults; Danger zone for admins |
-| Alarm Monitoring | Contracts, Clients, Revenue, Settings | *Alarm Monitoring settings* (`/contracts/settings`), tabs: Branding, Packages & pricing, Reminders & emails, Installation defaults, Email templates, Document templates, Email (Resend), Integrations (Stripe, DocuSign), Webhook log |
+| Alarm Monitoring | Contracts, Clients, Revenue, Settings | *Alarm Monitoring settings* (`/contracts/settings`), tabs in four groups. Company and plans: Branding, Plans and pricing, Agreement & legal. Client journey: Signing, Monitoring setup, Reminders & email hours, Installation defaults. Content: Emails and documents. Connections: Email (Resend), Stripe and DocuSign, Webhook log |
 
 Elsewhere in this README, "Settings → …" on its own means Genius
 Appointments settings.
@@ -170,24 +176,28 @@ open Users and create everyone else's account. Windows steps:
   Resend is not configured.
 - *Email (Resend)* shows the status, the sender and the last check;
   *Test Resend* checks the key and the sending domain and, with an address
-  filled in, sends a test email.
+  filled in, sends a test email. A key with *Sending access* only also
+  passes: Resend does not let it read domains, so the domain check is
+  skipped and the test email still goes out.
 - Sender name: Alarm Monitoring uses Branding → *Email sender name*, else
   the name in `RESEND_FROM`, else the company name. Genius Appointments uses
   Email (SMTP) → *Sender name*, else the name in `SMTP_FROM`.
 - Internal alerts (Alarm Monitoring) go to the *Internal copy* address
-  (Alarm Monitoring settings → Reminders & emails); when it is blank, to the
-  owner email in Genius Appointments settings → Owner.
+  (Alarm Monitoring settings → Reminders & email hours → Agreements); when
+  it is blank, to the owner email in Genius Appointments settings → Owner.
 
 ### Alarm Monitoring email hours
-Alarm Monitoring → Settings → Reminders & emails → *Email hours*: a window
-per weekday (same shape as the Genius Appointments send windows), in the
-shared timezone (Genius Appointments settings → Sending schedule). They only
-hold the scheduled reminder emails: upcoming payment, card expiring,
-payment-setup nudges and failed-payment reminders. Their worker runs hourly
-at :23, so a reminder that falls due outside the hours waits for the first
-run inside them; an upcoming-payment reminder whose charge happens before
-then is skipped. Emails triggered by an action or event are not held by
-these hours (while Resend is not configured they wait or are not sent, as
+Alarm Monitoring → Settings → Reminders & email hours → *Email hours*: a
+window per weekday (same shape as the Genius Appointments send windows), in
+the shared timezone (Genius Appointments settings → Sending schedule). They
+only hold the scheduled reminder emails: upcoming payment, card expiring,
+payment-setup nudges, failed-payment reminders, monitoring-setup reminders
+and signing reminders, plus the daily staff alert about a portal
+cancellation nobody has finished. Their workers run hourly (at :23; signing
+reminders at :41), so a reminder that falls due outside the hours waits for
+the first run inside them; an upcoming-payment reminder whose charge happens
+before then is skipped. Emails triggered by an action or event are not held
+by these hours (while Resend is not configured they wait or are not sent, as
 above).
 On upgrade the hours are copied once from the current Genius Appointments
 send windows (boot log: `[migration] alarm email hours: copied from the
@@ -295,7 +305,11 @@ guards, each test endpoint on its own provider), `contractResend.test.js`
 (Resend payloads and the per-module email routing, no fallback) and
 `contractModuleWrites.test.js` (writes that cross modules: an import revert
 keeps lots with a contract, *save to the lot* needs Genius Appointments
-access). A new
+access). `contractDocs.test.js` checks the docs against the code: this
+README and the runbook list every Stripe webhook event the app handles,
+both give the DocuSign check timing the poller really uses, and
+`.env.example` lists every variable the server reads. `contractStripeWebhookCheck.test.js`
+covers the webhook check in Stripe *Test connection*. A new
 `contract*.test.js` file is picked up automatically.
 
 ## How the sheet diff works
@@ -506,14 +520,70 @@ Monday–Sunday) and every date use the sending-schedule timezone from
 Settings. A review counts for the date it was last edited, like the manual
 log did with "Edited 5 days ago" reviews.
 
+## What's new in Alarm Monitoring v3
+
+For staff and homeowners. The design and the rules behind each item:
+`docs/clients-portal-design.md`. To deploy it, follow
+[After you deploy this update](docs/vps-deploy-runbook.md#after-you-deploy-this-update)
+in the runbook.
+
+- **Custom clients.** Monitor a home that is not a builder lot: Contracts →
+  *New contract* → *Custom client*, or Clients → *New client*. It is
+  monitoring only: no equipment terms and no install defaults.
+- **Plan offers.** Choose which plans each client sees, give one client
+  their own price, or add a one-off plan. *Plans and pricing* can now hold
+  up to 12 plans.
+- **The new agreement.** Plain-language terms written for Ontario consumer
+  law, with the statutory statement for agreements made in person. The owner
+  publishes it in Settings → *Agreement & legal* after a lawyer reviews it.
+  Custom clients need it.
+- **Signing links from the app.** Each client gets their own signing email
+  from us, in signing order. They review the agreement first, and can ask
+  for a correction or decline. Agreements made in person also carry the
+  company's countersignature.
+- **Cancel with the right refund.** Staff choose when the service ends and
+  what is refunded. The app refuses a choice below what the agreement or the
+  law requires, unless staff record why. The client gets one cancellation
+  email.
+- **Homeowners can cancel online.** Portal → Help → *Cancel my service*.
+  Staff finish it in the Cancel dialog.
+- **Start again.** A cancelled, declined or withdrawn agreement becomes a new
+  draft. The account number moves to it; for the same household the saved
+  card, contacts and codes can come along too.
+- **Monitoring setup.** After signing, homeowners enter their emergency
+  contacts, disarm phrase, duress word and, where we hold them, keypad PINs
+  in the portal. Staff can enter them too. Codes never go into DocuSign or
+  any email.
+- **A bigger portal.** Overview, Setup, Billing, Documents, Help and Profile,
+  made for phones. Homeowners can send us a message, update their phone,
+  download their documents and a proof-of-monitoring letter.
+- **Monitoring live.** Staff record the day monitoring starts. The client
+  gets an email, and the proof letter and the 30-day start rule use that day.
+- **New emails.** Signing request and reminders, setup reminders, "we
+  received your setup", "confirm your payment", agreement withdrawn, cancel
+  request received, monitoring started and security notices, all in the
+  branded layout.
+- **New PDFs.** A redesigned welcome packet and code sheet, and the
+  proof-of-monitoring letter. A see-through logo that would be hard to see
+  on the dark header gets a white plate by itself.
+- **DocuSign checks.** Every 5 minutes, each agreement at most once every 15
+  minutes (DocuSign's limit). With DocuSign Connect on, a signature shows up
+  at once. The ↻ button says when the next check is.
+- **Stripe test.** *Test connection* also checks the Stripe webhook endpoint
+  and names every event it does not send yet.
+- **Privacy.** Views of contacts and codes are logged, and each staff member
+  can open codes or code sheets 30 times an hour. Contacts are masked on the
+  contract page once an agreement is signed, and contacts and codes are
+  deleted 30 days after an agreement ends.
+
 ## Monitoring contracts (alarm monitoring + homeowner portal)
 
 Genius sells the alarm system on the APS addendum ($980, billed there) plus
 **monthly monitoring**: *Basic* $24.99 or *Smart* $32.99, with 13% HST added
-on top ($28.24 / $37.28 a month) — those are the defaults; packages, prices
-and the tax rate are editable in Alarm Monitoring → Settings → Packages &
-pricing. This feature tracks each lot's monitoring contract from the home
-closing to the monthly payments.
+on top ($28.24 / $37.28 a month) — those are the defaults; plans, prices
+and the tax rate are editable in Alarm Monitoring → Settings → Plans and
+pricing. This feature tracks each monitoring contract from the home closing
+(or, for a custom client, from the first draft) to the monthly payments.
 
 ### How it works
 1. **Close the lot.** On the lot page, *Alarm monitoring → Mark closed*
@@ -526,60 +596,80 @@ closing to the monthly payments.
    a lot with any contract can't be deleted (a draft can be deleted first;
    every other contract is kept as a record).
 2. **Prepare and send the agreement.** *Prepare agreement* prefills the
-   purchasers from the lot's buyers. The app generates the agreement PDF
-   itself (pdfkit, `services/contracts/agreementPdf.js`; the terms text comes
-   from the editable `agreement` document template — Alarm Monitoring →
-   Settings → Document templates — with the built-in default as the
-   fallback, and `termsVersion` is stamped on each contract; have legal
-   approve the text
-   before the first real signature) and places DocuSign tabs on it with white
-   anchor strings. Signing modes:
-   - **Remote** (default): DocuSign emails the purchasers in order. The
-     primary purchaser (recipient 1) must pick *Basic* or *Smart* in a
-     required radio group before signing; co-buyers sign after.
+   purchasers from the lot's buyers; a custom client starts from Contracts →
+   *New contract* → *Custom client*. The send dialog sets the plans this
+   client is offered. The app generates the agreement PDF itself (pdfkit,
+   `services/contracts/agreementPdf.js`; the terms text comes from the
+   editable `agreement` template in Alarm Monitoring → Settings → Emails and
+   documents, and `termsVersion` is stamped on each contract). The new
+   agreement is used once the owner publishes it in *Agreement & legal*,
+   after a lawyer has reviewed it. Until then lot clients are sent the
+   agreement you have today, and custom clients cannot be sent one or
+   recorded on paper. DocuSign tabs are placed on the PDF with white anchor
+   strings. Signing modes:
+   - **Remote** (default): this app emails each signer their own signing
+     link, in signing order (Settings → *Signing*; DocuSign emails them
+     instead when chosen there, or while Resend is not set up). The first
+     signer chooses one of the offered plans in a required radio group (with
+     one plan there is no choice); co-buyers sign after.
    - **In person**: *Sign now* opens embedded signing on a tablet; DocuSign
      returns to `/contracts/:id/signing-return`, which hands off to the next
-     purchaser.
-   - **Paper**: upload a signed PDF with the package and signed date (older
-     or offline contracts), so every contract can be tracked.
-3. **Signing completes.** DocuSign Connect (or the 20-minute poller when
-   Connect is off or a message was missed) calls the single sync path
-   `envelopeSync.applyEnvelopeStatus`. On completion the app reads the
-   package from the tabs (no package → *needs attention*, staff set it with an
-   audit note), stores the signed PDF and certificate in Mongo with their
-   sha256, creates a portal account per signer email and sends the welcome
-   email with the signed PDF attached and a one-time set-password link.
+     purchaser and then to the staff member who countersigns.
+   - **Paper**: upload a signed PDF with the plan, the signed date and the
+     agreement details (older or offline contracts), so every contract can
+     be tracked.
+3. **Signing completes.** DocuSign Connect (at once, when it is set up) or
+   the status checks (every 5 minutes, each agreement at most once every 15
+   minutes, DocuSign's limit) call the single sync path
+   `envelopeSync.applyEnvelopeStatus`. On completion the app reads the plan
+   from the tabs (no plan → *needs attention*, staff set it with an audit
+   note), stores the signed PDF and certificate in Mongo with their sha256,
+   creates a portal account per signer email and sends the welcome email
+   with the signed PDF attached and a one-time set-password link.
 4. **Payment.** The homeowner logs in at `/portal` and pays through hosted
-   Stripe Checkout (subscription, 13% HST tax rate). The first charge is that
-   day; renewals follow monthly on the same date. Cards are updated through
-   the Stripe Billing Portal. Emails always link to our portal, never to a
-   Checkout URL (those expire).
+   Stripe Checkout (a subscription, with the tax rate from *Plans and
+   pricing*: 13% HST by default). The first charge is that day; renewals
+   follow monthly on the same date. Cards are updated through the Stripe
+   billing portal (portal Billing → *Update card*); when the card cannot be
+   changed online (Stripe off, or a Stripe customer another household also
+   uses), the Billing page says to call us instead. Emails always link to
+   our portal, never to a Checkout URL (those expire).
 5. **Billing mirror.** Stripe webhooks (and a nightly/hourly reconciler)
    re-fetch each object from Stripe and mirror it: one `ContractPayment` per
    invoice, aggregates (paid, missed, consecutive missed, totals) recomputed
    from those rows, and the contract status derived from envelope + billing:
    `draft → sent → awaiting_payment → active ⇄ past_due → unpaid / canceled`
-   (plus `declined` / `voided`, which can be regenerated as a new draft).
-   Homeowners can't cancel; staff cancel from the contract page (end of
-   period by default).
+   (plus `declined` / `voided`). Staff cancel from the contract page: the
+   Cancel dialog sets the end (today or the end of the paid month) and the
+   refund, and refuses less than the agreement or the law requires unless
+   staff record why. Homeowners can cancel in the portal (Help → *Cancel my
+   service*); staff finish it in the same dialog. A cancelled, declined or
+   voided agreement can be started again as a new draft (*Start again*).
 6. **Emails** (our own, through **Resend only** — never SMTP, never the
    Outbox; see [Email: which module sends through what](#email-which-module-sends-through-what)):
-   welcome, payment-setup nudge (3 days unpaid), upcoming payment (N days
-   before the charge), receipt, payment failed, card expiring, password
-   reset, cancelled, and internal alerts to the *Internal copy* address
-   (blank = the Genius Appointments owner email). To = primary purchaser,
-   CC = co-buyers, BCC = the *Internal copy* address (except emails that
-   carry a personal login link). Toggles: global in Alarm Monitoring →
-   Settings → Reminders & emails (managers also get Reminders / Auto invoices
-   in the Contracts page header), per contract on the lot card / contract
-   page, and the homeowner's own reminder switch in the portal. Scheduled
-   reminders wait for the [email hours](#alarm-monitoring-email-hours).
+   signing request and reminders, signed copy, welcome, payment-setup nudge
+   (3 days unpaid), upcoming payment (N days before the charge), receipt,
+   payment failed, confirm your payment (the bank asks for it), card
+   expiring, setup reminders and setup received, request received, cancel
+   request received, cancelled, agreement withdrawn, monitoring started,
+   security notices, password reset, and internal alerts to the *Internal
+   copy* address (blank = the Genius Appointments owner email). To =
+   primary purchaser, CC = co-buyers, BCC = the *Internal copy* address;
+   personal emails (welcome, pay link, password reset, signing request and
+   reminders, signed copy, setup reminders, security notices) go to one
+   person with no copies. Toggles: global in Alarm
+   Monitoring → Settings → Reminders & email hours (signing reminders under
+   *Signing*, setup reminders under *Monitoring setup*; managers also get
+   Reminders / Auto invoices in the Contracts page header), per contract on
+   the lot card / contract page, and the homeowner's own reminder switch in
+   the portal. Scheduled reminders wait for the
+   [email hours](#alarm-monitoring-email-hours).
 
 Staff views: the lot card, `/contracts` (tiles for active, MRR, collected,
 missed, past due, awaiting signature/payment, average months active, charges
 in the next 7 days; paid-vs-failed chart; filters; CSV export) and
-`/contracts/:id` (documents, envelope, billing, payments, portal users,
-history). With Alarm Monitoring access the Dashboard also shows Stripe /
+`/contracts/:id` (tabs Overview, Billing, Monitoring setup, Documents and
+Activity). With Alarm Monitoring access the Dashboard also shows Stripe /
 DocuSign health and a monitoring row.
 
 The portal is isolated from the staff app: its own `psid` cookie (path
@@ -590,15 +680,20 @@ locked account answers like a wrong password, so the lock never confirms
 that an email has an account. Portal POSTs accept JSON only (login CSRF).
 
 ### Environment variables
+Every variable, with comments: `.env.example`. Alarm Monitoring v3 adds no
+new variable; `JWT_SECRET` and `COOKIE_SECURE` do a little more (below).
+
 | Variable | Purpose |
 | --- | --- |
-| `APP_URL` | Public https base URL; portal links, Checkout return URLs and the Connect webhook are built from it |
+| `APP_URL` | Public https base URL; portal links, signing links, Checkout return URLs, the Connect webhook (`${APP_URL}/api/webhooks/docusign`) and the Stripe webhook address that *Test connection* looks for (`${APP_URL}/api/webhooks/stripe`) are built from it |
+| `JWT_SECRET` | Staff sessions; also signs the homeowners' signing links (`/portal/sign`). Changing it signs everyone out and stops the signing links already sent: *Resend the signing email* on the contract gives a new one |
+| `COOKIE_SECURE` | `true` in production. When it is not set at all, the portal cookie is still secure whenever `APP_URL` is https |
 | `HOST` | Interface to listen on (blank = all). `deploy.ps1 -ListenHost 127.0.0.1` keeps :4000 reachable only from Caddy on the same machine (point Caddy at `127.0.0.1:4000` first); the default stays every interface |
 | `PORTAL_JWT_SECRET` | Portal session secret (blank = derived from `JWT_SECRET`; must differ from it) |
 | `HST_REGISTRATION_NUMBER` | Printed on receipts and reminders |
 | `STRIPE_SECRET_KEY` | `sk_test_…` / `sk_live_…`; test/live mode comes from the prefix |
 | `STRIPE_WEBHOOK_SECRET` | `whsec_…` for `/api/webhooks/stripe` (required in production) |
-| `STRIPE_TAX_RATE_ID` | The 13% exclusive HST rate; printed by `npm run stripe:bootstrap -w server`. Checkout is off until it is set |
+| `STRIPE_TAX_RATE_ID` | The exclusive tax rate (13% HST by default); *Sync prices to Stripe* or `npm run stripe:bootstrap -w server` finds or creates it and shows the id. Checkout is off until it is set, and until its percentage matches the rate in *Plans and pricing*: a new tax rate needs a new id |
 | `STRIPE_PRICE_BASIC`, `STRIPE_PRICE_SMART` | Optional price id overrides (default: lookup keys `genius_monitoring_basic_monthly` / `genius_monitoring_smart_monthly`) |
 | `STRIPE_API_VERSION` | Pinned API version; blank = the SDK's (`2025-08-27.basil`). Create the Stripe webhook endpoint on that same version — the app re-fetches every object from Stripe, so a mismatch is tolerated but not recommended |
 | `STRIPE_TEST_CLOCKS` | Dev only: attach new customers to a test clock |
@@ -612,8 +707,8 @@ that an email has an account. Portal POSTs accept JSON only (login CSRF).
 | `DOCUSIGN_REDIRECT_URI` | Redirect URI for the one-time consent link (default `${APP_URL}/settings`) |
 
 With the Stripe or DocuSign variables blank the server still boots; those
-features report *not configured* in Alarm Monitoring → Settings →
-Integrations and the related buttons are disabled.
+features report *not configured* in Alarm Monitoring → Settings → Stripe
+and DocuSign, and the related buttons are disabled.
 
 ### Setup runbook
 **DocuSign**
@@ -621,15 +716,19 @@ Integrations and the related buttons are disabled.
    key), generate an RSA key pair, and add the redirect URI
    (`${APP_URL}/settings`, or `DOCUSIGN_REDIRECT_URI`). Copy the API username
    (user GUID) and account id. Put the private key file outside the repo.
-2. Fill in the `DOCUSIGN_*` variables and restart. In *Alarm Monitoring → Settings → Integrations → Agreements (DocuSign)*,
-   click *Grant consent* once (signature + impersonation), then *Test connection*.
-3. Connect (push updates): in DocuSign *Settings → Connect → Connect Keys*,
-   add an HMAC key and put it in `DOCUSIGN_CONNECT_HMAC_KEYS`, and make sure
-   HMAC signing and envelope-level Connect (`eventNotification`) are enabled
-   on the account. Per-envelope HMAC only works once an account HMAC key
-   exists. The app adds the per-envelope webhook only when `APP_URL` is https
-   and a key is set; otherwise the poller (every 20 minutes) is the only
-   status path.
+2. Fill in the `DOCUSIGN_*` variables and restart. In *Alarm Monitoring →
+   Settings → Stripe and DocuSign → Agreements (DocuSign)*, click *Grant
+   consent* once (signature + impersonation), then *Test connection*.
+3. Connect (instant updates, optional but recommended): in DocuSign
+   *Settings → Connect → Connect Keys*, add an HMAC key and put it in
+   `DOCUSIGN_CONNECT_HMAC_KEYS`, and make sure HMAC signing and
+   envelope-level Connect (`eventNotification`) are enabled on the account.
+   Per-envelope HMAC only works once an account HMAC key exists. The app
+   adds the per-envelope listener (`${APP_URL}/api/webhooks/docusign`) only
+   when `APP_URL` is https and a key is set, and only to agreements sent
+   after that. Without it the status checks are the only status path: every
+   5 minutes, each agreement at most once every 15 minutes (DocuSign's
+   limit).
 4. **One-time tab check:** send a test agreement in the demo account and
    confirm the signature, name, date and package radio tabs sit where they
    should. Their offsets are `TAB_OFFSETS` in
@@ -640,36 +739,76 @@ Integrations and the related buttons are disabled.
 
 **Stripe**
 1. Set `STRIPE_SECRET_KEY` (test key first) and click *Sync prices to Stripe*
-   in Alarm Monitoring → Settings → Packages & pricing (CLI alternative:
+   in Alarm Monitoring → Settings → Plans and pricing (CLI alternative:
    `npm run stripe:bootstrap -w server`). It finds or creates one product and
-   monthly CAD price per configured package (by lookup key) and the HST tax
-   rate (exclusive), and shows the ids. Put the tax rate id in
+   monthly CAD price per configured plan (by lookup key) and the tax rate
+   (exclusive), and shows the ids. Put the tax rate id in
    `STRIPE_TAX_RATE_ID` (price overrides are optional). It is safe to re-run.
-2. Add a webhook endpoint `${APP_URL}/api/webhooks/stripe` on the API version
-   the app uses (`STRIPE_API_VERSION`, or the SDK's `2025-08-27.basil` when
-   blank), for: `checkout.session.completed`,
-   `checkout.session.expired`, `customer.subscription.created`,
-   `customer.subscription.updated`, `customer.subscription.deleted`,
-   `customer.subscription.paused`, `customer.subscription.resumed`,
-   `invoice.finalized`, `invoice.paid`, `invoice.payment_failed`,
-   `invoice.voided`, `invoice.marked_uncollectible`, `charge.refunded`. Put its
-   signing secret in `STRIPE_WEBHOOK_SECRET`. For local dev:
+   Custom plans and per-client prices need no Stripe price.
+2. Add a webhook endpoint `${APP_URL}/api/webhooks/stripe` (Stripe Dashboard
+   → Developers → Webhooks → *Add destination* → *Your account*, *Snapshot*
+   payload) on the API version the app uses (`STRIPE_API_VERSION`, or the
+   SDK's `2025-08-27.basil` when blank), for these 16 events (the app's
+   `HANDLED_EVENTS` in `server/src/services/contracts/billing.js`):
+   - `checkout.session.completed`
+   - `checkout.session.expired`
+   - `customer.subscription.created`
+   - `customer.subscription.updated`
+   - `customer.subscription.deleted`
+   - `customer.subscription.paused`
+   - `customer.subscription.resumed`
+   - `invoice.finalized`
+   - `invoice.paid`
+   - `invoice.payment_failed`
+   - `invoice.payment_action_required`
+   - `invoice.voided`
+   - `invoice.marked_uncollectible`
+   - `charge.refunded`
+   - `refund.updated`
+   - `refund.failed`
+
+   Put its signing secret in `STRIPE_WEBHOOK_SECRET`. For local dev:
    `stripe listen --forward-to localhost:4000/api/webhooks/stripe`.
+
+   **Upgrading from v2?** Your endpoint lacks 3 of these events. Stripe
+   Dashboard → Developers → Webhooks → your existing endpoint → add events:
+   `invoice.payment_action_required`, `refund.updated`, `refund.failed`.
+   Keep the endpoint and its signing secret. Without them refund updates
+   never arrive and no "confirm your payment" email goes out.
 3. **Customer Portal**: nothing to configure. The app creates its own portal
    configuration (card updates and invoice history on; cancellation and plan
-   switching off, since staff cancel in the app) and pins every session to it,
-   so a change to the dashboard default can't let homeowners cancel.
+   switching off, since cancelling happens in the app) and pins every
+   session to it, so a change to the dashboard default can't let homeowners
+   cancel in Stripe.
 4. Turn **off** Stripe's own customer emails for successful payments and
    upcoming renewals (the app sends its own, so the toggles work).
 5. *Subscriptions → Manage failed payments*: Smart Retries, then mark the
    subscription **unpaid** when retries run out.
 6. Set the HST number in Stripe's invoice settings and in
    `HST_REGISTRATION_NUMBER`.
-7. *Alarm Monitoring → Settings → Integrations → Payments (Stripe) → Test connection* checks the key and the catalog. Checkout is
-   blocked (and the boot log warns) whenever Stripe's prices or tax rate
-   differ from the packages and tax rate configured in Alarm Monitoring →
-   Settings → Packages & pricing (`server/src/services/contracts/pricing.js` holds only
-   the defaults); *Sync prices to Stripe* brings the catalog back in line.
+7. *Alarm Monitoring → Settings → Stripe and DocuSign → Payments (Stripe) →
+   Test connection* checks the key, the catalog and the webhook endpoint for
+   `${APP_URL}/api/webhooks/stripe`: no endpoint for that address, a
+   turned-off endpoint or a missing event fails the test, and each missing
+   event is named (unless the endpoint sends every event, `*`). If Stripe
+   cannot list the endpoints (for example a restricted key), the test only
+   warns. Checkout is blocked (and the boot log warns) whenever Stripe's
+   prices or tax rate differ from the plans and tax rate configured in
+   Alarm Monitoring → Settings → Plans and pricing
+   (`server/src/services/contracts/pricing.js` holds only the defaults);
+   *Sync prices to Stripe* brings the catalog back in line.
+8. **Changing the tax rate.** Stripe never changes a tax rate's percentage,
+   so a new rate needs a new tax rate in Stripe. Save the new rate in *Plans
+   and pricing* (it is refused while sent or signed-but-unpaid agreements
+   show the old rate; it names them), press *Sync prices to Stripe*, put the
+   new tax rate id in `STRIPE_TAX_RATE_ID` and restart. Until the id matches
+   the percentage, checkout is refused. Running subscriptions keep the rate
+   they started with.
+9. **Shared Stripe customers.** `npm run stripe:shared-customers -w server`
+   lists the Stripe customers that agreements of more than one household
+   use (older data). It only reads. Those clients' portal Billing page has
+   no *Update card*: staff take their card changes by phone. Never delete a
+   shared customer in Stripe: that cancels its subscriptions.
 
 **Backups.** Signed agreements, certificates and the contract history now
 live in MongoDB (`contractdocuments`, `alarmcontracts`, `contractevents`).
@@ -683,25 +822,39 @@ Deployment on the Windows server (`deploy.ps1` / `start-server.ps1`; Linux appen
 - **Branding** (Alarm Monitoring → Settings → Branding): company name, logo (upload
   or the bundled Apex Surveillance logo at `server/src/assets/apex-logo.png`),
   phone, email, website, colours, monitoring-centre name, emergency number,
-  and the *Email sender name* shown next to `RESEND_FROM`.
-  Every PDF, contract email and the homeowner portal use it.
-- **Templates** (Alarm Monitoring → Settings → Document / Email templates; editing is for managers): the
-  agreement text, the welcome packet, the code sheet and every contract
-  email are editable with Handlebars placeholders (`{{homeowner.name}}`,
+  and the *Email sender name* shown next to `RESEND_FROM`. Since v3 also the
+  details the agreement prints: legal name, business address, the
+  monitoring centre's 24/7 phone, office hours and, only if it is true, the
+  centre's certification. Every PDF, contract email and the homeowner
+  portal use it. PDFs and emails show the logo on the dark colour; a
+  see-through PNG logo that would be hard to see there gets a white plate
+  (check the preview). An SVG logo shows in the portal only.
+- **Templates** (Alarm Monitoring → Settings → Emails and documents; editing is for managers): the
+  agreement text, the welcome packet, the code sheet, the proof-of-monitoring
+  letter and every contract email are editable with Handlebars placeholders (`{{homeowner.name}}`,
   `{{account.number}}`, `{{brand.phone}}`…) and, for PDFs, block tags that
   position generated content (`[[account]]`, `[[codewords]]`, `[[usercodes]]`,
   `[[calllist]]`, `[[system]]`, `[[whotocall]]`, `[[emergencybar]]`,
   `[[signoff]]`, `[[kv]]`, `[[cover]]`). Live preview, send test (through
-  Resend), reset to default, version history. Defaults are seeded at boot
-  (`services/contracts/templateDefaults.js`).
+  Resend), reset to default, version history. A placeholder the template
+  does not know prints blank, so saving asks first (*Save anyway?*).
+  Defaults are seeded at boot (`services/contracts/templateDefaults.js`); a
+  template nobody edited moves to a new default by itself, an edited one
+  shows *Update available* (the agreement only changes when it is
+  published, in *Agreement & legal*).
 - **Alarm account** (contract page → Alarm account card): monitoring account
-  number (`AK84501`, prefix + counter), system details, installation status,
-  PIN holders, emergency call list. **Codes** (passcode phrase, duress phrase,
-  one PIN per user, duress PIN) are generated randomly, stored encrypted with
-  `APP_ENCRYPTION_KEY` (`services/contracts/codes.js`), revealed only through
-  an audited staff action (Alarm Monitoring staff), and printed on the **code sheet** PDF. The
-  **welcome packet** PDF is generated from its template and emailed on
-  activation (switchable).
+  number (`AK84501`, prefix + counter), system details, installation status
+  (*Connect & test* for custom clients), PIN holders, emergency call list.
+  **Codes** (disarm phrase, duress word, one PIN per user, duress PIN): by
+  default the homeowner sets them in the portal after signing (Settings →
+  *Monitoring setup* can let the app create them instead). They are stored
+  encrypted with `APP_ENCRYPTION_KEY` (`services/contracts/codes.js`),
+  revealed only through an audited staff action (Alarm Monitoring staff, at
+  most 30 reveals and code sheets an hour each), and printed on the **code
+  sheet** PDF, made on demand and never stored. Custom clients have keypad
+  PINs only when *Ask custom clients for keypad PINs* is on. The **welcome
+  packet** PDF is generated from its template and emailed on activation
+  (switchable).
 - **Pay link**: the welcome email carries a signed "Set up your monthly
   payment" link (`services/contracts/paylink.js`, `POST /api/portal/auth/paylink`)
   that opens Stripe Checkout without a password; staff can resend it.
@@ -709,14 +862,17 @@ Deployment on the Windows server (`deploy.ps1` / `start-server.ps1`; Linux appen
   sender, last check and *Test Resend*. There is no provider choice: Alarm
   Monitoring email always goes through Resend (`RESEND_API_KEY` and
   `RESEND_FROM`, both required), never SMTP.
-- **Pricing**: packages, prices and the tax rate are editable; contracts keep
-  the price snapshot they signed with; *Sync prices to Stripe* updates the
-  Stripe catalog (`scripts/stripeBootstrap.js syncCatalog`).
-- **Reminders** (Alarm Monitoring → Settings → Reminders & emails): days
+- **Pricing** (*Plans and pricing*): plans, prices and the tax rate are
+  editable; contracts keep the price snapshot they signed with; *Sync prices
+  to Stripe* updates the Stripe catalog (`scripts/stripeBootstrap.js
+  syncCatalog`). A plan still in use cannot be deleted (switch it off
+  instead), and the tax rate cannot change while sent or signed-but-unpaid
+  agreements show the old rate; both refusals name the agreements or plan.
+- **Reminders** (Alarm Monitoring → Settings → Reminders & email hours): days
   before a charge, failed-payment reminder cadence and cap, payment-setup
   nudges (first / repeat / max), [email hours](#alarm-monitoring-email-hours),
   welcome packet on activation, pay link on signing, code sheet in portal,
-  require-closed-lot, the *Internal copy* address.
+  require-closed-lot, the default signing mode, the *Internal copy* address.
 - **Clients** (`/contracts/clients`): every homeowner account with status,
   package, next charge, installation, documents and codes; *Export CSV* is
   `GET /api/contracts/clients.csv` (same filters as the page: account number,
@@ -726,7 +882,9 @@ Deployment on the Windows server (`deploy.ps1` / `start-server.ps1`; Linux appen
   payments CSV (`GET /api/contracts/analytics`, `/payments.csv`).
 
 ## Branch
-`main` is what `deploy.ps1` deploys. The alarm monitoring v2 work is on
-`main` (pull request #54). The users, roles and modules work
-([Users, roles and modules](#users-roles-and-modules)) lives on
-`claude/relaxed-wright-y0ug2b` until its pull request is merged.
+`main` is what `deploy.ps1` deploys. Alarm Monitoring v2 (pull request #54)
+and users, roles and modules (pull request #55) are on `main`. Alarm
+Monitoring v3 ([What's new](#whats-new-in-alarm-monitoring-v3)) lives on
+`claude/relaxed-wright-y0ug2b` until its pull request is merged; after the
+deploy, follow
+[After you deploy this update](docs/vps-deploy-runbook.md#after-you-deploy-this-update).

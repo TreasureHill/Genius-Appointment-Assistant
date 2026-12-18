@@ -76,8 +76,10 @@ const MAX_TEST_RECIPIENTS = 3;
 // sendContractEmail's "no route" answers: resend_not_configured (Alarm
 // Monitoring mail is Resend only), smtp_not_configured (its older name).
 const NOT_CONFIGURED_SKIPS = new Set(['resend_not_configured', 'smtp_not_configured']);
-// One sentence for every route (services/mailer.js NOT_CONFIGURED).
+// services/mailer.js: the log line names the .env settings; the answer to the
+// editor does not (R4-05), it says where the setup steps are.
 const RESEND_NOT_CONFIGURED = require('../services/mailer').NOT_CONFIGURED.monitoring;
+const EMAIL_NOT_SET_UP = require('../services/mailer').NOT_SET_UP.monitoring;
 // Sample households the editor can preview (§7.4: the agreement differs for
 // direct agreements; §1: custom clients have no builder lot).
 const SAMPLE_MODES = new Set(['remote', 'in_person', 'paper']);
@@ -467,7 +469,10 @@ router.post(
       actorName: who(req),
     });
     if (!r.ok) {
-      if (NOT_CONFIGURED_SKIPS.has(r.skipped)) throw contractError('not_configured', RESEND_NOT_CONFIGURED);
+      if (NOT_CONFIGURED_SKIPS.has(r.skipped)) {
+        console.warn(`[contracts] template test email not sent: ${RESEND_NOT_CONFIGURED}`);
+        throw contractError('not_configured', EMAIL_NOT_SET_UP);
+      }
       if (r.skipped) throw contractError('invalid_state', `Email skipped: ${r.skipped}`);
       throw contractError('email_failed', r.error || 'Send failed');
     }

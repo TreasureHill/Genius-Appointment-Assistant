@@ -58,3 +58,12 @@ export function emailProblemText(reason, { canManage = false, what = 'The email'
 export function emailNotSetUp(reason) {
   return reason === 'resend_not_configured';
 }
+
+/**
+ * The same "not set up" fact where no particular email is named (a template
+ * test send): "Email sending is not set up yet." and where to look.
+ * @param {{canManage?: boolean}} [o]
+ */
+export function emailNotSetUpText({ canManage = false } = {}) {
+  return `Email sending is not set up yet. ${FIX.email(canManage)}`;
+}

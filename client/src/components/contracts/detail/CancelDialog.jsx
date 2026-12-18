@@ -145,6 +145,9 @@ function RefundChoice({ name, value, checked, onChange, title, amount, tag, tagT
   );
 }
 
+// The result reads the response (result) and what submit recorded (outcome),
+// never d.contract: onDone(result) has already replaced it with the
+// cancelled agreement. Only its id is used (Send it again).
 function ResultView({ result, outcome, d, onClose, onDone }) {
   const refund = result.refund;
   const restart = result.restart;
@@ -179,7 +182,7 @@ function ResultView({ result, outcome, d, onClose, onDone }) {
             <Icon name="check" />
             <div>
               {result.contract && result.contract.status === 'canceled'
-                ? d.contract.status === 'awaiting_payment'
+                ? outcome.closedOut
                   ? 'The agreement is closed out. Its payment page no longer works.'
                   : 'The service is cancelled.'
                 : scheduled
@@ -281,7 +284,7 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
   const [fields, setFields] = useState({});
   const [forced, setForced] = useState({ less: false, statutory: false });
   const [result, setResult] = useState(null);
-  const [outcome, setOutcome] = useState({ keptCents: 0 });
+  const [outcome, setOutcome] = useState({ keptCents: 0, closedOut: false });
   const [tried, setTried] = useState(false);
   const seq = useRef(0);
   const noticeTimer = useRef(null);
@@ -429,7 +432,9 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
     if (restart) body.restart = true;
     try {
       const r = await api.post(`/api/contracts/${id}/cancel`, body);
-      setOutcome({ keptCents: finalWhen === 'period_end' ? keptCents : 0 });
+      // What the result says is decided here, from the agreement as it was:
+      // onDone(r) puts the cancelled agreement in d before the result shows.
+      setOutcome({ keptCents: finalWhen === 'period_end' ? keptCents : 0, closedOut: unpaidYet });
       setResult(r);
       onDone(r);
     } catch (err) {

@@ -601,14 +601,34 @@ function countersignerChangeOpen(c) {
   );
 }
 
+/**
+ * Whether this cancellation is one this release could email (pure; exported
+ * for tests): recorded (cancel.at, else the day Stripe ended the service:
+ * billing.endedAt, as retryCancelEmails reads it) on or after
+ * Setting.alarm.setupFeatureStartedAt, the first boot of this release
+ * (seedBoot.ensureSetupFeatureStart). Older cancellations never had the
+ * email, so their cancel.notified (false by default once a save writes the
+ * defaults) says nothing. Unknown dates, or no start recorded: false.
+ * Read only: stored data is never changed for it.
+ */
+function cancelEmailTracked(c, featureStartedAt) {
+  const k = (c && c.cancel) || {};
+  const b = (c && c.billing) || {};
+  const at = toDate(k.at) || toDate(b.endedAt);
+  const since = toDate(featureStartedAt);
+  return Boolean(at && since && at.getTime() >= since.getTime());
+}
+
 // Page actions that are not status guards (detail().actions):
 //  cancel_email: the cancellation email did not go out (cancel.notified is
-//    false once a cancel tried and failed) and it may be sent again now (A1);
+//    false once a cancel tried and failed) and it may be sent again now (A1),
+//    for a cancellation recorded since this release (cancelEmailTracked;
+//    POST /:id/cancel-email itself still sends for any);
 //  change_countersigner: the company's signature is still open (A2).
-function pageActionsFor(c) {
+function pageActionsFor(c, { featureStartedAt = null } = {}) {
   const k = (c && c.cancel) || {};
   return {
-    cancel_email: k.notified === false && !k.emailPending && !cancelEmailBlocker(c),
+    cancel_email: k.notified === false && !k.emailPending && !cancelEmailBlocker(c) && cancelEmailTracked(c, featureStartedAt),
     change_countersigner: countersignerChangeOpen(c),
   };
 }
@@ -783,7 +803,7 @@ async function detail(id) {
     documents,
     portalUsers: portalUsers.map((u) => portalUserView(u, now)),
     history,
-    actions: { ...actionsFor(contract), ...alarmActionsFor(contract), ...pageActionsFor(contract) },
+    actions: { ...actionsFor(contract), ...alarmActionsFor(contract), ...pageActionsFor(contract, { featureStartedAt: alarm.setupFeatureStartedAt }) },
     // How the signing links would go out if this were sent now (§7.1:
     // {delivery: ''|'app'|'docusign', reason}; a sent agreement keeps what it
     // used in envelope.delivery) and the DocuSign check times (§9).
@@ -2578,13 +2598,15 @@ router.patch(
       const fresh = await deps.AlarmContract().findById(c._id).select('alarm.installedOn alarm.installedBy').lean();
       const a = (fresh && fresh.alarm) || {};
       const on = contractDocuments.fmtDateOnly(a.installedOn);
+      // A custom client's own system is connected and tested, not installed (W9).
+      const connected = clientLabel.isCustomClient(c);
       await deps.logContractEvent({
         contract: c,
         type: 'installed',
         actor: 'user',
         actorName: who(req),
-        message: `System installed${on ? ` on ${on}` : ''}${a.installedBy ? ` by ${a.installedBy}` : ''}`,
-        meta: { installedOn: a.installedOn || null, installedBy: a.installedBy || '' },
+        message: `System ${connected ? 'connected' : 'installed'}${on ? ` on ${on}` : ''}${a.installedBy ? ` by ${a.installedBy}` : ''}`,
+        meta: { installedOn: a.installedOn || null, installedBy: a.installedBy || '', ...(connected ? { connected: true } : {}) },
         mirror: true,
       });
     }
@@ -2668,7 +2690,7 @@ router.post(
     let firstError = null;
     for (const kind of kinds) {
       try {
-        const r = await contractDocuments.generateDocument(c._id, kind, { actor: 'user', actorName: who(req), store });
+        const r = await contractDocuments.generateDocument(c._id, kind, { actor: 'user', actorName: who(req), store, meta: clientMeta(req) });
         generated.push({ kind, ok: true, stored: Boolean(r.document), documentId: r.document ? String(r.document._id) : null, size: r.buffer.length });
       } catch (err) {
         if (kinds.length === 1) throw err;
@@ -2679,7 +2701,7 @@ router.post(
       }
     }
     if (firstError && !generated.some((g) => g.ok)) throw firstError;
-    res.json({ generated, ...(await detail(c._id)) });
+    res.json({ generated, ...(await deps.detail(c._id)) });
   })
 );
 
@@ -2694,19 +2716,21 @@ function sendPdfInline(res, pdf, filename) {
 
 // Fresh renders for the browser (nothing stored unless ?store=1). The code
 // sheet shows the codes: never from another site's link, one from the
-// user's hourly reveal budget, and the render is logged with where from.
+// user's hourly reveal budget, and the render is logged with where from
+// (codes_viewed and document_generated both carry the IP and browser).
 function previewRoute(kind) {
   const spec = contractDocuments.GENERATED_KINDS[kind];
   return handle(async (req, res) => {
     const c = await loadContract(req.params.id);
     const store = req.query.store === '1' || req.query.store === 'true';
     const actor = { actor: 'user', actorName: who(req) };
+    const meta = clientMeta(req);
     if (kind === 'code_sheet') await setupRoutes().setup.guardStaffReveal(req, c);
     let pdf;
     if (store) {
-      pdf = (await contractDocuments.generateDocument(c._id, kind, { ...actor, store: true })).buffer;
+      pdf = (await contractDocuments.generateDocument(c._id, kind, { ...actor, store: true, meta })).buffer;
     } else if (kind === 'code_sheet') {
-      pdf = await contractDocuments.renderCodeSheet(c._id, { ...actor, log: false });
+      pdf = await contractDocuments.renderCodeSheet(c._id, { ...actor, log: false, meta });
       await deps.logContractEvent({
         contract: c,
         type: 'document_generated',
@@ -2715,7 +2739,7 @@ function previewRoute(kind) {
         meta: { kind, stored: false, via: 'staff', ...clientMeta(req) },
       });
     } else {
-      pdf = await contractDocuments.renderWelcomePacket(c._id, actor);
+      pdf = await contractDocuments.renderWelcomePacket(c._id, { ...actor, meta });
     }
     sendPdfInline(res, pdf, `${c.number}-${spec.suffix}.pdf`);
   });
@@ -2731,7 +2755,7 @@ router.post(
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
     assertAlarmCan('send_welcome_packet', c);
-    const r = await contractDocuments.sendWelcomePacket(c._id, { actor: 'user', actorName: who(req), force: true });
+    const r = await contractDocuments.sendWelcomePacket(c._id, { actor: 'user', actorName: who(req), force: true, meta: clientMeta(req) });
     if (!r.ok) {
       if (r.skipped === 'not_available') {
         throw contractError('not_available', 'The welcome packet email is not available yet (document templates are not installed)', { status: 503 });
@@ -2739,7 +2763,7 @@ router.post(
       if (r.error === 'not_found') throw contractError('not_found', 'Contract not found');
       throw emailResultError(r);
     }
-    res.json({ sent: true, messageId: r.messageId || '', ...(await detail(c._id)) });
+    res.json({ sent: true, messageId: r.messageId || '', ...(await deps.detail(c._id)) });
   })
 );
 
@@ -2849,7 +2873,7 @@ router.get(
         actorName: who(req),
         via: 'download',
         version: (c.alarm && c.alarm.codesVersion) || 1,
-        meta: { documentId: String(doc._id) },
+        meta: { documentId: String(doc._id), ...clientMeta(req) },
       });
     }
     // Stored code sheets are encrypted at rest (ContractDocument.encrypted);
@@ -3302,6 +3326,7 @@ module.exports.refreshDecision = refreshDecision;
 module.exports.cancelEmailBlocker = cancelEmailBlocker;
 module.exports.countersignerChangeOpen = countersignerChangeOpen;
 module.exports.pageActionsFor = pageActionsFor;
+module.exports.cancelEmailTracked = cancelEmailTracked;
 module.exports.serviceEndOf = serviceEndOf;
 module.exports.withEmailReason = withEmailReason;
 module.exports._embeddedSessions = embeddedSessions;

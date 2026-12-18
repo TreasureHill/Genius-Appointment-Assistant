@@ -31,6 +31,8 @@ const { contractError } = require('../contracts/errors');
 
 const D = (iso) => new Date(iso);
 const NOW = D('2026-12-17T15:00:00Z');
+// Setting.alarm.setupFeatureStartedAt: the first boot of this release.
+const FEATURE_START = D('2026-12-01T12:00:00Z');
 const MIN = 60 * 1000;
 const oid = () => new mongoose.Types.ObjectId();
 
@@ -64,22 +66,41 @@ t('withEmailReason: a failed result gains its reason; ok and null pass through',
 });
 t('cancel email again (A1): offered when the email did not go out and the cancellation is on the books, never while the dialog still has it to send', () => {
   const canceled = (o = {}) => ({ status: 'canceled', cancel: { notified: false, at: NOW, when: 'now' }, billing: { status: 'canceled' }, ...o });
+  const since = { featureStartedAt: FEATURE_START };
   assert.strictEqual(router.cancelEmailBlocker(canceled()), '');
-  assert.deepStrictEqual(router.pageActionsFor(canceled()), { cancel_email: true, change_countersigner: false });
-  assert.strictEqual(router.pageActionsFor(canceled({ cancel: { notified: true, at: NOW, when: 'now' } })).cancel_email, false, 'it went out');
-  assert.strictEqual(router.pageActionsFor(canceled({ cancel: { at: NOW, when: 'now' } })).cancel_email, false, 'never tried');
-  assert.strictEqual(router.pageActionsFor(canceled({ cancel: { notified: false, emailPending: true, at: NOW, when: 'now' } })).cancel_email, false, 'the dialog sends it');
+  assert.deepStrictEqual(router.pageActionsFor(canceled(), since), { cancel_email: true, change_countersigner: false });
+  assert.strictEqual(router.pageActionsFor(canceled({ cancel: { notified: true, at: NOW, when: 'now' } }), since).cancel_email, false, 'it went out');
+  assert.strictEqual(router.pageActionsFor(canceled({ cancel: { at: NOW, when: 'now' } }), since).cancel_email, false, 'never tried');
+  assert.strictEqual(router.pageActionsFor(canceled({ cancel: { notified: false, emailPending: true, at: NOW, when: 'now' } }), since).cancel_email, false, 'the dialog sends it');
   const portal = canceled({ cancelRequest: { requestedAt: NOW } });
   assert.match(router.cancelEmailBlocker(portal), /Finish the cancellation first/);
-  assert.strictEqual(router.pageActionsFor(portal).cancel_email, false);
+  assert.strictEqual(router.pageActionsFor(portal, since).cancel_email, false);
   // A cancel at the period end, in force.
   const scheduled = { status: 'active', cancel: { notified: false, at: NOW, when: 'period_end' }, billing: { status: 'active', cancelAtPeriodEnd: true } };
-  assert.strictEqual(router.pageActionsFor(scheduled).cancel_email, true);
+  assert.strictEqual(router.pageActionsFor(scheduled, since).cancel_email, true);
   // Revoked since (Stripe no longer ends it): nothing to confirm.
   const revoked = { ...scheduled, billing: { status: 'active', cancelAtPeriodEnd: false } };
   assert.match(router.cancelEmailBlocker(revoked), /no cancellation to confirm/);
-  assert.strictEqual(router.pageActionsFor(revoked).cancel_email, false);
-  assert.strictEqual(router.pageActionsFor({ status: 'active', cancel: { notified: false } }).cancel_email, false);
+  assert.strictEqual(router.pageActionsFor(revoked, since).cancel_email, false);
+  assert.strictEqual(router.pageActionsFor({ status: 'active', cancel: { notified: false } }, since).cancel_email, false);
+});
+t('cancel email again (W6): only for a cancellation recorded on or after the feature start; older ones never had the email', () => {
+  const since = { featureStartedAt: FEATURE_START };
+  const before = D('2026-11-20T15:00:00Z');
+  // An agreement cancelled before this release: a later save stored the
+  // schema defaults (cancel.notified false) but no cancel.at.
+  const old = { status: 'canceled', cancel: { notified: false, emailPending: false }, billing: { status: 'canceled', endedAt: before } };
+  assert.strictEqual(router.cancelEmailBlocker(old), '', 'the route itself would still send it');
+  assert.strictEqual(router.pageActionsFor(old, since).cancel_email, false);
+  assert.strictEqual(router.pageActionsFor({ ...old, billing: { status: 'canceled' } }, since).cancel_email, false, 'no date at all');
+  assert.strictEqual(router.pageActionsFor({ ...old, cancel: { notified: false, at: before, when: 'now' } }, since).cancel_email, false, 'recorded before the start');
+  // Recorded on or after the start: by the cancel paths, or Stripe ended it.
+  assert.strictEqual(router.pageActionsFor({ ...old, cancel: { notified: false, at: FEATURE_START, when: 'now' } }, since).cancel_email, true, 'the start itself counts');
+  assert.strictEqual(router.pageActionsFor({ ...old, billing: { status: 'canceled', endedAt: NOW } }, since).cancel_email, true, 'a service Stripe ended');
+  // No start recorded (the boot step failed): never claimed.
+  assert.strictEqual(router.pageActionsFor({ ...old, cancel: { notified: false, at: NOW, when: 'now' } }).cancel_email, false);
+  assert.strictEqual(router.cancelEmailTracked({ cancel: { at: 'not a date' } }, FEATURE_START), false);
+  assert.strictEqual(router.cancelEmailTracked({ cancel: { at: NOW.toISOString() } }, FEATURE_START.toISOString()), true, 'stored strings read as dates');
 });
 t('change who countersigns (A2): out for signature with an open company signature only (changeCompanySigner’s rule)', () => {
   const sent = (o = {}) => ({
@@ -316,6 +337,32 @@ t('PATCH /:id/alarm: a call list saved from the alarm card moves the setup’s c
   assert.strictEqual(r.status, 200, JSON.stringify(r.json));
   assert.strictEqual(new Date(rowOf(c).alarm.setup.contactsUpdatedAt).toISOString(), '2026-12-02T00:00:00.000Z');
   assert.ok(!('alarm.setup.contactsUpdatedAt' in rec.updates.at(-1).update.$set));
+});
+
+t('PATCH /:id/alarm (W9): marking the system installed writes "System connected" for a custom client, "System installed" for a builder lot', async () => {
+  const alarmAccount = require('../contracts/alarmAccount');
+  const savedDefaults = alarmAccount.ensureAlarmDefaults;
+  alarmAccount.ensureAlarmDefaults = async () => ({ filled: [] });
+  try {
+    const body = { installationStatus: 'installed', installedOn: '2026-12-16', installedBy: 'Sam Example' };
+    reset();
+    const custom = addContract({ status: 'active', clientType: 'custom', alarm: { callList: [], setup: {}, installationStatus: 'scheduled' } });
+    let r = await call('PATCH', `/${custom._id}/alarm`, body);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    let ev = eventsOf('installed');
+    assert.strictEqual(ev.length, 1);
+    assert.strictEqual(ev[0].message, 'System connected on December 16, 2026 by Sam Example');
+    assert.strictEqual(ev[0].meta.connected, true);
+    reset();
+    const lot = addContract({ status: 'active', clientType: 'lot', lot: oid(), alarm: { callList: [], setup: {}, installationStatus: 'pending' } });
+    r = await call('PATCH', `/${lot._id}/alarm`, body);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    ev = eventsOf('installed');
+    assert.strictEqual(ev[0].message, 'System installed on December 16, 2026 by Sam Example');
+    assert.ok(!('connected' in ev[0].meta), 'a lot event keeps its old shape');
+  } finally {
+    alarmAccount.ensureAlarmDefaults = savedDefaults;
+  }
 });
 
 t('POST /:id/void, app delivery: the agreement_withdrawn email after the void; how it went comes back as withdrawn (A3)', async () => {
@@ -607,7 +654,51 @@ t('emailProblemText: one plain sentence per reason code; where to fix it for man
   assert.strictEqual(emailNotSetUp('resend_not_configured'), true);
   assert.strictEqual(emailNotSetUp('provider_error'), false);
 });
+t('emailNotSetUpText: the template test send says it in the same words, never the old "Add the Resend key in Settings" (W3)', async () => {
+  const { emailNotSetUpText } = await load('emailProblem.js');
+  assert.strictEqual(emailNotSetUpText({ canManage: true }), 'Email sending is not set up yet. See how to set it up in Alarm Monitoring settings, under Email (Resend).');
+  assert.strictEqual(emailNotSetUpText(), 'Email sending is not set up yet. Ask an Alarm Monitoring manager to have it set up.');
+  const editor = fs.readFileSync(path.join(CLIENT_DIR, 'settings', 'TemplateEditor.jsx'), 'utf8');
+  assert.ok(editor.includes('emailNotSetUpText({ canManage: true })'), 'the editor uses the shared sentence');
+  assert.ok(!/Add the Resend key/.test(editor), 'the key goes in the server .env, not in Settings');
+});
 
+t('Cancel dialog result (W5): the headline uses what submit recorded, never the agreement onDone already replaced', () => {
+  const src = fs.readFileSync(path.join(CLIENT_DIR, 'detail', 'CancelDialog.jsx'), 'utf8');
+  const view = src.slice(src.indexOf('function ResultView('), src.indexOf('export default function CancelDialog('));
+  assert.ok(view.length > 200, 'ResultView found');
+  assert.ok(!/d\.contract\.(status|billing|cancel|signedAt)/.test(view), 'no contract state read after onDone');
+  assert.ok(view.includes('outcome.closedOut'), 'closed out: as recorded at submit');
+  assert.ok(/setOutcome\(\{[^}]*closedOut: unpaidYet[^}]*\}\)/.test(src), 'recorded from the agreement as it was');
+  assert.ok(src.indexOf('setOutcome({') < src.indexOf('onDone(r);', src.indexOf('async function submit(')), 'recorded before onDone');
+});
+t('installWords (W9): the Clients tiles and filter say installed for builder lots, connected for custom clients, both when both are listed', async () => {
+  const { installWords } = await load('clients/installWords.js');
+  const lot = installWords('lot');
+  const custom = installWords('custom');
+  const both = installWords('');
+  assert.deepStrictEqual([lot.done, lot.waiting, lot.filterLabel], ['Installed', 'Awaiting install', 'Installation']);
+  assert.deepStrictEqual([custom.done, custom.waiting, custom.filterLabel], ['Connected', 'Awaiting connection', 'Connection']);
+  assert.deepStrictEqual([both.done, both.waiting, both.filterLabel], ['Installed or connected', 'Awaiting install or connection', 'Installation or connection']);
+  assert.strictEqual(installWords('something else'), both);
+  for (const w of [lot, custom, both]) assert.deepStrictEqual(w.options.map(([v]) => v), ['', 'pending', 'scheduled', 'installed'], 'the same statuses');
+  assert.ok(!custom.options.some(([, l]) => /install/i.test(l)) && !/install/i.test(custom.doneTitle + custom.waitingTitle), 'no install words for custom clients');
+  assert.ok(both.options.slice(1).every(([, l]) => /install/i.test(l) && /connect|test/i.test(l)), 'both words when both are listed');
+  assert.deepStrictEqual([lot.scheduled(1), lot.scheduled(2), custom.scheduled(1), custom.scheduled(3), both.scheduled(2)], ['+ 1 install scheduled', '+ 2 installs scheduled', '+ 1 test scheduled', '+ 3 tests scheduled', '+ 2 scheduled']);
+});
+t('eventMeta / eventMessage (W9): the history says "System connected" for a custom client, older events included; a lot still says installed', async () => {
+  const { eventMeta, eventMessage, eventTitle } = await load('fmt.js');
+  const old = { type: 'installed', message: 'System installed on Dec 16, 2026 by Sam Example', meta: { installedBy: 'Sam Example' } };
+  const fresh = { type: 'installed', message: 'System connected on Dec 16, 2026 by Sam Example', meta: { connected: true } };
+  assert.strictEqual(eventMeta(old).label, 'System installed');
+  assert.strictEqual(eventMeta(old, { custom: true }).label, 'System connected');
+  assert.strictEqual(eventMeta(fresh).label, 'System connected', 'the server marked it');
+  assert.strictEqual(eventTitle({ type: 'installed' }, { custom: true }), 'System connected');
+  assert.strictEqual(eventMessage(old), 'System installed on Dec 16, 2026 by Sam Example.');
+  assert.strictEqual(eventMessage(old, { custom: true }), 'System connected on Dec 16, 2026 by Sam Example.');
+  assert.strictEqual(eventMessage({ type: 'system_updated', message: 'System installed note' }, { custom: true }), 'System installed note.', 'other events are left alone');
+  assert.strictEqual(eventMeta(old, { custom: true }).icon, eventMeta(old).icon);
+});
 t('withdrawNotice / withdrawnText: in-app signers get our email, DocuSign delivery gets DocuSign\'s notice, in person nobody is emailed (A3)', async () => {
   const { withdrawNotice, withdrawnText } = await load('withdrawn.js');
   const app = { signingMode: 'remote', envelope: { delivery: 'app' } };
@@ -672,9 +763,100 @@ t('nextStep: the Contracts list asks for the monitoring start date from day 21, 
 });
 
 t('no Node APIs in the client helpers', () => {
-  for (const rel of ['emailProblem.js', 'withdrawn.js', 'lateStart.js', 'clients/nextStep.js']) {
+  for (const rel of ['emailProblem.js', 'withdrawn.js', 'lateStart.js', 'clients/nextStep.js', 'clients/installWords.js']) {
     const src = fs.readFileSync(path.join(CLIENT_DIR, rel), 'utf8');
     for (const bad of ['require(', 'module.exports', 'process.', 'Buffer', '__dirname']) assert.ok(!src.includes(bad), `${rel}: ${bad}`);
+  }
+});
+
+t('GET /:id (W6): the cancellation email banner shows for a cancellation recorded since the feature start, not for an older one; nothing is written', async () => {
+  // The real detail() over patched model statics (no database).
+  const AlarmContract = require('../../models/AlarmContract');
+  const ContractEvent = require('../../models/ContractEvent');
+  const ContractPayment = require('../../models/ContractPayment');
+  const ContractDocument = require('../../models/ContractDocument');
+  const PortalUser = require('../../models/PortalUser');
+  const Setting = require('../../models/Setting');
+  const q = (value) => {
+    const chain = { populate: () => chain, select: () => chain, sort: () => chain, limit: () => chain, lean: async () => clone(value) };
+    return chain;
+  };
+  const base = (o) => ({
+    _id: oid(),
+    number: 'NWHS-0101',
+    status: 'canceled',
+    isCurrent: true,
+    clientType: 'custom',
+    clientKey: 'client:example',
+    property: { street: '14 Example St', city: 'Toronto', province: 'ON', postalCode: 'M5V 0A1' },
+    purchasers: [{ role: 'buyer', name: 'Jane Example', email: 'jane@example.com', phone: '416-555-0100' }],
+    signedAt: D('2026-06-01T12:00:00Z'),
+    createdAt: D('2026-05-30T12:00:00Z'),
+    envelope: {},
+    alarm: {},
+    ...o,
+  });
+  // Cancelled before this release; a later save stored the defaults.
+  const old = base({ number: 'NWHS-0101', cancel: { notified: false, emailPending: false }, billing: { status: 'canceled', endedAt: D('2026-11-20T15:00:00Z') } });
+  // Cancelled since, and the email failed.
+  const fresh = base({ number: 'NWHS-0102', cancel: { notified: false, emailPending: false, at: D('2026-12-15T15:00:00Z'), when: 'now', initiatedBy: 'customer' }, billing: { status: 'canceled', endedAt: D('2026-12-15T15:00:00Z') } });
+  const rows = { [String(old._id)]: old, [String(fresh._id)]: fresh };
+  const writes = [];
+  const write = (name) => async () => {
+    writes.push(name);
+    throw new Error(`${name} must not run`);
+  };
+  const saved = {
+    findById: AlarmContract.findById,
+    find: AlarmContract.find,
+    updateOne: AlarmContract.updateOne,
+    updateMany: AlarmContract.updateMany,
+    findOneAndUpdate: AlarmContract.findOneAndUpdate,
+    events: ContractEvent.find,
+    payments: ContractPayment.find,
+    documents: ContractDocument.find,
+    portalUsers: PortalUser.find,
+    getSingleton: Setting.getSingleton,
+    detail: router._deps.detail,
+  };
+  let setting = { alarm: { setupFeatureStartedAt: FEATURE_START } };
+  try {
+    AlarmContract.findById = (id) => q(rows[String(id)] || null);
+    AlarmContract.find = () => q([]);
+    AlarmContract.updateOne = write('updateOne');
+    AlarmContract.updateMany = write('updateMany');
+    AlarmContract.findOneAndUpdate = write('findOneAndUpdate');
+    ContractEvent.find = () => q([]);
+    ContractPayment.find = () => q([]);
+    ContractDocument.find = () => q([]);
+    PortalUser.find = () => q([]);
+    Setting.getSingleton = async () => setting;
+    router._deps.detail = savedDeps.detail;
+
+    let r = await call('GET', `/${old._id}`);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.strictEqual(r.json.actions.cancel_email, false, 'cancelled before the feature start: no banner, no menu item');
+    assert.strictEqual(r.json.contract.cancel.notified, false, 'the stored flag is shown as it is');
+    r = await call('GET', `/${fresh._id}`);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.strictEqual(r.json.actions.cancel_email, true, 'cancelled since: the banner offers to send it again');
+    // No start recorded yet (the boot step failed): no banner either.
+    setting = { alarm: {} };
+    r = await call('GET', `/${fresh._id}`);
+    assert.strictEqual(r.json.actions.cancel_email, false);
+    assert.deepStrictEqual(writes, [], 'stored data is never changed');
+  } finally {
+    AlarmContract.findById = saved.findById;
+    AlarmContract.find = saved.find;
+    AlarmContract.updateOne = saved.updateOne;
+    AlarmContract.updateMany = saved.updateMany;
+    AlarmContract.findOneAndUpdate = saved.findOneAndUpdate;
+    ContractEvent.find = saved.events;
+    ContractPayment.find = saved.payments;
+    ContractDocument.find = saved.documents;
+    PortalUser.find = saved.portalUsers;
+    Setting.getSingleton = saved.getSingleton;
+    router._deps.detail = saved.detail;
   }
 });
 

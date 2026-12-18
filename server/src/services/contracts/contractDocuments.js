@@ -552,12 +552,13 @@ function openDocumentData(doc) {
 /**
  * Upsert the stored copy (ContractDocument singleton, source 'generated') and
  * point alarm.documents.<ref> at it. Logs document_generated {kind, documentId,
- * sha256, size, stored:true}. The code sheet is stored encrypted
+ * sha256, size, stored:true}, plus the request's IP and browser when `meta`
+ * (the routes' clientMeta(req)) carries them. The code sheet is stored encrypted
  * (sealDocumentData); size / sha256 always describe the plaintext PDF.
  * @returns {Promise<object>} the ContractDocument without `data`
  * @throws not_found | invalid_document | document_too_large
  */
-async function storeGeneratedDocument(contract, kind, buffer, { actor = 'system', actorName = '', log = true } = {}) {
+async function storeGeneratedDocument(contract, kind, buffer, { actor = 'system', actorName = '', log = true, meta = null } = {}) {
   const spec = specFor(kind);
   const ContractDocument = deps.ContractDocument();
   const AlarmContract = deps.AlarmContract();
@@ -596,7 +597,7 @@ async function storeGeneratedDocument(contract, kind, buffer, { actor = 'system'
       actor,
       actorName,
       message: `${spec.label} generated and stored`,
-      meta: { kind, documentId: String(doc._id), sha256: doc.sha256, size: doc.size, stored: true },
+      meta: { kind, documentId: String(doc._id), sha256: doc.sha256, size: doc.size, stored: true, ...requestMeta(meta) },
     });
   }
   return doc;
@@ -612,7 +613,7 @@ async function storeGeneratedDocument(contract, kind, buffer, { actor = 'system'
 async function generateDocument(contract, kind, { actor = 'system', actorName = '', store = true, meta = null } = {}) {
   const keep = Boolean(store) && kind !== 'code_sheet';
   const buffer = await renderGenerated(kind, contract, { actor, actorName, log: !keep, meta });
-  const document = keep ? await storeGeneratedDocument(contract, kind, buffer, { actor, actorName }) : null;
+  const document = keep ? await storeGeneratedDocument(contract, kind, buffer, { actor, actorName, meta }) : null;
   return { buffer, document };
 }
 
@@ -648,10 +649,13 @@ function welcomePacketClaimFilter(now, { maxAttempts = MAX_WELCOME_PACKET_ATTEMP
  * before the claim is released, so the cap is kept for real failures and the
  * packet goes out once Resend is set up. Never throws.
  * @param {string|object} contract id or lean contract
+ * @param {{actor?: string, actorName?: string, force?: boolean, meta?: object}} [opts]
+ *   meta = the staff route's clientMeta(req): a packet generated for the send
+ *   logs its document_generated with the IP and browser
  * @returns {Promise<{ok: boolean, skipped?: 'already_sent'|'claimed'|'too_many_attempts'|'not_available'|string,
  *   error?: string, messageId?: string, attempts?: number}>}
  */
-async function sendWelcomePacket(contract, { actor = 'system', actorName = '', force = false } = {}) {
+async function sendWelcomePacket(contract, { actor = 'system', actorName = '', force = false, meta = null } = {}) {
   const AlarmContract = deps.AlarmContract();
   const c = await AlarmContract.findById(idOf(contract)).lean();
   if (!c) return { ok: false, error: 'not_found' };
@@ -688,7 +692,7 @@ async function sendWelcomePacket(contract, { actor = 'system', actorName = '', f
       const doc = await deps.ContractDocument().findOne({ _id: ref, contract: c._id }).lean();
       if (doc && doc.data) buffer = openDocumentData(doc);
     }
-    if (!buffer) ({ buffer } = await generateDocument(c, 'welcome_packet', { actor, actorName, store: true }));
+    if (!buffer) ({ buffer } = await generateDocument(c, 'welcome_packet', { actor, actorName, store: true, meta }));
     const r = await deps.emails().sendContractEmail({
       contract: c,
       kind: 'welcome_packet',

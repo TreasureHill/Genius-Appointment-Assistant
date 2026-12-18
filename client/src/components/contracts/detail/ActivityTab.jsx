@@ -22,7 +22,7 @@ export default function ActivityTab({ d, tz }) {
           <Empty icon="activity" title="Nothing recorded yet" />
         ) : (
           <>
-            <EventList events={events.slice(0, shown)} tz={tz} />
+            <EventList events={events.slice(0, shown)} tz={tz} custom={Boolean(d.client && d.client.type === 'custom')} />
             {events.length > shown && (
               <div className="cd-actions">
                 <button type="button" className="secondary small" onClick={() => setShown((n) => n + PAGE)}>

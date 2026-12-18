@@ -248,6 +248,25 @@ t('card expiring names the expiry and the next charge', () => {
   assert.ok(txt.includes('11/2026'));
   assert.ok(txt.includes('December 3, 2026'));
 });
+t('W7: the upcoming, failed and expiring card emails say to call when the Billing page shows no Update card; the branded layout stays', () => {
+  const branded = { ...setting, alarm: { ...setting.alarm, brand: { companyName: 'Acme Alarms', legalName: 'Acme Alarms Inc.', phone: '416-555-0100', email: 'hi@acme.test' } } };
+  const c = (data) => ({ contract, setting: branded, tz: TZ, data });
+  const cases = [
+    ['upcoming', emails.upcomingPaymentEmail(c({})), 'To change it, log in to your account and choose Update card on the Billing page. If you do not see Update card, call us at 416-555-0100'],
+    ['failed', emails.paymentFailedEmail(c({ payment: { amountDueCents: 3728, amountRemainingCents: 3728, number: 'N-2' } })), 'If you do not see Update card on the Billing page, call us at 416-555-0100'],
+    ['expiring', emails.cardExpiringEmail(c({ expMonth: 11, expYear: 2026, chargeDate: contract.billing.currentPeriodEnd })), 'If you do not see Update card on the Billing page, call us at 416-555-0100'],
+  ];
+  for (const [name, r, line] of cases) {
+    const txt = textOf(r.html);
+    assert.ok(txt.includes(line), `${name}: ${txt}`);
+    assert.ok(txt.indexOf('Update your card') < 0 || txt.indexOf('Update your card') < txt.indexOf(line), `${name}: under the button`);
+    assert.ok(r.html.includes('call us at <span style="white-space:nowrap;">416-555-0100</span>.'), `${name}: the number never wraps`);
+    assert.ok(r.text.includes('call us at 416-555-0100.'), `${name} text part: ${r.text}`);
+    // The branded layout: 600 px table, header name, regards and the footer.
+    assert.ok(r.html.includes('width="600"') && txt.includes('Regards, Acme Alarms') && txt.includes('Acme Alarms Inc.'), name);
+    assert.ok(!/undefined|\[object|{{/.test(r.subject + r.html + r.text), `${name} leaks`);
+  }
+});
 t('password reset: 1 hour wording and fragment link', () => {
   const r = emails.passwordResetEmail({ contract: null, setting, tz: TZ, data: { actionUrl: emails.setPasswordUrl('R', 'reset') } });
   assert.ok(r.html.includes('/portal/reset#t=R'));
@@ -289,6 +308,25 @@ t('every kind (old and new) renders with https / mailto / tel links only, a plai
   } finally {
     env.appUrl = saved;
   }
+});
+t('W8: times print in house style ("10:05 a.m.", office time, no zone name); the shared formatInTimezone keeps its "AM EST" for logs', () => {
+  const templates = require('../contracts/templates');
+  const { formatInTimezone } = require('../sendWindow');
+  const at = (iso) => templates.fmtDateTime(new Date(iso), TZ);
+  assert.strictEqual(at('2026-12-14T15:05:00Z'), 'December 14, 2026 at 10:05\u00a0a.m.');
+  assert.strictEqual(at('2026-12-14T17:30:00Z'), 'December 14, 2026 at 12:30\u00a0p.m.', 'noon is p.m.');
+  assert.strictEqual(at('2026-12-14T05:05:00Z'), 'December 14, 2026 at 12:05\u00a0a.m.', 'midnight is 12 a.m.');
+  assert.strictEqual(at('2026-12-15T04:59:00Z'), 'December 14, 2026 at 11:59\u00a0p.m.', 'the office day');
+  assert.strictEqual(at('2026-07-14T16:05:00Z'), 'July 14, 2026 at 12:05\u00a0p.m.', 'summer time');
+  assert.strictEqual(templates.fmtDateTime(new Date('2026-12-14T15:05:00Z'), 'Not/AZone'), 'December 14, 2026 at 10:05\u00a0a.m.', 'a bad zone falls back to the office');
+  assert.strictEqual(templates.fmtDateTime('nope', TZ), '');
+  const r = emails.BUILDERS.security_notice({ contract, setting, tz: TZ, data: { what: 'codes', at: new Date('2026-12-14T15:05:00Z') } });
+  const txt = textOf(r.html);
+  assert.ok(/changed on December 14, 2026 at 10:05\sa\.m\. If this was you/.test(txt), txt);
+  assert.ok(r.html.includes('on December 14, 2026 at 10:05\u00a0a.m.</'), 'a.m. stays on the line of its time; one period');
+  assert.ok(/changed on December 14, 2026 at 10:05\sa\.m\.\n/.test(r.text), r.text);
+  assert.ok(!/\b(AM|PM)\b|\bES?T\b|EDT/.test(r.subject + txt + r.text), 'no "AM EST"');
+  assert.match(formatInTimezone(new Date('2026-12-14T15:05:00Z'), TZ), /10:05 AM EST/, 'the shared formatter is unchanged');
 });
 t('bookkeeping for the new kinds: builders, labels, personal (one recipient), toggles, milestone events', () => {
   for (const k of NEW_KINDS) {

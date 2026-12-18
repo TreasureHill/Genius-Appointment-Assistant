@@ -269,7 +269,8 @@ export function EventIcon({ name, size = 14 }) {
 
 export const eventLabel = (type) => (EVENT_META[type] ? EVENT_META[type][0] : String(type || '').replace(/_/g, ' '));
 
-export function EventList({ events, tz, limit }) {
+// custom: the agreement is a custom client's (fmt.js eventMeta words).
+export function EventList({ events, tz, limit, custom = false }) {
   const list = limit ? (events || []).slice(0, limit) : events || [];
   if (!list.length) return <div className="muted" style={{ fontSize: 13 }}>No history yet.</div>;
   return (
@@ -277,14 +278,14 @@ export function EventList({ events, tz, limit }) {
       {list.map((e) => {
         // fmt.js eventMeta: the label, icon and tone of every event type
         // (and of the kinds inside email_sent / admin_action / portal_request).
-        const { label, icon, tone } = eventMeta(e);
+        const { label, icon, tone } = eventMeta(e, { custom });
         return (
           <div key={e._id} className="timeline-item">
             <span className={`ct-event-icon${tone ? ` is-${tone}` : ''}`} aria-hidden="true">
               <EventIcon name={icon} />
             </span>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div className="ct-event-msg">{eventMessage(e) || label}</div>
+              <div className="ct-event-msg">{eventMessage(e, { custom }) || label}</div>
               <div className="ct-event-meta">
                 {whenText(e.createdAt, tz)} · {EVENT_ACTOR_LABEL[e.actor] || e.actor}
                 {e.actorName ? ` (${e.actorName})` : ''} · <span className="ct-event-type">{label}</span>

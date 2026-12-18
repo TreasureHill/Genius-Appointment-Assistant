@@ -278,11 +278,45 @@ t('toClientRow: dashboard row + alarm account + documents + pay link, no codes',
   assert.strictEqual(r.portal.inviteCount, 1);
   const json = JSON.stringify(r);
   assert.ok(!json.includes('cus_SECRET'), 'provider ids stay out of the list');
-  assert.ok(!/pin|passcode|duress/i.test(json), 'no code material in a list row');
+  // pinsRequired is a yes/no about the client (W4), never a code.
+  assert.strictEqual(r.pinsRequired, true, 'a lot client has keypad PINs');
+  const { pinsRequired: _flag, ...rest } = r;
+  assert.ok(!/pin|passcode|duress/i.test(JSON.stringify(rest)), 'no code material in a list row');
   const bare = a.toClientRow(contract('e5', { status: 'awaiting_payment' }), { now: NOW });
   assert.strictEqual(bare.alarm.installationStatus, 'pending');
   assert.deepStrictEqual(bare.documents, { signed: null, certificate: null, codeSheet: null, welcomePacket: null });
   assert.deepStrictEqual(bare.nudges, { count: 0, lastAt: null });
+});
+t('pinsRequired: lot clients always; custom clients only when Settings program their panel; the same rule as the templates and the setup routes (W4)', () => {
+  const templates = require('../contracts/templates');
+  const setupRule = require('../../routes/contractSetup').setup.pinsRequiredFor;
+  const lot = contract('a1');
+  const custom = contract('c9', { clientType: 'custom', lot: null, project: null });
+  // Older rows with no clientType: a lot makes a lot client.
+  const legacyLot = contract('l2', { clientType: undefined });
+  const legacyNoLot = contract('l3', { clientType: undefined, lot: null });
+  const on = { alarm: { programCustomPanels: true } };
+  const off = { alarm: { programCustomPanels: false } };
+  for (const [c, setting, expected] of [
+    [lot, null, true],
+    [lot, off, true],
+    [custom, null, false],
+    [custom, off, false],
+    [custom, { alarm: {} }, false],
+    [custom, on, true],
+    [legacyLot, off, true],
+    [legacyNoLot, off, false],
+    [legacyNoLot, on, true],
+  ]) {
+    const label = `${c.number} ${JSON.stringify(setting)}`;
+    assert.strictEqual(a.pinsRequiredFor(c, setting), expected, label);
+    assert.strictEqual(templates.pinsRequiredFor(c, setting), expected, `templates: ${label}`);
+    assert.strictEqual(setupRule(c, setting), expected, `setup: ${label}`);
+    assert.strictEqual(a.toClientRow(c, { now: NOW, setting }).pinsRequired, expected, `row: ${label}`);
+  }
+  // CLIENT_FIELDS selects what the rule reads.
+  const client = a.FIELD_LISTS.CLIENT_FIELDS.split(' ');
+  for (const f of ['clientType', 'lot']) assert.ok(client.includes(f), f);
 });
 t('clientsSummary tiles', () => {
   const rows = [

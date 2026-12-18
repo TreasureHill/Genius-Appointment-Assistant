@@ -338,14 +338,26 @@ function undo(key, pairs) {
   return f;
 }
 const CARD_BUTTON = ['{{{button links.portalBilling "Update your card"}}}', '{{{button links.portal "Update your card"}}}'];
+// The "call us" line for clients who see no Update card button (W7): a
+// sentence in the upcoming reminder, its own line under the button in the
+// other two. Taking it out gives the text shipped before it.
+const CALL_US_KEYS = ['email_upcoming_payment', 'email_payment_failed', 'email_card_expiring'];
+function callUsPair(key) {
+  const re = key === 'email_upcoming_payment' ? / If you do not see Update card, call us at <span[^>]*>\{\{brand\.phone\}\}<\/span>\./ : /\n<p [^>]*>If you do not see Update card on the Billing page, call us at <span[^>]*>\{\{brand\.phone\}\}<\/span>\.<\/p>/;
+  const m = DEFAULTS[key].body.match(re);
+  assert.ok(m, `${key}: the call-us line`);
+  return [m[0], ''];
+}
+const BEFORE_CALL_US = Object.fromEntries(CALL_US_KEYS.map((key) => [key, undo(key, [callUsPair(key)])]));
 const BEFORE_FIXES = {
   email_upcoming_payment: undo('email_upcoming_payment', [
+    callUsPair('email_upcoming_payment'),
     ['<a href="{{links.portalBilling}}">log in to your account</a> and choose Update card on the Billing page.', '<a href="{{links.portal}}">log in to your account</a> and choose Manage card.'],
     ['To stop these reminders, turn off Payment reminders on the <a href="{{links.portalBilling}}">Billing page</a> of your homeowner account.', 'You can turn these reminders off in your <a href="{{links.portal}}">account preferences</a>.'],
   ]),
   email_payment_nudge: undo('email_payment_nudge', [["hasn't been set up yet.</p>", "hasn't been set up yet, so monitoring has not started.</p>"]]),
-  email_payment_failed: undo('email_payment_failed', [CARD_BUTTON]),
-  email_card_expiring: undo('email_card_expiring', [CARD_BUTTON]),
+  email_payment_failed: undo('email_payment_failed', [callUsPair('email_payment_failed'), CARD_BUTTON]),
+  email_card_expiring: undo('email_card_expiring', [callUsPair('email_card_expiring'), CARD_BUTTON]),
   email_pay_link: undo('email_pay_link', [
     [
       '{{#if monitoring.started}}You get a receipt by email for each payment.{{else}}We connect your system to {{brand.monitoringCentreName}}, test it and email you when monitoring starts. You get a receipt by email for each payment.{{/if}}',
@@ -385,6 +397,20 @@ t('the v3 texts before the fixes are listed as shipped defaults (so they upgrade
   assert.strictEqual(LEGACY_FINGERPRINTS.email_agreement_withdrawn, undefined);
   // The older defaults are still listed: a copy seeded before v3 upgrades straight to today's.
   for (const [key, fields] of Object.entries(LEGACY)) assert.ok(LEGACY_FINGERPRINTS[key].includes(templateFingerprint(fields)), key);
+});
+
+t('W7: the payment emails tell a client who sees no Update card to call; the texts before that line are listed, so unedited copies upgrade', async () => {
+  for (const key of CALL_US_KEYS) {
+    assert.ok(DEFAULTS[key].body.includes('call us at <span style="white-space:nowrap;">{{brand.phone}}</span>.'), key);
+    const fp = templateFingerprint(BEFORE_CALL_US[key]);
+    assert.notStrictEqual(fp, CURRENT(key), `${key} changed`);
+    assert.ok(LEGACY_FINGERPRINTS[key].includes(fp), `${key}: the text before the line is not listed`);
+  }
+  const model = useStore(CALL_US_KEYS.map((key) => row(key, BEFORE_CALL_US[key], { version: 3 })));
+  const { value } = await captured(() => templates.upgradeDefaults());
+  assert.deepStrictEqual(value.upgraded.slice().sort(), CALL_US_KEYS.slice().sort());
+  assert.deepStrictEqual([value.flagged, value.failed], [[], []]);
+  for (const key of CALL_US_KEYS) assert.deepStrictEqual(fieldsOf(model.byKey(key)), fieldsOf(DEFAULTS[key]), `${key} holds today's default`);
 });
 
 t('upgradeDefaults: unedited copies of those texts become today\'s defaults; the agreement is only flagged, so the owner publishes the fixed one', async () => {

@@ -532,14 +532,20 @@ export const PORTAL_REQUEST_LABEL = {
   agreement_correction: 'Agreement correction',
 };
 
+// A custom client's own system is connected and tested, not installed (W9):
+// the agreement is a custom client's (opts.custom, for older events too), or
+// the server said so when it wrote the event (meta.connected).
+const isConnectedEvent = (e, meta, opts) => e.type === 'installed' && (Boolean(opts && opts.custom) || meta.connected === true);
+
 /**
  * { label, icon, tone } for one event ({type, meta}); unknown types get their
- * type in words. Pure.
+ * type in words. opts.custom: the agreement is a custom client's. Pure.
  */
-export function eventMeta(event) {
+export function eventMeta(event, opts = {}) {
   const e = event || {};
   const base = CONTRACT_EVENT_META[e.type] || { label: String(e.type || 'Event').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()), icon: 'file', tone: '' };
   const meta = e.meta && typeof e.meta === 'object' ? e.meta : {};
+  if (isConnectedEvent(e, meta, opts)) return { ...base, label: 'System connected' };
   const kinds = EVENT_KIND_META[e.type];
   if (kinds && meta.kind && kinds[meta.kind]) return { ...base, ...kinds[meta.kind] };
   if (e.type === 'admin_action' && meta.revealed) return { ...base, label: 'Payment link shown to staff', icon: 'link' };
@@ -554,7 +560,7 @@ export function eventMeta(event) {
 }
 
 // The short label of an event (see eventMeta).
-export const eventTitle = (event) => eventMeta(event).label;
+export const eventTitle = (event, opts) => eventMeta(event, opts).label;
 
 // Contract statuses in lower-case words, for sentences (bits.jsx
 // CONTRACT_STATUS_META has the chip labels; fmt.js stays free of bits.jsx).
@@ -581,9 +587,11 @@ const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
  * timestamps are left alone. Everything else is the server's message, closed
  * with one period. Pure.
  */
-export function eventMessage(event) {
+export function eventMessage(event, opts = {}) {
   const e = event || {};
   let text = String(e.message || '');
+  // Older events of a custom client say "System installed": shown as connected.
+  if (isConnectedEvent(e, e.meta && typeof e.meta === 'object' ? e.meta : {}, opts)) text = text.replace(/^System installed\b/, 'System connected');
   if (e.type === 'subscription_status' && STATUS_WORDS[e.fromStatus] && STATUS_WORDS[e.toStatus]) {
     text = `Billing status changed from ${STATUS_WORDS[e.fromStatus]} to ${STATUS_WORDS[e.toStatus]}`;
   }

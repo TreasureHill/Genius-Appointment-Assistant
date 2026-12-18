@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../api';
-import { fmtDateTime } from '../../time';
 import { ContractStatusBadge } from './bits.jsx';
 import ContractSendModal from './ContractSendModal.jsx';
 import { useDialogFocus } from './dialog.jsx';
-import { errText, fmtDay } from './fmt.js';
+import { errText, fmtDay, whenText } from './fmt.js';
 import './ct-admin.css';
 import './ct-monitoring.css';
 
@@ -230,7 +229,7 @@ export default function NewContractModal({ onClose, onCreated }) {
             const when = l.closing && l.closing.closed
               ? `closed ${fmtDay(l.closing.closingDate) || ''}`.trim()
               : l.calendlyEvent && l.calendlyEvent.startTime
-                ? `appointment ${fmtDateTime(l.calendlyEvent.startTime)}`
+                ? `appointment ${whenText(l.calendlyEvent.startTime)}`
                 : LOT_STATUS_LABEL[l.status] || '';
             const projectName = (l.project && (l.project.marketingName || l.project.name)) || '';
             const summary = (

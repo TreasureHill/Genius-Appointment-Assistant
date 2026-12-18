@@ -675,7 +675,9 @@ t('GET code-sheet.pdf: rendered on demand (never stored), logged with ?verbal=0;
     assert.strictEqual(r.headers.get('cache-control'), 'private, no-store');
     assert.match(r.headers.get('content-disposition'), /^inline; filename="GA-2026-00051-code-sheet\.pdf"$/);
     assert.ok(r.buffer.toString().startsWith('%PDF'));
-    assert.deepStrictEqual(w.sheets, [{ actor: 'user', actorName: 'staff.one', verbal: false, log: false }]);
+    assert.deepStrictEqual(w.sheets.map(({ meta: _m, ...o }) => o), [{ actor: 'user', actorName: 'staff.one', verbal: false, log: false }]);
+    // W1: the render gets where the request came from, for its codes_viewed.
+    assert.deepStrictEqual([w.sheets[0].meta.userAgent, Boolean(w.sheets[0].meta.ip)], ['setup-test-agent', true]);
     assert.deepStrictEqual(w.events.map((e) => [e.type, e.meta.kind, e.meta.stored, e.meta.via, e.meta.verbal]), [['document_generated', 'code_sheet', false, 'staff', false]]);
     await call('GET', `/${ID}/setup/code-sheet.pdf`);
     assert.strictEqual(w.sheets[1].verbal, true);
@@ -689,7 +691,8 @@ t('GET proof-of-monitoring.pdf', async () => {
     const r = await call('GET', `/${ID}/proof-of-monitoring.pdf`);
     assert.strictEqual(r.status, 200);
     assert.match(r.headers.get('content-disposition'), /GA-2026-00051-proof-of-monitoring\.pdf/);
-    assert.deepStrictEqual(w.proofs, [{ actor: 'user', actorName: 'staff.one' }]);
+    assert.deepStrictEqual(w.proofs.map(({ meta: _m, ...o }) => o), [{ actor: 'user', actorName: 'staff.one' }]);
+    assert.deepStrictEqual([w.proofs[0].meta.userAgent, Boolean(w.proofs[0].meta.ip)], ['setup-test-agent', true], 'W1: the letter is logged with the IP and browser');
   });
 });
 t('requests: listed newest first with labels; marking one handled is idempotent and counts down once', async () => {
@@ -857,6 +860,115 @@ t('R2-03 / R2-04 / R2-06 on the contract routes: the page shows contacts masked 
       assert.strictEqual(revealed.length, X.STAFF_REVEAL_MAX, 'nothing decrypted past the budget');
     } finally {
       Object.assign(d, saved);
+      if (srv) await new Promise((r) => srv.close(r));
+    }
+  });
+});
+
+// W1: the real render (contractDocuments) behind the staff routes, with only
+// its storage, templates and the codes box stubbed. The reveal is audited by
+// the real codes.auditCodesViewed, so these events are the ones staff read.
+t('W1: a code sheet opened by staff records the IP and browser in codes_viewed (setup page, contract page preview, ?store=1, generate); the other documents log them too; no code value in any event', async () => {
+  const contractsRouter = require('../../routes/contracts');
+  const docs = require('../contracts/contractDocuments');
+  const codesLib = require('../contracts/codes');
+  const d = contractsRouter._deps;
+  const saved = { routes: { ...d }, docs: { ...docs._deps }, codes: { ...codesLib._deps } };
+  const c0 = contract({ monitoringStartedAt: D('2026-06-05T15:00:00Z'), alarm: { codesVersion: 3 } });
+  await inWorld({ c: c0 }, async (w) => {
+    let srv = null;
+    try {
+      const log = async (ev) => {
+        w.events.push(ev);
+        return ev;
+      };
+      const contractModel = () => ({
+        findById: () => {
+          const q = { select: () => q, lean: async () => structuredClone(w.c) };
+          return q;
+        },
+        updateOne: async () => ({ matchedCount: 1, modifiedCount: 1 }),
+      });
+      Object.assign(codesLib._deps, { AlarmContract: contractModel, logContractEvent: log, now: () => w.now });
+      Object.assign(docs._deps, {
+        AlarmContract: contractModel,
+        ContractDocument: () => ({
+          MAX_BYTES: 15 * 1024 * 1024,
+          findOneAndUpdate: (filter, update) => ({ lean: async () => ({ _id: '64b0000000000000000000d1', sha256: update.$set.sha256, size: update.$set.size }) }),
+          findOne: () => ({ lean: async () => null }),
+        }),
+        getSetting: async () => w.setting,
+        codes: () => ({ revealCodes: async () => ({ ...codesIn(), version: 3, generatedAt: NOW }), auditCodesViewed: codesLib.auditCodesViewed }),
+        templates: () => ({ renderDocument: async (key) => Buffer.from(`%PDF-1.4 ${key}`) }),
+        emails: () => ({ sendContractEmail: async () => ({ ok: true, messageId: 'msg-w1' }) }),
+        logo: async () => null,
+        logContractEvent: log,
+        now: () => w.now,
+      });
+      contractSetup._deps.contractDocuments = () => docs;
+      Object.assign(d, { AlarmContract: contractModel, detail: async () => ({ contract: { _id: ID } }), logContractEvent: log });
+      const app = express();
+      app.use(express.json());
+      app.use((req, res, next) => {
+        req.user = { id: 'u-1', username: 'staff.one' };
+        next();
+      });
+      app.use('/api/contracts', contractSetup, contractsRouter);
+      srv = http.createServer(app);
+      await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+      const url = (p) => `http://127.0.0.1:${srv.address().port}/api/contracts${p}`;
+      const UA = 'staff-browser/2.0';
+      const send = async (method, p, body) => {
+        const r = await fetch(url(p), { method, headers: { 'content-type': 'application/json', 'user-agent': UA }, body: body ? JSON.stringify(body) : undefined });
+        assert.strictEqual(r.status, 200, `${method} ${p}: ${r.status} ${r.headers.get('content-type') && r.headers.get('content-type').includes('json') ? JSON.stringify(await r.json()) : ''}`);
+        return r;
+      };
+      const where = (e) => [e.meta.userAgent, Boolean(e.meta.ip)];
+
+      // The four ways staff open a code sheet: one codes_viewed each, via the
+      // code sheet render, with who, the version and where from.
+      for (const [method, p, body] of [
+        ['GET', `/${ID}/setup/code-sheet.pdf`],
+        ['GET', `/${ID}/documents/code-sheet.pdf`],
+        ['GET', `/${ID}/documents/code-sheet.pdf?store=1`],
+        ['POST', `/${ID}/documents/generate`, { kind: 'code_sheet' }],
+      ]) {
+        const before = w.events.length;
+        await send(method, p, body);
+        const mine = w.events.slice(before);
+        const viewed = mine.filter((e) => e.type === 'codes_viewed');
+        assert.strictEqual(viewed.length, 1, `${method} ${p}: one codes_viewed`);
+        assert.deepStrictEqual([viewed[0].actor, viewed[0].actorName, viewed[0].meta.via, viewed[0].meta.version], ['user', 'staff.one', 'code_sheet', 3], p);
+        assert.deepStrictEqual(where(viewed[0]), [UA, true], `${method} ${p}: codes_viewed carries the IP and browser`);
+        const generated = mine.filter((e) => e.type === 'document_generated');
+        assert.strictEqual(generated.length, 1, `${method} ${p}: one document_generated`);
+        assert.deepStrictEqual([generated[0].meta.kind, generated[0].meta.stored], ['code_sheet', false], `${p}: never stored`);
+        assert.deepStrictEqual(where(generated[0]), [UA, true], `${method} ${p}: document_generated carries the IP and browser`);
+      }
+
+      // The welcome packet (stored, previewed, sent) and the proof letter.
+      for (const [method, p, body, stored] of [
+        ['POST', `/${ID}/documents/generate`, { kind: 'welcome_packet' }, true],
+        ['GET', `/${ID}/documents/welcome-packet.pdf`, undefined, false],
+        ['POST', `/${ID}/send-welcome-packet`, undefined, true],
+        ['GET', `/${ID}/proof-of-monitoring.pdf`, undefined, false],
+      ]) {
+        const before = w.events.length;
+        await send(method, p, body);
+        const generated = w.events.slice(before).filter((e) => e.type === 'document_generated');
+        assert.strictEqual(generated.length, 1, `${method} ${p}`);
+        assert.strictEqual(generated[0].meta.stored, stored, p);
+        assert.deepStrictEqual(where(generated[0]), [UA, true], `${method} ${p}: document_generated carries the IP and browser`);
+        assert.ok(!w.events.slice(before).some((e) => e.type === 'codes_viewed'), `${p}: no codes on it`);
+      }
+
+      // Codes and contacts never reach an event (the contract object aside).
+      const outbound = JSON.stringify(w.events.map(({ contract: _c, ...e }) => e));
+      for (const s of SECRETS) assert.ok(!outbound.includes(s), `leaked ${s}`);
+    } finally {
+      Object.assign(d, saved.routes);
+      Object.assign(docs._deps, saved.docs);
+      Object.assign(codesLib._deps, saved.codes);
       if (srv) await new Promise((r) => srv.close(r));
     }
   });

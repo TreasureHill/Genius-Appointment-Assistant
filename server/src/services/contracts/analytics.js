@@ -2,6 +2,7 @@ const AlarmContract = require('../../models/AlarmContract');
 const ContractPayment = require('../../models/ContractPayment');
 const ContractDocument = require('../../models/ContractDocument');
 const Project = require('../../models/Project');
+const Setting = require('../../models/Setting');
 const env = require('../../config/env');
 const metrics = require('./metrics');
 const pricing = require('./pricing');
@@ -519,10 +520,26 @@ function groupDocuments(rows = []) {
 const EMPTY_DOCS = Object.freeze({ signed: null, certificate: null, codeSheet: null, welcomePacket: null });
 
 /**
+ * Whether we hold this client's keypad PINs (pure; R4-09): always for a lot
+ * client, for a custom client only when Settings say we program their panel
+ * (alarm.programCustomPanels). The same rule as templates.pinsRequiredFor and
+ * routes/contractSetup pinsRequiredFor (contractAnalytics.test.js keeps the
+ * three in step).
+ * @param {object} c lean contract (clientType, lot)
+ * @param {object|null} setting
+ */
+function pinsRequiredFor(c, setting) {
+  const alarmS = (setting && setting.alarm) || {};
+  return !clientLabel.isCustomClient(c) || alarmS.programCustomPanels === true;
+}
+
+/**
  * One Clients row (pure): the dashboard row + the alarm account, documents,
  * pay link and reminder bookkeeping. Nothing secret: PINs are in AlarmSecret.
+ * `pinsRequired` (pinsRequiredFor over `setting`) tells the reveal dialog
+ * whether this client has keypad PINs before anything is decrypted.
  */
-function toClientRow(c, { now = new Date(), documents = EMPTY_DOCS } = {}) {
+function toClientRow(c, { now = new Date(), documents = EMPTY_DOCS, setting = null } = {}) {
   const row = metrics.toRow(c, now);
   const a = c.alarm || {};
   const sys = a.system || {};
@@ -553,6 +570,7 @@ function toClientRow(c, { now = new Date(), documents = EMPTY_DOCS } = {}) {
       welcomePacketSentAt: docs.welcomePacketSentAt || null,
     },
     codesVersion: num(a.codesVersion),
+    pinsRequired: pinsRequiredFor(c, setting),
     documents: {
       signed: documents.signed || null,
       certificate: documents.certificate || null,
@@ -813,7 +831,7 @@ async function clientsRows(f = {}) {
   // The "In progress" chip counts drafts + sent agreements under the same
   // other filters (search, project, client type …).
   const inProgressFilter = clientsFilter({ ...f, status: 'in_progress' }, now);
-  const [docs, total, tileRows, inProgress] = await Promise.all([
+  const [docs, total, tileRows, inProgress, setting] = await Promise.all([
     AlarmContract.find(filter)
       .select(CLIENT_FIELDS)
       .sort(clientsSortSpec(f.sort))
@@ -825,10 +843,12 @@ async function clientsRows(f = {}) {
     AlarmContract.countDocuments(filter),
     AlarmContract.find(filter).select(CLIENT_TILE_FIELDS).limit(CLIENTS_CSV_LIMIT).lean(),
     AlarmContract.countDocuments(inProgressFilter),
+    // alarm.programCustomPanels, for each row's pinsRequired.
+    Setting.getSingleton(),
   ]);
   const grouped = await documentsFor(docs.map((c) => c._id));
   return {
-    items: docs.map((c) => toClientRow(c, { now, documents: grouped.get(String(c._id)) || EMPTY_DOCS })),
+    items: docs.map((c) => toClientRow(c, { now, documents: grouped.get(String(c._id)) || EMPTY_DOCS, setting })),
     total,
     page,
     pages: Math.max(1, Math.ceil(total / limit)),
@@ -919,6 +939,7 @@ module.exports = {
   buildAnalyticsPayload,
   groupDocuments,
   toClientRow,
+  pinsRequiredFor,
   clientsSummary,
   clientsFilter,
   clientsSortSpec,

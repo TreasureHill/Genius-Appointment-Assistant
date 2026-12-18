@@ -14,6 +14,7 @@ import '../components/contracts/ct-monitoring.css';
 import useAutoRefresh from '../components/contracts/useAutoRefresh.js';
 import NewClientWizard from '../components/contracts/clients/NewClientWizard.jsx';
 import useMediaQuery from '../components/contracts/clients/useMediaQuery.js';
+import { installWords } from '../components/contracts/clients/installWords.js';
 import '../components/contracts/clients/clients.css';
 
 // Clients: every homeowner monitoring account in one place (design §5
@@ -80,12 +81,6 @@ const CONNECT_META = {
   scheduled: { label: 'Test scheduled', badge: 'contacted' },
   installed: { label: 'Connected', badge: 'ok' },
 };
-const INSTALL_OPTIONS = [
-  ['', 'Installation: any'],
-  ['pending', 'Not installed'],
-  ['scheduled', 'Install scheduled'],
-  ['installed', 'Installed'],
-];
 // The four document slots per client, in the order they are produced.
 // `alias` is the kind the download route accepts when the row carries no id;
 // `generate` is the kind POST /documents/generate takes. The code sheet is
@@ -551,10 +546,12 @@ export function ConfirmSendModal({ row, action, busy, error, tz, onConfirm, onCl
 // server) and shows the values for 60 s. When the countdown ends the values
 // are dropped from component state, not just masked (Show again = another
 // audited reveal). `row` needs _id, number, purchasers and (optionally)
-// alarm.accountNumber / alarm.usersCount / codesVersion / clientType.
-// The names are the portal's (R4-09): disarm phrase, duress word. A custom
-// client may have no keypad PINs (we do not program its panel): its masked
-// view has no PIN rows, and a reveal shows only the PINs stored.
+// alarm.accountNumber / alarm.usersCount / codesVersion / clientType /
+// pinsRequired. The names are the portal's (R4-09): disarm phrase, duress
+// word. row.pinsRequired (the server's rule, W4: lot clients always, custom
+// clients when Settings program their panel) says before any reveal whether
+// this client has keypad PINs; without it (an older server) a custom client
+// shows none until a reveal. A reveal always shows the PINs stored.
 export function RevealCodesModal({ row, onClose }) {
   const [codes, setCodes] = useState(null);
   const [shown, setShown] = useState(false); // revealed at least once while open
@@ -604,18 +601,18 @@ export function RevealCodesModal({ row, onClose }) {
 
   const visible = Boolean(codes);
   const pins = (codes && codes.pins) || [];
-  const custom = row.clientType === 'custom';
+  const pinsKnown = typeof row.pinsRequired === 'boolean';
+  const hasPins = pinsKnown ? row.pinsRequired : row.clientType !== 'custom';
   // Rows while hidden: what the last reveal had. Before one, the row carries
   // only a count of PIN holders, so the masked table shows the main user plus
-  // one line per additional user; a custom client shows none (it may have no
-  // PINs at all).
+  // one line per additional user; a client without keypad PINs shows none.
   const masked = shape
     ? shape.pins
-    : custom
-      ? []
-      : Array.from({ length: usersCount }, (_, i) => ({ name: i === 0 ? 'Main user' : `User ${i + 1}`, type: i === 0 ? 'main' : 'user' }));
+    : hasPins
+      ? Array.from({ length: usersCount }, (_, i) => ({ name: i === 0 ? 'Main user' : `User ${i + 1}`, type: i === 0 ? 'main' : 'user' }))
+      : [];
   const pinRows = visible ? pins : masked;
-  const duressRow = !custom || (visible ? Boolean(codes.duressPin) : Boolean(shape && shape.duressPin));
+  const duressRow = hasPins || (visible ? Boolean(codes.duressPin) : Boolean(shape && shape.duressPin));
   const pinTable = pinRows.length > 0 || duressRow;
   const allText = visible
     ? [
@@ -671,7 +668,7 @@ export function RevealCodesModal({ row, onClose }) {
 
         {!pinTable && (
           <div className="muted" style={{ fontSize: 12.5, margin: '10px 0' }}>
-            {visible || shape ? 'No keypad PINs: we monitor this system but do not program its keypad.' : 'Keypad PINs, if this client has any, show with the codes.'}
+            {visible || shape || pinsKnown ? 'No keypad PINs: we monitor this system but do not program its keypad.' : 'Keypad PINs, if this client has any, show with the codes.'}
           </div>
         )}
         {pinTable && (
@@ -1271,6 +1268,8 @@ function ClientsList() {
   const scopeHint = tileSummary ? '' : 'on this page';
   // Not installed and nothing scheduled: exactly what installation=pending lists.
   const notInstalled = Math.max(0, num(tiles.total) - num(tiles.installed) - num(tiles.scheduled));
+  // Installed (builder lots) / connected (custom clients), for the types on screen.
+  const words = installWords(f.clientType);
   const counts = (summary && summary.counts) || {};
   const accounts = summary
     ? (counts.awaiting_payment || 0) + (counts.active || 0) + (counts.past_due || 0) + (counts.unpaid || 0)
@@ -1346,7 +1345,7 @@ function ClientsList() {
           <div className="ct-sub">
             {inProgressOnly
               ? 'Agreements not signed yet: drafts and agreements waiting for signatures. Open one to send it or check its signing.'
-              : 'Everyone with a signed monitoring agreement: installation, subscription status, documents and alarm codes. Open a client for the full account.'}
+              : 'Everyone with a signed monitoring agreement: system status, subscription, documents and alarm codes. Open a client for the full account.'}
           </div>
         </div>
         <div className="ct-list-actions">
@@ -1378,22 +1377,22 @@ function ClientsList() {
           title="Signed agreements that are awaiting payment, active or past due"
         />
         <Tile
-          label="Installed"
+          label={words.done}
           value={num(tiles.installed)}
           hint={scopeHint || undefined}
           accent={tiles.installed ? 'ok' : ''}
           active={f.installation === 'installed'}
           onClick={() => applyTile({ installation: 'installed' })}
-          title="Systems marked installed — click to list them"
+          title={words.doneTitle}
         />
         <Tile
-          label="Awaiting install"
+          label={words.waiting}
           value={notInstalled}
-          hint={tiles.scheduled ? `+ ${plural(tiles.scheduled, 'install')} scheduled` : scopeHint || 'none scheduled'}
+          hint={tiles.scheduled ? words.scheduled(num(tiles.scheduled)) : scopeHint || 'none scheduled'}
           accent={notInstalled ? 'warn' : ''}
           active={f.installation === 'pending'}
           onClick={() => applyTile({ installation: 'pending' })}
-          title="Not installed and no installation scheduled — click to list them (scheduled installs are counted in the hint)"
+          title={words.waitingTitle}
         />
         <Tile
           label="Awaiting payment"
@@ -1435,8 +1434,8 @@ function ClientsList() {
             </option>
           ))}
         </select>
-        <select value={f.installation} onChange={(e) => setParams({ installation: e.target.value })} style={{ width: 'auto' }} aria-label="Installation">
-          {INSTALL_OPTIONS.map(([v, l]) => (
+        <select value={f.installation} onChange={(e) => setParams({ installation: e.target.value })} style={{ width: 'auto' }} aria-label={words.filterLabel}>
+          {words.options.map(([v, l]) => (
             <option key={v || 'any'} value={v}>
               {l}
             </option>
