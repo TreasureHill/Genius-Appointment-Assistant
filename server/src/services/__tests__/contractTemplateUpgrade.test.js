@@ -324,6 +324,93 @@ t('seed then upgrade: the seeded rows carry today\'s fingerprint, so the upgrade
 });
 
 // ===========================================================================
+group('the emails-and-documents fixes reach stored copies');
+
+// The v3 defaults just before these fixes, rebuilt from today's by undoing
+// each change (R6-03, R6-08, R6-09, R6-11, R4-09). The fingerprint check
+// proves each one is exactly what that code seeded.
+function undo(key, pairs) {
+  const f = fieldsOf(DEFAULTS[key]);
+  for (const [now, before] of pairs) {
+    assert.ok(f.body.includes(now), `${key}: "${now.slice(0, 60)}" not in today's default`);
+    f.body = f.body.split(now).join(before);
+  }
+  return f;
+}
+const CARD_BUTTON = ['{{{button links.portalBilling "Update your card"}}}', '{{{button links.portal "Update your card"}}}'];
+const BEFORE_FIXES = {
+  email_upcoming_payment: undo('email_upcoming_payment', [
+    ['<a href="{{links.portalBilling}}">log in to your account</a> and choose Update card on the Billing page.', '<a href="{{links.portal}}">log in to your account</a> and choose Manage card.'],
+    ['To stop these reminders, turn off Payment reminders on the <a href="{{links.portalBilling}}">Billing page</a> of your homeowner account.', 'You can turn these reminders off in your <a href="{{links.portal}}">account preferences</a>.'],
+  ]),
+  email_payment_nudge: undo('email_payment_nudge', [["hasn't been set up yet.</p>", "hasn't been set up yet, so monitoring has not started.</p>"]]),
+  email_payment_failed: undo('email_payment_failed', [CARD_BUTTON]),
+  email_card_expiring: undo('email_card_expiring', [CARD_BUTTON]),
+  email_pay_link: undo('email_pay_link', [
+    [
+      '{{#if monitoring.started}}You get a receipt by email for each payment.{{else}}We connect your system to {{brand.monitoringCentreName}}, test it and email you when monitoring starts. You get a receipt by email for each payment.{{/if}}',
+      'Monitoring by {{brand.monitoringCentreName}} is activated and you receive a receipt by email.',
+    ],
+  ]),
+  email_welcome_packet: undo('email_welcome_packet', [['Welcome to {{sentence brand.companyName}} Your', 'Welcome to {{brand.companyName}}. Your']]),
+  welcome_packet: undo('welcome_packet', [
+    [
+      'Thank you for choosing {{sentence brand.companyName}} {{#if monitoring.started}}Your alarm system has been monitored 24 hours a day by {{brand.monitoringCentreName}} since {{monitoring.startedAt}}.{{else}}Once your system is connected and tested, it is monitored 24 hours a day by {{sentence brand.monitoringCentreName}} We email you when monitoring starts.{{/if}}',
+      '{{#if client.isCustom}}Thank you for choosing {{brand.companyName}}. Once your system is connected and tested, it is monitored 24 hours a day by {{brand.monitoringCentreName}}.{{else}}Thank you for choosing {{brand.companyName}}. Your alarm system is monitored 24 hours a day by {{brand.monitoringCentreName}}.{{/if}}',
+    ],
+    ['{{#if client.pinsRequired}}use your duress PIN, or {{/if}}give your duress word', 'use your duress PIN, or give your duress word'],
+  ]),
+  code_sheet: undo('code_sheet', [
+    ['{{#if codes.pinsRequired}}\n## [icon:lock] Keypad codes\n[[usercodes]]\n{{/if}}', '## [icon:lock] Keypad codes\n[[usercodes]]'],
+    [
+      '{{#if codes.pinsRequired}}\n- Say your duress word, or disarm with the duress PIN, only if someone is forcing you. Help is sent quietly.\n{{else}}\n- Say your duress word only if someone is forcing you. Help is sent quietly.\n{{/if}}',
+      '- Say your duress word, or disarm with the duress PIN, only if someone is forcing you. Help is sent quietly.',
+    ],
+  ]),
+  agreement: undo('agreement', [
+    ['Website: {{sentence brand.website}}{{#if brand.officeHours}} Office hours: {{sentence brand.officeHours}}{{/if}}', 'Website: {{brand.website}}.{{#if brand.officeHours}} Office hours: {{brand.officeHours}}.{{/if}}'],
+    [
+      '{{/if}}.{{#if brand.monitoringCentreCertification}} The monitoring centre is {{sentence brand.monitoringCentreCertification}} This listing is a private certification: it is not a government or police approval, and it does not guarantee that police or fire services will respond.{{/if}}',
+      '{{/if}}. A monitoring centre certification is a private certification: it is not a government or police approval, and it does not guarantee that police or fire services will respond.',
+    ],
+  ]),
+};
+
+t('the v3 texts before the fixes are listed as shipped defaults (so they upgrade); the new withdrawn email has no history', () => {
+  for (const [key, fields] of Object.entries(BEFORE_FIXES)) {
+    const fp = templateFingerprint(fields);
+    assert.notStrictEqual(fp, CURRENT(key), `${key} changed`);
+    assert.ok(LEGACY_FINGERPRINTS[key].includes(fp), `${key}: the text before the fixes is not listed`);
+  }
+  assert.strictEqual(LEGACY_FINGERPRINTS.email_agreement_withdrawn, undefined);
+  // The older defaults are still listed: a copy seeded before v3 upgrades straight to today's.
+  for (const [key, fields] of Object.entries(LEGACY)) assert.ok(LEGACY_FINGERPRINTS[key].includes(templateFingerprint(fields)), key);
+});
+
+t('upgradeDefaults: unedited copies of those texts become today\'s defaults; the agreement is only flagged, so the owner publishes the fixed one', async () => {
+  const rows = Object.entries(BEFORE_FIXES).map(([key, fields]) => row(key, fields, { version: 2 }));
+  const model = useStore(rows);
+  const { value } = await captured(() => templates.upgradeDefaults());
+  const others = Object.keys(BEFORE_FIXES).filter((k) => k !== 'agreement');
+  assert.deepStrictEqual(value.upgraded.slice().sort(), others.slice().sort());
+  assert.deepStrictEqual(value.flagged, ['agreement']);
+  assert.deepStrictEqual(value.failed, []);
+  for (const key of others) {
+    const r = model.byKey(key);
+    assert.deepStrictEqual(fieldsOf(r), fieldsOf(DEFAULTS[key]), `${key} holds today's default`);
+    assert.strictEqual(r.version, 3);
+    assert.strictEqual(r.updatedBy, 'system-upgrade');
+  }
+  const agreement = model.byKey('agreement');
+  assert.strictEqual(agreement.body, BEFORE_FIXES.agreement.body, 'never replaced automatically');
+  assert.strictEqual(agreement.upgradeAvailable, true, 'the banner offers the fixed default');
+  // Publishing it (Settings) brings the fixed wording in.
+  await templates.publishNewAgreement({ by: 'Owner Example' });
+  const published = model.byKey('agreement');
+  assert.ok(published.body.includes('{{#if brand.monitoringCentreCertification}}') && published.body.includes('Office hours: {{sentence brand.officeHours}}'));
+});
+
+// ===========================================================================
 group('the editor: Use the new default / Keep my version (§6.5)');
 
 t('useDefault: the edited text goes to history and the default becomes the next version; a stale version is refused; unknown keys and no database are errors', async () => {

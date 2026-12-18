@@ -830,9 +830,19 @@ t('/return: not finished; signed_pending re-read within the page budget (+0, +10
   // Declined in DocuSign and already mirrored.
   resetSign(appContract({ envelope: { ...c.envelope, status: 'declined' } }));
   assert.deepStrictEqual((await signCall('/return', { token, event: 'decline' })).json, { state: 'declined' });
-  // A decline DocuSign has not confirmed yet: not finished.
+  // A decline DocuSign has not confirmed yet (R5-05): declined_pending, never
+  // not_finished (the page must not offer "Return to signing"). DocuSign is
+  // asked once, like a signature.
   resetSign();
-  assert.deepStrictEqual((await signCall('/return', { token, event: 'decline' })).json, { state: 'not_finished' });
+  assert.deepStrictEqual((await signCall('/return', { token, event: 'decline' })).json, { state: 'declined_pending' });
+  assert.strictEqual(callsOf('applyEnvelopeStatus').length, 1);
+  // The same without DocuSign set up: nothing to ask, still declined_pending.
+  resetSign();
+  signState.configured = false;
+  assert.deepStrictEqual((await signCall('/return', { token, event: 'decline' })).json, { state: 'declined_pending' });
+  assert.strictEqual(callsOf('applyEnvelopeStatus').length, 0);
+  // Any other return event without a signature is still not finished.
+  assert.deepStrictEqual((await signCall('/return', { token, event: 'viewing_complete' })).json, { state: 'not_finished' });
 });
 
 t('/return (R3-03): one DocuSign status request per envelope per 15 minutes, shared with Connect, the poller and the other signer; the page still re-reads our copy', async () => {

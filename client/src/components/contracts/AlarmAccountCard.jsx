@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { api } from '../../api';
 import { useAuth } from '../../auth.jsx';
+import { emailProblemText } from './emailProblem.js';
 import { LIMITS as SETUP_LIMITS, MAX_CONTACTS, validateContacts } from '../../lib/setupRules.js';
 import { CONTRACT_STATUS_META, StatusChip } from './bits.jsx';
 import { copyText, fmtBytes, fmtDay, openAfter, plural, sentence, sentences, toDateInput, todayInput, whenText } from './fmt.js';
@@ -85,9 +86,17 @@ export const INSTALL_META = {
   scheduled: { label: 'Install scheduled', badge: 'contacted', tone: 'info' },
   installed: { label: 'Installed', badge: 'ok', tone: 'ok' },
 };
+// A custom client keeps its own system: we connect it to the monitoring
+// centre and test it (R4-09). Same stored statuses, other words.
+export const CONNECT_META = {
+  pending: { label: 'Not connected', badge: 'pending', tone: 'neutral' },
+  scheduled: { label: 'Test scheduled', badge: 'contacted', tone: 'info' },
+  installed: { label: 'Connected', badge: 'ok', tone: 'ok' },
+};
 
-export function InstallBadge({ status }) {
-  const m = INSTALL_META[status] || INSTALL_META.pending;
+export function InstallBadge({ status, custom = false }) {
+  const meta = custom ? CONNECT_META : INSTALL_META;
+  const m = meta[status] || meta.pending;
   return <StatusChip tone={m.tone}>{m.label}</StatusChip>;
 }
 
@@ -381,8 +390,14 @@ export async function downloadDocument(url, fallbackName) {
 // Codes modal (generate shows the values once; reveal is audited each time)
 // ---------------------------------------------------------------------------
 
-export function CodesModal({ title, intro, codes, holders, version, account, number, homeowner, error, onClose, onHidden, onShowAgain, showAgainBusy, onOpenSheet, sheetBusy }) {
+// The names the client sees in the portal setup (R4-09): the disarm phrase
+// (the passcode) and the duress word. pinsRequired false (a monitoring-only
+// custom client whose panel we do not program): no keypad PIN rows, unless
+// PINs were stored anyway.
+export function CodesModal({ title, intro, codes, holders, version, account, number, homeowner, error, onClose, onHidden, onShowAgain, showAgainBusy, onOpenSheet, sheetBusy, pinsRequired = true }) {
   const [left, setLeft] = useState(REVEAL_SECONDS);
+  // A duress PIN seen once keeps its row while the values are hidden.
+  const [hadDuressPin, setHadDuressPin] = useState(false);
   const boxRef = useRef(null);
   const visible = Boolean(codes) && left > 0;
   // Latest callbacks for the effects below, so a parent re-render (a busy
@@ -395,6 +410,7 @@ export function CodesModal({ title, intro, codes, holders, version, account, num
   // A new set of codes (Show again / regenerate) restarts the countdown.
   useEffect(() => {
     setLeft(REVEAL_SECONDS);
+    if (codes && codes.duressPin) setHadDuressPin(true);
   }, [codes]);
   useEffect(() => {
     if (!visible) return undefined;
@@ -419,12 +435,14 @@ export function CodesModal({ title, intro, codes, holders, version, account, num
 
   const show = (v) => (visible ? v || '—' : '••••');
   const pins = (codes && codes.pins) || holders || [];
+  const duressRow = pinsRequired || hadDuressPin || Boolean(codes && codes.duressPin);
+  const pinTable = pins.length > 0 || duressRow;
   const allText = codes
     ? [
         `${account || number}${homeowner ? ` — ${homeowner}` : ''}`,
-        `Passcode: ${codes.passcode || ''}`,
-        `Duress phrase: ${codes.duressPhrase || ''}`,
-        `Duress PIN: ${codes.duressPin || ''}`,
+        `Disarm phrase: ${codes.passcode || ''}`,
+        `Duress word: ${codes.duressPhrase || ''}`,
+        ...(duressRow ? [`Duress PIN: ${codes.duressPin || ''}`] : []),
         ...pins.map((p, i) => `${p.name || `User ${i + 1}`} (${p.type === 'main' ? 'main' : 'user'}): ${p.pin || ''}`),
       ].join('\n')
     : '';
@@ -453,27 +471,29 @@ export function CodesModal({ title, intro, codes, holders, version, account, num
 
         <div className="ct-acct-codes">
           <div className="ct-acct-code">
-            <div className="ct-label">Passcode (verbal)</div>
+            <div className="ct-label">Disarm phrase</div>
             <div className="ct-acct-code-row">
               <div className={`ct-acct-code-value${visible ? '' : ' is-hidden'}`}>{show(codes && codes.passcode)}</div>
               {visible && <CopyButton text={codes.passcode} />}
             </div>
             <div className="muted" style={{ fontSize: 11.5 }}>
-              What the homeowner says to the monitoring centre to confirm a false alarm.
+              Proves it is really the client, so the operator can cancel a false alarm.
             </div>
           </div>
           <div className="ct-acct-code is-duress">
-            <div className="ct-label">Duress phrase</div>
+            <div className="ct-label">Duress word</div>
             <div className="ct-acct-code-row">
               <div className={`ct-acct-code-value${visible ? '' : ' is-hidden'}`}>{show(codes && codes.duressPhrase)}</div>
               {visible && <CopyButton text={codes.duressPhrase} />}
             </div>
             <div className="muted" style={{ fontSize: 11.5 }}>
-              Sounds like a cancel but silently requests police dispatch.
+              Said instead of the disarm phrase if someone is forcing the client. The operator sounds normal and sends help.
             </div>
           </div>
         </div>
 
+        {!pinTable && <div className="muted" style={{ fontSize: 12.5, margin: '10px 0' }}>No keypad PINs: we monitor this system but do not program its keypad.</div>}
+        {pinTable && (
         <table className="compact-table ct-acct-pins">
           <thead>
             <tr>
@@ -494,16 +514,19 @@ export function CodesModal({ title, intro, codes, holders, version, account, num
                 <td className="num">{visible && <CopyButton text={p.pin} />}</td>
               </tr>
             ))}
-            <tr>
-              <td>Duress PIN</td>
-              <td>
-                <StatusChip tone="err">Duress</StatusChip>
-              </td>
-              <td className={`num ct-acct-pin${visible ? '' : ' is-hidden'}`}>{show(codes && codes.duressPin)}</td>
-              <td className="num">{visible && <CopyButton text={codes.duressPin} />}</td>
-            </tr>
+            {duressRow && (
+              <tr>
+                <td>Duress PIN</td>
+                <td>
+                  <StatusChip tone="err">Duress</StatusChip>
+                </td>
+                <td className={`num ct-acct-pin${visible ? '' : ' is-hidden'}`}>{show(codes && codes.duressPin)}</td>
+                <td className="num">{visible && <CopyButton text={codes.duressPin} />}</td>
+              </tr>
+            )}
           </tbody>
         </table>
+        )}
 
         <div className={`ct-acct-countdown${visible && left <= 10 ? ' is-low' : ''}`} aria-hidden="true">
           <span style={{ width: `${visible ? (100 * left) / REVEAL_SECONDS : 0}%` }} />
@@ -559,6 +582,11 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
   const paylinkMissing = modules.paylink === false;
   const codesStale = detail.codesStale === true;
   const codeSheetStale = detail.codeSheetStale === true;
+  // A custom client's own system is connected and tested, not installed,
+  // and has keypad PINs only when we program its panel (R4-09).
+  const custom = (detail.client && detail.client.type === 'custom') || c.clientType === 'custom';
+  const pinsRequired = !custom || Boolean(g.programCustomPanels);
+  const installMeta = custom ? CONNECT_META : INSTALL_META;
 
   // Server guards (§4.7): false → the route answers 409 invalid_state, so the
   // button is disabled and says why. Older servers omit them: the buttons
@@ -602,11 +630,18 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
   const [sentLinks, setSentLinks] = useState(null); // { urls: [{ email, url }], revealed, sent, count } shown once
   // Call list field errors: {'<i>.<field>' | 'list': message} (setup rules, then the server's).
   const [callErrors, setCallErrors] = useState({});
-  // A pay link email that did not go out: Email (Resend) is in Alarm
-  // Monitoring settings, a managers' page, so staff are told to ask one.
-  const resendCheck = useAuth().can('monitoring', 'manager')
-    ? 'The email did not go out (Alarm Monitoring emails go through Resend: check Email (Resend) in Alarm Monitoring settings). '
-    : 'The email did not go out (Alarm Monitoring emails go through Resend: ask an Alarm Monitoring manager to check Email (Resend) in Alarm Monitoring settings). ';
+  // A pay link email that did not go out, in words from the server's reason
+  // code (R4-05). Email (Resend) is in Alarm Monitoring settings, a managers'
+  // page, so other staff are told to ask one.
+  const canManage = useAuth().can('monitoring', 'manager');
+  // The line above the links: what was emailed, what was not and why.
+  function linksText(sl) {
+    if (!sl.urls.length) return 'No portal account could be linked. Does each client have an email address?';
+    const missed = sl.sent > 0 && !sl.emailReason ? '' : `${emailProblemText(sl.emailReason, { canManage, what: sl.sent > 0 ? 'One of the emails' : 'The email' })} `;
+    const emailed = sl.sent > 0 ? (missed ? `Emailed to ${plural(sl.sent, 'person', 'people')}. ` : sl.revealed ? 'Emailed. ' : 'Emailed: each person got their own link. ') : '';
+    if (sl.revealed) return `${emailed}${missed}The personal links are shown here for phone support. This is recorded in the history.`;
+    return `${emailed}${missed}${sl.sent > 0 ? 'Below are the payment pages without the personal part, safe to read out: the client signs in first.' : 'Below are the payment pages; the client signs in first.'}`;
+  }
 
   const say = (place, text) => setMsgs((m) => (m[place] === text ? m : { ...m, [place]: text }));
   // An edit updates the draft; "Saved." goes away as soon as the section is
@@ -853,7 +888,7 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
     const urls = all.filter((u) => u && u.url);
     // Magic links carry their token in the fragment; the server says so too.
     const revealed = r.revealed === true || urls.some((u) => /#t=/.test(String(u.url)));
-    setSentLinks({ urls, revealed, sent: Number(r.sent) || 0, count: all.length });
+    setSentLinks({ urls, revealed, sent: Number(r.sent) || 0, count: all.length, emailReason: r.emailReason || '' });
   }
 
   // --- render --------------------------------------------------------------
@@ -928,7 +963,7 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
             <h2>
               <Icon name="hash" size={18} /> Alarm account
             </h2>
-            <InstallBadge status={alarm.installationStatus} />
+            <InstallBadge status={alarm.installationStatus} custom={custom} />
           </div>
 
           <div className="ct-acct-hero">
@@ -937,7 +972,11 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
               {alarm.accountNumber ? <div className="ct-acct-number">{alarm.accountNumber}</div> : <div className="ct-acct-number is-empty">No account number yet</div>}
               <div className="ct-acct-hero-meta">
                 {alarm.accountAssignedAt && <span>Assigned {whenText(alarm.accountAssignedAt, tz)}</span>}
-                {alarm.installedOn && <span>Installed {fmtDay(alarm.installedOn)}</span>}
+                {alarm.installedOn && (
+                  <span>
+                    {custom ? 'Connected' : 'Installed'} {fmtDay(alarm.installedOn)}
+                  </span>
+                )}
                 {alarm.previousAccountNumber && <span>Previously {alarm.previousAccountNumber}</span>}
               </div>
             </div>
@@ -979,12 +1018,12 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
       )}
 
       {show.has('install') && (
-        <Section icon="tool" title="Installation" dirty={dirty.install} busy={busy === 'save-install'} message={msgs.install} onSave={() => saveSection('install')} onDiscard={() => discard('install')}>
+        <Section icon="tool" title={custom ? 'Connect & test' : 'Installation'} dirty={dirty.install} busy={busy === 'save-install'} message={msgs.install} onSave={() => saveSection('install')} onDiscard={() => discard('install')}>
           <div className="ct-acct-grid">
             <div>
               <label htmlFor={`${uid}-install-status`}>Status</label>
               <select id={`${uid}-install-status`} value={form.installationStatus} onChange={(e) => setInstallStatus(e.target.value)} disabled={!!busy}>
-                {Object.entries(INSTALL_META).map(([k, m]) => (
+                {Object.entries(installMeta).map(([k, m]) => (
                   <option key={k} value={k}>
                     {m.label}
                   </option>
@@ -992,21 +1031,21 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
               </select>
             </div>
             <div>
-              <label htmlFor={`${uid}-installed-on`}>Installed on</label>
+              <label htmlFor={`${uid}-installed-on`}>{custom ? 'Connected on' : 'Installed on'}</label>
               <input id={`${uid}-installed-on`} type="date" value={form.installedOn} onChange={(e) => patch({ installedOn: e.target.value })} disabled={!!busy} />
             </div>
             <div>
-              <label htmlFor={`${uid}-installed-by`}>Installed by</label>
-              <input id={`${uid}-installed-by`} value={form.installedBy} placeholder="Installer or technician" maxLength={80} onChange={(e) => patch({ installedBy: e.target.value })} disabled={!!busy} />
+              <label htmlFor={`${uid}-installed-by`}>{custom ? 'Connected by' : 'Installed by'}</label>
+              <input id={`${uid}-installed-by`} value={form.installedBy} placeholder={custom ? 'Technician' : 'Installer or technician'} maxLength={80} onChange={(e) => patch({ installedBy: e.target.value })} disabled={!!busy} />
             </div>
             <div className="span-all">
-              <label htmlFor={`${uid}-install-notes`}>Installation notes (staff only)</label>
+              <label htmlFor={`${uid}-install-notes`}>{custom ? 'Connection notes (staff only)' : 'Installation notes (staff only)'}</label>
               <textarea
                 id={`${uid}-install-notes`}
                 rows={2}
                 value={form.installNotes}
                 maxLength={2000}
-                placeholder="Access notes, panel location, follow-ups"
+                placeholder={custom ? 'Panel make, test results, follow-ups' : 'Access notes, panel location, follow-ups'}
                 onChange={(e) => patch({ installNotes: e.target.value })}
                 disabled={!!busy}
               />
@@ -1402,13 +1441,7 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
           {sentLinks && (
             <div className={`ct-acct-links${sentLinks.revealed ? ' is-secret' : ''}`}>
               <div className="muted" style={{ fontSize: 12 }}>
-                {!sentLinks.urls.length
-                  ? 'No portal account could be linked. Does each client have an email address?'
-                  : sentLinks.revealed
-                    ? `${sentLinks.sent > 0 ? 'Emailed. ' : resendCheck}The personal links are shown here for phone support. This is recorded in the history.`
-                    : sentLinks.sent > 0
-                      ? 'Emailed: each person got their own link. Below are the payment pages without the personal part, safe to read out: the client signs in first.'
-                      : `${resendCheck}Below are the payment pages; the client signs in first.`}
+                {linksText(sentLinks)}
               </div>
               {sentLinks.urls.map((u) => (
                 <div key={u.email || u.url} className="ct-acct-link">
@@ -1435,6 +1468,7 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
       {modal && (
         <CodesModal
           {...modal}
+          pinsRequired={pinsRequired}
           error={msgs.modal}
           onClose={closeModal}
           onHidden={() => setModal((m) => (m ? { ...m, codes: null } : m))}

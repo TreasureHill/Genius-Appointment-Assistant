@@ -264,11 +264,18 @@ export function Empty({ icon = 'info', title, children, action }) {
 // disabled item stays in the list with the reason under its label, so
 // nobody has to guess why it cannot be used. Arrow keys move, Home/End jump,
 // Escape closes and returns the focus to the button.
+// The menu button pattern (R4-06): opening moves the focus to the first
+// item (ArrowUp on the button: the last), the arrow keys, Home and End move
+// within the menu, Escape closes it and gives the focus back to the button,
+// Tab or a click elsewhere closes it. Choosing an item puts the focus back
+// on the button first, so a dialog the item opens returns it there.
 export function MoreMenu({ items, label = 'More', buttonClass = 'secondary', disabled = false }) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState(null);
   const btnRef = useRef(null);
   const menuRef = useRef(null);
+  // Which item takes the focus once the menu is on screen: 'first' | 'last'.
+  const focusTo = useRef('');
   const menuId = useId();
   const list = (items || []).filter(Boolean);
 
@@ -293,10 +300,18 @@ export function MoreMenu({ items, label = 'More', buttonClass = 'secondary', dis
     };
   }, [open, place]);
 
+  // The menu is drawn once its position is known (the first open waits one
+  // render for it), so the focus moves when both are there.
+  useEffect(() => {
+    if (!open || !pos || !focusTo.current || !menuRef.current) return;
+    const nodes = menuRef.current.querySelectorAll('[role="menuitem"]');
+    const target = focusTo.current === 'last' ? nodes[nodes.length - 1] : nodes[0];
+    focusTo.current = '';
+    if (target) target.focus();
+  }, [open, pos]);
+
   useEffect(() => {
     if (!open) return undefined;
-    const first = menuRef.current && menuRef.current.querySelector('[role="menuitem"]');
-    if (first) first.focus();
     const onDown = (e) => {
       if (menuRef.current && !menuRef.current.contains(e.target) && btnRef.current && !btnRef.current.contains(e.target)) setOpen(false);
     };
@@ -304,9 +319,20 @@ export function MoreMenu({ items, label = 'More', buttonClass = 'secondary', dis
     return () => document.removeEventListener('mousedown', onDown);
   }, [open]);
 
+  const openAt = (where) => {
+    focusTo.current = where;
+    setOpen(true);
+  };
   const close = (focusButton = true) => {
+    focusTo.current = '';
     setOpen(false);
     if (focusButton && btnRef.current) btnRef.current.focus();
+  };
+  // The focus left the menu (Tab, Shift+Tab, a click on the page): close it.
+  const onMenuBlur = (e) => {
+    const next = e.relatedTarget;
+    if (next && ((menuRef.current && menuRef.current.contains(next)) || (btnRef.current && btnRef.current.contains(next)))) return;
+    if (next) setOpen(false);
   };
 
   function onMenuKey(e) {
@@ -342,11 +368,20 @@ export function MoreMenu({ items, label = 'More', buttonClass = 'secondary', dis
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => (open ? close(false) : openAt('first'))}
         onKeyDown={(e) => {
-          if (e.key === 'ArrowDown' && !open) {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
-            setOpen(true);
+            const where = e.key === 'ArrowUp' ? 'last' : 'first';
+            if (!open) return openAt(where);
+            const nodes = menuRef.current ? menuRef.current.querySelectorAll('[role="menuitem"]') : [];
+            const target = where === 'last' ? nodes[nodes.length - 1] : nodes[0];
+            if (target) target.focus();
+          } else if (e.key === 'Escape' && open) {
+            e.preventDefault();
+            close(true);
+          } else if (e.key === 'Tab' && open) {
+            close(false);
           }
         }}
         disabled={disabled}
@@ -363,6 +398,7 @@ export function MoreMenu({ items, label = 'More', buttonClass = 'secondary', dis
           aria-label={`${label} actions`}
           style={{ top: pos.top, left: pos.left, width: pos.width }}
           onKeyDown={onMenuKey}
+          onBlur={onMenuBlur}
         >
           {list.map((it) =>
             it.divider ? (
@@ -377,7 +413,9 @@ export function MoreMenu({ items, label = 'More', buttonClass = 'secondary', dis
                 aria-disabled={it.disabledReason ? 'true' : undefined}
                 onClick={() => {
                   if (it.disabledReason) return;
-                  setOpen(false);
+                  // Back on the button before the item runs: a dialog it
+                  // opens remembers the button and returns the focus there.
+                  close(true);
                   it.onSelect && it.onSelect();
                 }}
               >

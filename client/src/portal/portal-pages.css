@@ -521,6 +521,13 @@
   padding-top: 20px;
   border-top: 1px solid var(--pt-border);
 }
+/* No "Update card" for this agreement: how to reach us instead. */
+.pt-card-help {
+  font-size: 15px;
+  line-height: 22px;
+  color: var(--pt-text-2);
+  overflow-wrap: anywhere;
+}
 
 /* Payment history */
 .pt-table {
@@ -1099,6 +1106,11 @@
   }
   .pt-faq-a {
     padding: 0 16px 16px;
+  }
+  /* A taller tap area for Receipt / PDF without moving the text. */
+  .pt-receipt-links > a {
+    padding-block: 10px;
+    margin-block: -10px;
   }
   .pt-input-row {
     flex-direction: column;

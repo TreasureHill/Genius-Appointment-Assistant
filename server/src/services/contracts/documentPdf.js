@@ -42,7 +42,7 @@
 //   from the description ("1. The siren sounds :: If it was a mistake …").
 
 const PDFDocument = require('pdfkit');
-const { normalizeColor, BRAND_DEFAULTS, mix, textOn } = require('./templateDefaults');
+const { normalizeColor, BRAND_DEFAULTS, mix, textOn, accentOn, logoNeedsPlate, PLATE_COLOR } = require('./templateDefaults');
 
 const MARGIN = 54;
 const HEADER_H = 68; // header band (logo + title/subtitle or header note)
@@ -70,6 +70,9 @@ function makeTheme(brand = {}) {
     onPrimary: textOn(primary),
     onDark: textOn(dark),
     onDarkMuted: mix(textOn(dark), dark, 0.25),
+    // Brand-coloured text on the dark band (subtitles, card labels): the
+    // primary, lightened or darkened only when it would not read there.
+    primaryOnDark: accentOn(primary, dark),
     ink: '#111111',
     muted: '#666666',
     rule: '#DDDDDD',
@@ -301,6 +304,36 @@ function txt(doc, str, { x, y, width, font = FONT, size = 10.5, color = '#111111
 // image; the cursor is left where it was. The image is opened once per
 // document (R.logoImage) so pdfkit embeds it a single time however many
 // pages carry it.
+/**
+ * Where a logo goes in its box (pure): fitted, centred (or left-aligned),
+ * and when it needs a light plate on the dark band (templateDefaults
+ * .logoNeedsPlate) the plate around it, inside the same box, so the band
+ * layout does not move. Shared with agreementPdf.
+ * @param {{width:number, height:number}} img pdfkit image (natural size)
+ * @param {{x:number, y:number, w:number, h:number}} box
+ * @param {{plate?: boolean, align?: 'center'|'left'}} [opts]
+ * @returns {{x:number, y:number, w:number, h:number, plate: null|{x:number, y:number, w:number, h:number, r:number}}}
+ */
+function logoPlacement(img, { x, y, w, h }, { plate = false, align = 'center' } = {}) {
+  const pad = plate ? Math.max(4, Math.min(8, Math.round(h * 0.14))) : 0;
+  const bw = Math.max(1, w - pad * 2);
+  const bh = Math.max(1, h - pad * 2);
+  const iw = Number(img && img.width) || bw;
+  const ih = Number(img && img.height) || bh;
+  const scale = Math.min(bw / iw, bh / ih);
+  const dw = iw * scale;
+  const dh = ih * scale;
+  const dx = x + pad + (align === 'left' ? 0 : (bw - dw) / 2);
+  const dy = y + pad + (bh - dh) / 2;
+  return {
+    x: dx,
+    y: dy,
+    w: dw,
+    h: dh,
+    plate: plate ? { x: dx - pad, y: dy - pad, w: dw + pad * 2, h: dh + pad * 2, r: Math.min(6, pad) } : null,
+  };
+}
+
 function drawLogo(R, { x, y, w, h }) {
   const { doc } = R;
   if (R.logoImage === null) return false;
@@ -323,7 +356,11 @@ function drawLogo(R, { x, y, w, h }) {
   }
   const { x: cx, y: cy } = doc;
   try {
-    doc.image(R.logoImage, x, y, { fit: [w, h], align: 'center', valign: 'center' });
+    // A dark logo on the dark band gets a light plate (R4-08).
+    if (R.logoPlate === undefined) R.logoPlate = logoNeedsPlate(R.logo, R.th.dark);
+    const at = logoPlacement(R.logoImage, { x, y, w, h }, { plate: R.logoPlate });
+    if (at.plate) doc.roundedRect(at.plate.x, at.plate.y, at.plate.w, at.plate.h, at.plate.r).fill(PLATE_COLOR);
+    doc.image(R.logoImage, at.x, at.y, { width: at.w, height: at.h });
     return true;
   } catch (err) {
     R.logoImage = null;
@@ -808,7 +845,7 @@ function coverInline(R, data) {
   const y = doc.y;
   doc.rect(MARGIN, y, w, h).fill(th.dark);
   txt(doc, title, { x: MARGIN + 20, y: y + 26, width: w - 40, font: BOLD, size: 20, color: th.onDark, align: 'center', lineGap: 1 });
-  if (subtitle) txt(doc, subtitle, { x: MARGIN + 20, y: y + 26 + titleH + 6, width: w - 40, size: 11, color: th.primary, align: 'center' });
+  if (subtitle) txt(doc, subtitle, { x: MARGIN + 20, y: y + 26 + titleH + 6, width: w - 40, size: 11, color: th.primaryOnDark, align: 'center' });
   doc.y = y + h + 16;
 }
 
@@ -871,7 +908,7 @@ function contactcard(R, data) {
         doc.rect(x, y + 8, 3, cardH - 16).fill(th.primary);
       }
       const tx = x + pad + 3;
-      txt(doc, cellText(c.label).toUpperCase(), { x: tx, y: y + pad, width: innerW, font: BOLD, size: 8, color: dark ? th.primary : th.labelOnTint, lineGap: 0.5 });
+      txt(doc, cellText(c.label).toUpperCase(), { x: tx, y: y + pad, width: innerW, font: BOLD, size: 8, color: dark ? th.primaryOnDark : th.labelOnTint, lineGap: 0.5 });
       txt(doc, c.value || '—', { x: tx, y: doc.y + 5, width: innerW, font: BOLD, size: sizes[j], color: dark ? th.onDark : th.ink, lineGap: 1 });
       if (c.note) txt(doc, c.note, { x: tx, y: doc.y + 6, width: innerW, size: 8.5, color: dark ? th.onDarkMuted : th.ink, lineGap: 1.5 });
     });
@@ -972,8 +1009,21 @@ function renderItem(R, item) {
       return callout(R, item);
     case 'definitions':
       return definitions(R, item.rows);
-    case 'pagebreak':
-      return doc.addPage();
+    case 'pagebreak': {
+      // Never a blank page; and a page that only holds the last lines of the
+      // previous part (it ran over by a little, e.g. the sign-off of a long
+      // welcome letter) is not left nearly empty: what follows continues on it.
+      if (atTop(doc)) return undefined;
+      const page = doc.bufferedPageRange().count - 1;
+      const used = doc.y - doc.page.margins.top;
+      if (page > 0 && page !== R.breakPage && used < (maxY(doc) - doc.page.margins.top) * 0.25) {
+        doc.y += 14;
+        return undefined;
+      }
+      doc.addPage();
+      R.breakPage = doc.bufferedPageRange().count - 1;
+      return undefined;
+    }
     case 'block':
       return renderBlock(R, item.tag);
     default:
@@ -1006,10 +1056,10 @@ function drawCover(R) {
   const drew = drawLogo(R, { x: (pw - logoW) / 2, y: 44, w: logoW, h: logoH });
   if (!drew && brand.companyName) {
     const size = fitSize(doc, brand.companyName, { width: w, font: BOLD, sizes: [30, 24, 20, 16] });
-    txt(doc, brand.companyName, { x: MARGIN, y: 86 + (30 - size) / 2, width: w, font: BOLD, size, color: th.primary, align: 'center', single: true, lineGap: 1 });
+    txt(doc, brand.companyName, { x: MARGIN, y: 86 + (30 - size) / 2, width: w, font: BOLD, size, color: th.primaryOnDark, align: 'center', single: true, lineGap: 1 });
   }
   txt(doc, title, { x: MARGIN, y: titleY, width: w, font: BOLD, size: titleSize, color: th.onDark, align: 'center', lineGap: 1 });
-  if (subtitle) txt(doc, subtitle, { x: MARGIN, y: titleY + titleH + 8, width: w, size: 13, color: th.primary, align: 'center' });
+  if (subtitle) txt(doc, subtitle, { x: MARGIN, y: titleY + titleH + 8, width: w, size: 13, color: th.primaryOnDark, align: 'center' });
   doc.rect(0, bandH, pw, 4).fill(th.primary);
   doc.x = MARGIN;
   doc.y = bandH + 30;
@@ -1056,7 +1106,7 @@ function drawHeader(R, { first }) {
   const logoH = 42;
   const drew = drawLogo(R, { x: MARGIN, y: (HEADER_H - logoH) / 2, w: logoW, h: logoH });
   if (!drew && brand.companyName) {
-    txt(doc, brand.companyName, { x: MARGIN, y: HEADER_H / 2 - 8, width: 220, font: BOLD, size: 13, color: th.primary, single: true, lineGap: 0 });
+    txt(doc, brand.companyName, { x: MARGIN, y: HEADER_H / 2 - 8, width: 220, font: BOLD, size: 13, color: th.primaryOnDark, single: true, lineGap: 0 });
   }
   const rightX = MARGIN + 230;
   const rightW = w - 230;
@@ -1067,7 +1117,7 @@ function drawHeader(R, { first }) {
     // Shrink a long title before ellipsising it; everything stays on one line.
     const size = fitSize(doc, title, { width: rightW, font: BOLD, sizes: [17, 15, 13] });
     txt(doc, title, { x: rightX, y: (subtitle ? 19 : 27) + (17 - size) / 2, width: rightW, font: BOLD, size, color: th.onDark, align: 'right', single: true, lineGap: 0 });
-    if (subtitle) txt(doc, subtitle, { x: rightX, y: 44, width: rightW, size: 9, color: th.primary, align: 'right', single: true, lineGap: 0 });
+    if (subtitle) txt(doc, subtitle, { x: rightX, y: 44, width: rightW, size: 9, color: th.primaryOnDark, align: 'right', single: true, lineGap: 0 });
   } else {
     const n = note || title;
     if (n) txt(doc, n, { x: rightX, y: HEADER_H / 2 - 5, width: rightW, size: 9, color: th.onDarkMuted, align: 'right', single: true, lineGap: 0 });
@@ -1156,6 +1206,8 @@ function renderDocumentPdf({ template = {}, bodyText = '', brand = {}, logo = nu
         brand: b,
         logo: Buffer.isBuffer(logo) ? logo : null,
         logoImage: undefined,
+        logoPlate: undefined,
+        breakPage: -1, // the last page a '---' started
         blocks: blocks || {},
         template: tpl,
         compact: tpl.compact,
@@ -1199,6 +1251,7 @@ module.exports = {
   fitSize,
   fitLines,
   footerLine,
+  logoPlacement,
   // test seams
   _renderers: {
     heading,

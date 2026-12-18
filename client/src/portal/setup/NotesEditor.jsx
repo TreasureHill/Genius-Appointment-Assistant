@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import Icon from '../icons.jsx';
-import { Spinner } from '../ui.jsx';
+import { Spinner, updateThenFocus } from '../ui.jsx';
 import { NOTES_MAX, validateNotes } from '../../lib/setupRules.js';
 import { FieldError, readSaveError } from './parts.jsx';
 
@@ -42,11 +42,12 @@ export default function NotesEditor({ initial = '', onSave, onUnchanged, onCance
       setBusy(false);
     } catch (err) {
       const s = readSaveError(err, 'Your notes were not saved. Please try again.');
-      setError(s.fields.notes || '');
-      setFormError(s.fields.notes ? '' : s.form);
-      setBusy(false);
-      if (s.fields.notes && boxRef.current) boxRef.current.focus();
-      else if (formErrorRef.current) formErrorRef.current.focus();
+      // The box is enabled again before focus moves (it was disabled while saving).
+      updateThenFocus(() => {
+        setError(s.fields.notes || '');
+        setFormError(s.fields.notes ? '' : s.form);
+        setBusy(false);
+      }, () => (s.fields.notes ? boxRef.current : formErrorRef.current));
     }
   }
 

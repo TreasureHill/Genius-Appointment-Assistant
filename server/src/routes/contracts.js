@@ -24,9 +24,36 @@ const billing = require('../services/contracts/billing');
 const stripeClient = require('../services/contracts/stripeClient');
 const portalTokens = require('../services/contracts/portalTokens');
 const emails = require('../services/contracts/emails');
-// Alarm Monitoring email goes through Resend only (mailer routes by module);
-// the sentence staff see when it is not configured.
-const RESEND_NOT_CONFIGURED = require('../services/mailer').NOT_CONFIGURED.monitoring;
+// Alarm Monitoring email goes through Resend only (mailer routes by module).
+// Staff answers say it is not set up without naming .env variables (R4-05);
+// the variable names go to the server log only. emailFailureReason turns a
+// send result into the reason code the staff screens read.
+const mailer = require('../services/mailer');
+const RESEND_NOT_CONFIGURED = mailer.NOT_CONFIGURED.monitoring;
+const EMAIL_NOT_SET_UP = mailer.NOT_SET_UP.monitoring;
+const { emailFailureReason } = mailer;
+function monitoringEmailReady() {
+  try {
+    return Boolean(mailer.isConfiguredFor('monitoring'));
+  } catch {
+    return false;
+  }
+}
+function logEmailNotSetUp(what) {
+  console.warn(`[contracts] ${what}: ${RESEND_NOT_CONFIGURED}`);
+}
+// The reason code of a per-recipient result string (paylink / setup reminder
+// results carry r.error || r.skipped in one `error` field).
+const sendErrorReason = (e) => emailFailureReason({ ok: false, error: String(e || '') });
+// A send result as the staff page gets it: plus `reason` when it did not go
+// out (the page words it; R4-05). null stays null (nothing was tried).
+function withEmailReason(r) {
+  if (!r || typeof r !== 'object') return r || null;
+  if (r.ok) return r;
+  const reason = emailFailureReason(r);
+  if (reason === 'resend_not_configured') logEmailNotSetUp(`email not sent`);
+  return { ...r, reason };
+}
 const codes = require('../services/contracts/codes');
 const setupRules = require('../services/contracts/setupRules');
 const alarmAccount = require('../services/contracts/alarmAccount');
@@ -119,12 +146,19 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX
 const OTHER_TYPES = { 'application/pdf': 'pdf', 'image/png': 'png', 'image/jpeg': 'jpg' };
 
 // §9: DocuSign allows one status check per envelope per 15 minutes (none
-// after a final state); an in-person signing at the table keeps its 5-second
-// refresh; a completed envelope whose completion steps never finished may be
+// after a final state). An embedded signing this server opened (in person,
+// or a countersignature) earns one check right after DocuSign brings the
+// signer back, at least 5 seconds after the one before (§7.6, A6:
+// refreshDecision); every other check, in person included, follows the 15
+// minutes. A completed envelope whose completion steps never finished may be
 // re-run from the page at most every 2 minutes.
 const REFRESH_THROTTLE_MS = 15 * 60 * 1000;
 const IN_PERSON_REFRESH_THROTTLE_MS = 5 * 1000;
 const STUCK_REFRESH_GAP_MS = 2 * 60 * 1000;
+// How long an opened embedded signing session counts for its return, and how
+// many sessions the process remembers.
+const EMBEDDED_SESSION_MS = 60 * 60 * 1000;
+const EMBEDDED_SESSIONS_MAX = 5000;
 const PURCHASER_ROLES = ['buyer', 'coBuyer', 'thirdBuyer'];
 const SIGNING_MODES = ['remote', 'in_person', 'paper'];
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -199,6 +233,14 @@ function errorResponse(err) {
   return httpErrorFor(err);
 }
 
+// A 429 (the staff code reveal budget) also says when to come back in the
+// Retry-After header, in seconds, not only in the body's retryAfter (A7).
+function withRetryAfter(res, status, body) {
+  const wait = Number(body && body.retryAfter);
+  if (status === 429 && wait > 0) res.set('Retry-After', String(Math.ceil(wait)));
+  return res;
+}
+
 // Wrap a handler so every throw becomes a mapped JSON error.
 const handle = (fn) => async (req, res) => {
   try {
@@ -212,9 +254,12 @@ const handle = (fn) => async (req, res) => {
     }
     if (err && Object.prototype.hasOwnProperty.call(LOCAL_ERROR_HTTP, err.code)) {
       const { status, body } = errorResponse(err);
-      return res.status(status).json(body);
+      return withRetryAfter(res, status, body).status(status).json(body);
     }
-    return sendError(res, err);
+    // As errors.sendError, plus the Retry-After header.
+    const { status, body } = httpErrorFor(err);
+    if (status >= 500) console.error('[contracts]', body.error, err && err.message);
+    return withRetryAfter(res, status, body).status(status).json(body);
   }
 };
 
@@ -520,6 +565,54 @@ function alarmActionsFor(c) {
   return out;
 }
 
+/**
+ * Why POST /:id/cancel-email refuses right now, or '' (pure; exported for
+ * tests). It needs a cancellation on the books (scheduled or done) or a
+ * service that ended, and no cancel left to finish: the Cancel dialog sends
+ * the email with the refund then.
+ */
+function cancelEmailBlocker(c) {
+  const k = (c && c.cancel) || {};
+  const b = (c && c.billing) || {};
+  const status = c && c.status;
+  const revoked = k.when === 'period_end' && !b.cancelAtPeriodEnd && status !== 'canceled';
+  if (!(status === 'canceled' || (k.at && k.when && !revoked))) return 'This agreement has no cancellation to confirm';
+  if (k.emailPending || (c.cancelRequest && c.cancelRequest.requestedAt && !c.cancelRequest.handledAt)) {
+    return 'Finish the cancellation first: the email goes out with it';
+  }
+  return '';
+}
+
+/**
+ * Whether the company's countersigner can be changed now (pure; the rule of
+ * envelopeSync.changeCompanySigner): out for signature, with a company
+ * signer who has not signed or declined. Admins only (the route checks).
+ */
+function countersignerChangeOpen(c) {
+  const e = (c && c.envelope) || {};
+  const cs = (c && c.companySigner) || {};
+  return (
+    Boolean(c) &&
+    c.status === 'sent' &&
+    Boolean(e.id) &&
+    ['sent', 'delivered'].includes(e.status) &&
+    Boolean(cs.recipientId && cs.clientUserId) &&
+    !['signed', 'completed', 'declined'].includes(cs.signStatus)
+  );
+}
+
+// Page actions that are not status guards (detail().actions):
+//  cancel_email: the cancellation email did not go out (cancel.notified is
+//    false once a cancel tried and failed) and it may be sent again now (A1);
+//  change_countersigner: the company's signature is still open (A2).
+function pageActionsFor(c) {
+  const k = (c && c.cancel) || {};
+  return {
+    cancel_email: k.notified === false && !k.emailPending && !cancelEmailBlocker(c),
+    change_countersigner: countersignerChangeOpen(c),
+  };
+}
+
 // Throws invalid_state (409) when the alarm action is not allowed right now.
 function assertAlarmCan(action, c) {
   const guard = ALARM_ACTION_GUARDS[action];
@@ -648,8 +741,10 @@ async function detail(id) {
       .lean(),
     // Every other contract of this household (clientKey; lot for older
     // rows), never {lot: null}, which would list every custom client.
+    // monitoringStartedAt: the mark-live dialog of a restarted agreement
+    // shows when the previous one went live (a hint, never copied: R1-07).
     AlarmContract.find({ $and: [clientLabel.historyFilter(contract), { _id: { $ne: contract._id } }] })
-      .select('number status isCurrent createdAt regeneratedFrom replacedBy')
+      .select('number status isCurrent createdAt regeneratedFrom replacedBy monitoringStartedAt')
       .sort({ createdAt: -1 })
       .lean(),
     Setting.getSingleton(),
@@ -688,7 +783,7 @@ async function detail(id) {
     documents,
     portalUsers: portalUsers.map((u) => portalUserView(u, now)),
     history,
-    actions: { ...actionsFor(contract), ...alarmActionsFor(contract) },
+    actions: { ...actionsFor(contract), ...alarmActionsFor(contract), ...pageActionsFor(contract) },
     // How the signing links would go out if this were sent now (§7.1:
     // {delivery: ''|'app'|'docusign', reason}; a sent agreement keeps what it
     // used in envelope.delivery) and the DocuSign check times (§9).
@@ -709,6 +804,9 @@ async function detail(id) {
     config: {
       docusign: env.docusign.dispatchable,
       docusignConnect: env.docusign.connectEnabled,
+      // Whether Alarm Monitoring email (Resend) can go out at all, so the
+      // Cancel dialog does not promise an email (R4-05). No .env names.
+      monitoringEmail: monitoringEmailReady(),
       stripe: env.stripe.configured,
       stripeBillable: env.stripe.billable,
       stripeMode: env.stripe.mode,
@@ -754,7 +852,10 @@ function safeOfferQuotes(contract) {
 
 // Map a non-ok email result ({ok:false, skipped|error}) to a thrown error.
 function emailResultError(r) {
-  if (r.skipped === 'resend_not_configured') return contractError('not_configured', RESEND_NOT_CONFIGURED);
+  if (r.skipped === 'resend_not_configured') {
+    logEmailNotSetUp('email not sent');
+    return contractError('not_configured', EMAIL_NOT_SET_UP);
+  }
   if (r.skipped === 'not_implemented') return contractError('not_implemented', 'Contract emails are not available yet');
   if (r.skipped === 'no_recipient') return contractError('no_signer_email', 'The primary purchaser has no email address');
   if (r.skipped === 'disabled') return contractError('invalid_state', 'This email is turned off');
@@ -1476,14 +1577,64 @@ function assertCompanySigner(c, req) {
   }
 }
 
+// §7.6 / A6: the embedded signing sessions this server opened (in person,
+// and every countersignature), by contract, envelope and recipient. DocuSign's
+// return from one of them earns ONE status check right away (the return
+// page's POST /refresh {returnFor, event}); a signing_complete return also
+// lets the next step open before that check lands (DocuSign itself still
+// refuses a signer out of turn: not_your_turn). In memory, as the portal's
+// return checks: after a restart the page falls back to the 15-minute rule,
+// and the Connect webhook and the poller still bring the signatures in.
+const embeddedSessions = new Map();
+const RETURN_EVENTS = new Set(['signing_complete', 'decline', 'cancel', 'viewing_complete', 'session_timeout', 'ttl_expired', 'exception', 'id_check_failed']);
+const sessionKey = (c, recipientId) => `${String(c._id)}:${String((c.envelope && c.envelope.id) || '')}:${String(recipientId)}`;
+
+function openedEmbeddedSession(c, recipientId, now = deps.now()) {
+  const key = sessionKey(c, recipientId);
+  embeddedSessions.delete(key);
+  embeddedSessions.set(key, { openedAt: now.getTime(), returnedAt: 0, event: '', checked: false });
+  while (embeddedSessions.size > EMBEDDED_SESSIONS_MAX) embeddedSessions.delete(embeddedSessions.keys().next().value);
+}
+
+// The session a return names while it is fresh, else null.
+function embeddedSession(c, recipientId, now) {
+  const s = recipientId ? embeddedSessions.get(sessionKey(c, recipientId)) : null;
+  return s && now.getTime() - s.openedAt <= EMBEDDED_SESSION_MS ? s : null;
+}
+
+// The return page says DocuSign brought `recipientId` back with `event`
+// (display-only, from the address bar: it only buys a status check and an
+// early next step, never a status). → the session, or null.
+function noteEmbeddedReturn(c, recipientId, event, now) {
+  const s = embeddedSession(c, recipientId, now);
+  if (s && !s.returnedAt) {
+    s.returnedAt = now.getTime();
+    s.event = RETURN_EVENTS.has(event) ? event : '';
+  }
+  return s;
+}
+
+// Every client the mirror still shows unsigned came back from a session this
+// server opened with signing_complete: the company's turn may open now.
+function clientsReturnedSigned(c, now) {
+  const left = (c.purchasers || []).filter((p) => p && p.signs !== false && p.recipientId && !['signed', 'completed'].includes(p.signStatus));
+  return (
+    left.length > 0 &&
+    left.every((p) => {
+      const s = embeddedSession(c, p.recipientId, now);
+      return Boolean(s && s.event === 'signing_complete');
+    })
+  );
+}
+
 // One embedded signing view (single use, ~5 min; the client opens it
 // top-level). In person the people at the table were identified by staff
 // ('none'); the company's representative is signed in to this app
-// ('password').
+// ('password'). The session is remembered for its return (A6).
 async function signingViewFor(c, person, { company = false } = {}) {
   const returnUrl = `${env.appUrl}/contracts/${c._id}/signing-return?recipientId=${encodeURIComponent(person.recipientId)}`;
   // Exactly the name and email the envelope was created with (R3-02).
-  return docusign.createRecipientView(c.envelope.id, {
+  const view = await docusign.createRecipientView(c.envelope.id, {
     recipientId: person.recipientId,
     name: signersLib.signerName(person),
     email: signersLib.signerEmail(person),
@@ -1491,6 +1642,8 @@ async function signingViewFor(c, person, { company = false } = {}) {
     returnUrl,
     authenticationMethod: company ? 'password' : 'none',
   });
+  openedEmbeddedSession(c, person.recipientId);
+  return view;
 }
 
 // In-person signing on a tablet (decided by signingMode, never by
@@ -1513,7 +1666,7 @@ router.post(
     const isCompany = wanted ? Boolean(cs.recipientId) && wanted === String(cs.recipientId) : !waiting.length && companyNext;
     if (isCompany) {
       if (!companyNext) throw contractError('invalid_state', 'The agreement is already countersigned');
-      if (waiting.length) throw contractError('not_your_turn', 'The company countersigns once every client has signed');
+      if (waiting.length && !clientsReturnedSigned(c, deps.now())) throw contractError('not_your_turn', 'The company countersigns once every client has signed');
       assertCompanySigner(c, req);
       const { url } = await signingViewFor(c, cs, { company: true });
       await deps.logContractEvent({
@@ -1557,8 +1710,13 @@ router.post(
     }
     if (!cs.recipientId || !cs.clientUserId) throw contractError('invalid_state', 'This agreement has no company countersignature');
     if (['signed', 'completed'].includes(cs.signStatus)) throw contractError('invalid_state', 'The agreement is already countersigned');
+    // The mirror may not have the last client's signature yet when they just
+    // came back from signing on this device (A6): DocuSign decides then.
     const turn = envelopeSync.currentTurn(c);
-    if (!turn.company) throw contractError('not_your_turn', 'The company countersigns once every client has signed');
+    const declined = (c.purchasers || []).some((p) => p && p.signStatus === 'declined');
+    if (!turn.company && (declined || !clientsReturnedSigned(c, deps.now()))) {
+      throw contractError('not_your_turn', 'The company countersigns once every client has signed');
+    }
     assertCompanySigner(c, req);
     const { url } = await signingViewFor(c, cs, { company: true });
     await deps.logContractEvent({
@@ -1603,10 +1761,45 @@ router.post(
   })
 );
 
+/**
+ * Tell the signers that an agreement out for signature was withdrawn (A3),
+ * once the void went through. DocuSign emails its own "voided" notice (with
+ * the fixed reason) only to the recipients it emailed the agreement to, which
+ * happens with DocuSign delivery. Signers in our app (§7.2: embedded
+ * recipients) get nothing from DocuSign, so they get the agreement_withdrawn
+ * email; at an in-person signing nobody is emailed. Never throws and never
+ * undoes the void. replaced: a new agreement for the same household went out.
+ * @returns {Promise<{delivery: 'app'|'docusign'|'in_person', email: null|{ok: boolean, reason?: string}}>}
+ */
+async function tellWithdrawn(c, { replaced = false, by = '' } = {}) {
+  if (c.signingMode === 'in_person') return { delivery: 'in_person', email: null };
+  if (!envelopeSync.isAppDelivery(c)) return { delivery: 'docusign', email: null };
+  let r;
+  try {
+    const fresh = (await deps.AlarmContract().findById(c._id).lean()) || c;
+    r = await deps.emails().sendContractEmail({
+      contract: fresh,
+      kind: 'agreement_withdrawn',
+      data: { replaced: Boolean(replaced), sentAt: (c.envelope && c.envelope.sentAt) || null },
+      actor: 'user',
+      actorName: by,
+    });
+  } catch (err) {
+    r = { ok: false, error: (err && err.message) || 'send_failed' };
+  }
+  r = r || { ok: false, error: 'send_failed' };
+  if (r.ok) return { delivery: 'app', email: { ok: true } };
+  const reason = emailFailureReason(r);
+  console.warn('[contracts] withdrawn email not sent', String(c._id), r.skipped || r.error || '');
+  if (reason === 'resend_not_configured') logEmailNotSetUp('withdrawn email not sent');
+  return { delivery: 'app', email: { ok: false, reason } };
+}
+
 // Withdraw an agreement out for signature (the older route; the Cancel
 // dialog does the same for a sent one). DocuSign and the signers' "voided"
 // email get a fixed reason; the staff text stays on the contract and in its
-// history only (§3.1), as on POST /:id/cancel.
+// history only (§3.1), as on POST /:id/cancel. → {withdrawn, ...detail}:
+// how the signers hear of it (tellWithdrawn).
 router.post(
   '/:id/void',
   handle(async (req, res) => {
@@ -1627,7 +1820,8 @@ router.post(
       message: `Agreement withdrawn before it was signed: ${reason}`,
       meta: { kind: 'withdrawn' },
     });
-    res.json(await deps.detail(c._id));
+    const withdrawn = await tellWithdrawn(c, { by });
+    res.json({ withdrawn, ...(await deps.detail(c._id)) });
   })
 );
 
@@ -1825,7 +2019,9 @@ async function startAgain(old, opts, req) {
   await AC.updateOne({ _id: old._id }, { $set: { replacedBy: fresh._id } });
 
   // Codes: a byte copy of the old AlarmSecret (never the code sheet), for the
-  // household to confirm (setup.status needs_confirmation).
+  // household to confirm (setup.status needs_confirmation). Who set them and
+  // when stay those of the previous agreement (R4-14): the setup view tells
+  // the copy apart (codesCopy in contractSetup) and shows both dates.
   const warnings = [...plan.warnings];
   let codesCopied = false;
   if (plan.keepSetup) {
@@ -1841,6 +2037,7 @@ async function startAgain(old, opts, req) {
               'alarm.codesVersion': 1,
               'alarm.codesGeneratedAt': a.codesGeneratedAt || now,
               'alarm.codesSource': a.codesSource || '',
+              'alarm.setup.codesUpdatedAt': (a.setup && a.setup.codesUpdatedAt) || null,
               'alarm.setup.status': 'needs_confirmation',
             },
           }
@@ -1931,7 +2128,8 @@ const stuckRefreshAt = new Map();
  * The DocuSign side of a refresh (§9; pure): ask DocuSign now, or why not.
  * Final envelopes (completed / declined / voided) are never asked about; the
  * throttle runs from max(lastSyncedAt, lastConnectAt): 15 min, 5 s while an
- * in-person signing is live.
+ * in-person signing is live. The route decides with refreshDecision (A6):
+ * the 5 seconds now apply only to the one check a DocuSign return earns.
  * @param {object} c contract (envelope.*, signingMode)
  * @param {Date} now
  * @returns {{check: boolean, reason: 'checked'|'too_soon'|'final'|'no_envelope', retryAfter?: number,
@@ -1939,16 +2137,35 @@ const stuckRefreshAt = new Map();
  */
 function refreshPlan(c, now) {
   const e = (c && c.envelope) || {};
+  const inPersonLive = Boolean(c) && c.signingMode === 'in_person' && (e.status === 'sent' || e.status === 'delivered');
+  return planWithGap(c, now, inPersonLive ? IN_PERSON_REFRESH_THROTTLE_MS : REFRESH_THROTTLE_MS);
+}
+
+function planWithGap(c, now, gap) {
+  const e = (c && c.envelope) || {};
   if (!e.id) return { check: false, reason: 'no_envelope', lastCheckedAt: null, nextCheckAt: null };
   const times = metrics.envelopeCheckTimes(c, now);
   if (['completed', 'declined', 'voided'].includes(e.status)) return { check: false, reason: 'final', ...times, nextCheckAt: null };
-  const inPersonLive = c.signingMode === 'in_person' && (e.status === 'sent' || e.status === 'delivered');
-  const gap = inPersonLive ? IN_PERSON_REFRESH_THROTTLE_MS : REFRESH_THROTTLE_MS;
   const last = times.lastCheckedAt ? times.lastCheckedAt.getTime() : 0;
   const nextCheckAt = last ? new Date(last + gap) : new Date(now.getTime());
   const wait = last + gap - now.getTime();
   if (last && wait > 0) return { check: false, reason: 'too_soon', retryAfter: Math.ceil(wait / 1000), lastCheckedAt: times.lastCheckedAt, nextCheckAt };
   return { check: true, reason: 'checked', lastCheckedAt: times.lastCheckedAt, nextCheckAt };
+}
+
+/**
+ * What POST /:id/refresh may ask DocuSign now (pure; §7.6 / §9, A6): the
+ * shared 15-minute rule for every manual or timed check, in person included.
+ * The one exception is returnCheck, the single check a DocuSign return from
+ * an embedded signing this server opened earns: due once 5 seconds have
+ * passed since the last check (refreshPlan's in-person spacing).
+ * @param {object} c contract
+ * @param {Date} now
+ * @param {{returnCheck?: boolean}} [o]
+ * @returns {ReturnType<typeof refreshPlan>}
+ */
+function refreshDecision(c, now, { returnCheck = false } = {}) {
+  return planWithGap(c, now, returnCheck ? IN_PERSON_REFRESH_THROTTLE_MS : REFRESH_THROTTLE_MS);
 }
 
 // Pull the latest from DocuSign (and Stripe when billing exists), §9.
@@ -1966,7 +2183,13 @@ router.post(
     const hasBilling = Boolean(c.billing && (c.billing.customerId || c.billing.checkoutSessionId));
     if (!hasEnvelope && !hasBilling) throw contractError('invalid_state', 'Nothing to refresh yet: the agreement has not been sent');
     const now = deps.now();
-    const plan = refreshPlan(c, now);
+    // {returnFor, event}: the return page after DocuSign brought a signer
+    // back (A6). One check per return of a session this server opened.
+    const body = req.body || {};
+    const session = hasEnvelope && body.returnFor ? noteEmbeddedReturn(c, str(body.returnFor, 40), str(body.event, 40), now) : null;
+    const returnCheck = Boolean(session && !session.checked);
+    const plan = refreshDecision(c, now, { returnCheck });
+    if (plan.check && returnCheck) session.checked = true;
     const result = { envelope: null, stripe: null, warnings: [], checked: false, reason: plan.reason, lastCheckedAt: plan.lastCheckedAt, nextCheckAt: plan.nextCheckAt };
 
     if (hasEnvelope) {
@@ -2007,7 +2230,7 @@ router.post(
             result.warnings.push(`Completion steps failed: ${httpErrorFor(err).body.message}`);
           }
         }
-        const times = refreshPlan(after || c, now);
+        const times = refreshDecision(after || c, now);
         result.lastCheckedAt = times.lastCheckedAt;
         result.nextCheckAt = times.nextCheckAt;
       }
@@ -2326,30 +2549,36 @@ function cleanAlarmInput(body, current = {}, { today = new Date(), timezone = DE
 }
 
 // System details, PIN holders, emergency call list, installation. Any status.
+// A call list saved here moves alarm.setup.contactsUpdatedAt, as a save on
+// the setup panel does, so the setup tab (and the portal's "Updated" date)
+// read the new list (R4-03).
 router.patch(
   '/:id/alarm',
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
-    const setting = await Setting.getSingleton();
-    const { set, changes, becameInstalled } = cleanAlarmInput(req.body, c, { timezone: resolveScheduleTimezone(setting) });
-    if (!Object.keys(set).length) return res.json(await detail(c._id));
-    await AlarmContract.updateOne({ _id: c._id }, { $set: set }, { runValidators: true });
-    await logContractEvent({
+    const setting = await deps.Setting().getSingleton();
+    const now = deps.now();
+    const { set, changes, becameInstalled } = cleanAlarmInput(req.body, c, { today: now, timezone: resolveScheduleTimezone(setting) });
+    if (!Object.keys(set).length) return res.json(await deps.detail(c._id));
+    const fields = Object.keys(set).map((k) => k.replace(/^alarm\./, ''));
+    if ('alarm.callList' in set) set['alarm.setup.contactsUpdatedAt'] = now;
+    await deps.AlarmContract().updateOne({ _id: c._id }, { $set: set }, { runValidators: true });
+    await deps.logContractEvent({
       contract: c,
       type: 'system_updated',
       actor: 'user',
       actorName: who(req),
       message: `Alarm account updated: ${changes.join(', ')}`,
-      meta: { fields: Object.keys(set).map((k) => k.replace(/^alarm\./, '')) },
+      meta: { fields },
     });
     if (becameInstalled) {
       // Now that the system IS installed, a blank installer takes the
       // Settings default (install.installerName); staff values are kept.
       await alarmAccount.ensureAlarmDefaults(c._id, setting).catch((err) => console.warn('[contracts] install defaults not filled', err.message));
-      const fresh = await AlarmContract.findById(c._id).select('alarm.installedOn alarm.installedBy').lean();
+      const fresh = await deps.AlarmContract().findById(c._id).select('alarm.installedOn alarm.installedBy').lean();
       const a = (fresh && fresh.alarm) || {};
       const on = contractDocuments.fmtDateOnly(a.installedOn);
-      await logContractEvent({
+      await deps.logContractEvent({
         contract: c,
         type: 'installed',
         actor: 'user',
@@ -2359,7 +2588,7 @@ router.patch(
         mirror: true,
       });
     }
-    res.json(await detail(c._id));
+    res.json(await deps.detail(c._id));
   })
 );
 
@@ -2547,18 +2776,22 @@ router.post(
     // Links are minted even when the email cannot go out (Resend not set up
     // yet, or down): the staff member can still copy them, so answer 200 with
     // a warning instead of hiding the links behind a 502.
+    // emailReason: the first failure's reason code (R4-05), for the page's
+    // sentence; the warning never names .env variables.
     const failed = (r && Array.isArray(r.results) ? r.results : []).filter((x) => x && x.error);
+    const emailReason = failed.length ? sendErrorReason(failed[0].error) : '';
+    if (emailReason === 'resend_not_configured') logEmailNotSetUp('pay link not emailed');
     const warning =
       r && r.sent === 0 && failed.length
-        ? /not_configured/.test(failed[0].error)
-          ? `${RESEND_NOT_CONFIGURED}. The link was created but not emailed.`
+        ? emailReason === 'resend_not_configured'
+          ? `${EMAIL_NOT_SET_UP}. The link was created but not emailed.`
           : `The payment link email failed: ${failed[0].error}`
         : failed.length
           ? `${failed.length} of ${r.results.length} emails failed: ${failed[0].error}`
           : '';
     const urls = ((r && r.urls) || []).map((u) => ({ email: (u && u.email) || '', url: reveal ? (u && u.url) || '' : stripLinkToken(u && u.url) }));
     if (reveal && urls.length) {
-      await logContractEvent({
+      await deps.logContractEvent({
         contract: c,
         type: 'admin_action',
         actor: 'user',
@@ -2567,7 +2800,7 @@ router.post(
         meta: { revealed: true, count: urls.length },
       });
     }
-    res.json({ urls, sent: (r && r.sent) || 0, revealed: reveal, ...(warning ? { warning } : {}), ...(await detail(c._id)) });
+    res.json({ urls, sent: (r && r.sent) || 0, revealed: reveal, ...(warning ? { warning, emailReason } : {}), ...(await deps.detail(c._id)) });
   })
 );
 
@@ -2661,7 +2894,8 @@ router.post(
     const invite = await deps.envelopeSync().inviteWithCopy(c, { actor: 'user', user: who(req), force: true });
     if (!invite.sent && invite.results && invite.results.length && invite.results.every((r) => !r.ok)) {
       if (invite.results.every((r) => r.error === 'resend_not_configured')) {
-        throw contractError('not_configured', `${RESEND_NOT_CONFIGURED}. The invite could not be sent.`);
+        logEmailNotSetUp('invite not sent');
+        throw contractError('not_configured', `${EMAIL_NOT_SET_UP}. The invite could not be sent.`);
       }
       if (invite.results.every((r) => r.error === 'no_signed_pdf')) {
         throw contractError('not_available', 'The signed agreement could not be loaded, so the welcome email was not sent. Try again in a few minutes.');
@@ -2773,7 +3007,7 @@ router.post(
       }
       const input = restartOpts ? { ...body, when: 'now' } : body;
       const r = await deps.billing().cancelContract(c._id, input, { user: by, sendEmail: !restartOpts, ...(noticeAt ? { noticeAt } : {}) });
-      Object.assign(out, { refund: r.refund, email: r.email, voidedInvoices: r.voidedInvoices || [], warnings: [...(r.warnings || [])] });
+      Object.assign(out, { refund: r.refund, email: withEmailReason(r.email), voidedInvoices: r.voidedInvoices || [], warnings: [...(r.warnings || [])] });
     }
 
     if (restartOpts) {
@@ -2791,8 +3025,15 @@ router.post(
       // the new agreement went out.
       if (!out.voided) {
         const variant = out.restart.ok && out.restart.send && out.restart.send.ok ? 'restart' : '';
-        out.email = await deps.billing().sendCancelEmail(c._id, { variant, actor: 'user', actorName: by });
+        out.email = withEmailReason(await deps.billing().sendCancelEmail(c._id, { variant, actor: 'user', actorName: by }));
       }
+    }
+    // A withdrawn agreement: how its signers hear of it (A3), once we know
+    // whether a new agreement went to the same household.
+    if (out.voided) {
+      const r = out.restart || {};
+      const replaced = Boolean(restartOpts && restartOpts.sameHousehold !== false && r.ok && r.send && r.send.ok);
+      out.withdrawn = await tellWithdrawn(c, { replaced, by });
     }
     res.json({ ...out, ...(await deps.detail(c._id)) });
   })
@@ -2807,18 +3048,11 @@ router.post(
   '/:id/cancel-email',
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
-    const k = c.cancel || {};
-    const b = c.billing || {};
-    const revoked = k.when === 'period_end' && !b.cancelAtPeriodEnd && c.status !== 'canceled';
-    if (!(c.status === 'canceled' || (k.at && k.when && !revoked))) {
-      throw contractError('invalid_state', 'This agreement has no cancellation to confirm');
-    }
-    if (k.emailPending || (c.cancelRequest && c.cancelRequest.requestedAt && !c.cancelRequest.handledAt)) {
-      throw contractError('invalid_state', 'Finish the cancellation first: the email goes out with it');
-    }
+    const blocked = cancelEmailBlocker(c);
+    if (blocked) throw contractError('invalid_state', blocked);
     const by = who(req);
     const email = await deps.billing().sendCancelEmail(c._id, { force: true, variant: c.replacedBy ? 'restart' : '', actor: 'user', actorName: by });
-    res.json({ email, ...(await deps.detail(c._id)) });
+    res.json({ email: withEmailReason(email), ...(await deps.detail(c._id)) });
   })
 );
 
@@ -2849,11 +3083,24 @@ function staffDay(value, { signedAt = null, now = new Date(), field, label, requ
   return d.toISOString().slice(0, 10) === now.toISOString().slice(0, 10) ? now : d;
 }
 
+// When the service of a cancelled agreement ended (pure): Stripe's end, else
+// the recorded cancellation, else the client's portal request.
+function serviceEndOf(c) {
+  const b = (c && c.billing) || {};
+  const k = (c && c.cancel) || {};
+  const q = (c && c.cancelRequest) || {};
+  return toDate(b.endedAt) || toDate(b.canceledAt) || toDate(k.at) || toDate(q.effectiveAt) || toDate(q.requestedAt) || null;
+}
+
 // §8.6: staff mark the monitoring live, once, on a signed current agreement.
 // startedOn (YYYY-MM-DD, optional, default now) records an earlier start.
 // Emails monitoring_started {startedAt}; the plan box, the statutory
 // late_start rule and the proof letter read monitoringStartedAt.
-// → {email, ...detail}
+// A cancelled agreement whose cancellation staff still have to finish may
+// get its real start date too (R1-07: the late-start check of that cancel
+// reads it): a day is then required, it cannot be after the service ended,
+// and no email goes out (email: null).
+// → {email, ...detail}; email.reason when it did not go out (R4-05)
 router.post(
   '/:id/monitoring-live',
   handle(async (req, res) => {
@@ -2861,20 +3108,33 @@ router.post(
     assertCan('monitoring_live', c);
     const body = req.body || {};
     const by = who(req);
-    const startedAt = staffDay(body.startedOn, { signedAt: c.signedAt, now: deps.now(), field: 'startedOn', label: 'The start date' });
+    const ended = c.status === 'canceled';
+    const startedAt = staffDay(body.startedOn, {
+      signedAt: c.signedAt,
+      now: deps.now(),
+      field: 'startedOn',
+      label: 'The start date',
+      required: ended,
+    });
+    const end = ended ? serviceEndOf(c) : null;
+    if (end && startedAt.getTime() > end.getTime() + DAY_MS) {
+      throw contractError('validation_failed', `The start date cannot be after the service ended (${end.toISOString().slice(0, 10)})`, { field: 'startedOn' });
+    }
     const r = await deps
       .AlarmContract()
       .updateOne({ _id: c._id, monitoringStartedAt: null }, { $set: { monitoringStartedAt: startedAt, monitoringStartedBy: by } });
     if (!r.modifiedCount) throw contractError('invalid_state', 'Monitoring is already marked live for this agreement');
+    const day = startedAt.toISOString().slice(0, 10);
     await deps.logContractEvent({
       contract: c,
       type: 'monitoring_started',
       actor: 'user',
       actorName: by,
-      message: `Monitoring live since ${startedAt.toISOString().slice(0, 10)}`,
-      meta: { startedAt },
+      message: ended ? `Monitoring start recorded after the service ended: live from ${day}` : `Monitoring live since ${day}`,
+      meta: { startedAt, ...(ended ? { afterEnd: true } : {}) },
       mirror: true,
     });
+    if (ended) return res.json({ email: null, ...(await deps.detail(c._id)) });
     let email;
     try {
       const fresh = await deps.AlarmContract().findById(c._id).lean();
@@ -2882,7 +3142,7 @@ router.post(
     } catch (err) {
       email = { ok: false, error: err.message };
     }
-    res.json({ email: email || { ok: false, error: 'send_failed' }, ...(await deps.detail(c._id)) });
+    res.json({ email: withEmailReason(email || { ok: false, error: 'send_failed' }), ...(await deps.detail(c._id)) });
   })
 );
 
@@ -3037,6 +3297,14 @@ module.exports.contactsShownInFull = contactsShownInFull;
 module.exports._deps = deps;
 // S2 (§7.4, §9): the refresh planner and the countersigner of a send.
 module.exports.refreshPlan = refreshPlan;
+module.exports.refreshDecision = refreshDecision;
+// F4a: page actions, the withdrawn notice, email reasons, embedded returns.
+module.exports.cancelEmailBlocker = cancelEmailBlocker;
+module.exports.countersignerChangeOpen = countersignerChangeOpen;
+module.exports.pageActionsFor = pageActionsFor;
+module.exports.serviceEndOf = serviceEndOf;
+module.exports.withEmailReason = withEmailReason;
+module.exports._embeddedSessions = embeddedSessions;
 module.exports.staffOf = staffOf;
 // §10 Contracts list: the extra facts of each row ("Updated", "Next step").
 module.exports.listRowExtras = listRowExtras;

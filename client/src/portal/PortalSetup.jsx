@@ -17,7 +17,7 @@ import './setup/setup.css';
 //   sent                       sign first (a restart's copied setup is
 //                              confirmed after signing)
 //   running, not started       the guided steps (while the first payment is
-//                              due: "Set up after your first payment" first)
+//                              due: "Next: your monthly payment" first)
 //   submitted / legacy         the masked view: Show and Change behind the
 //                              password
 //   needs_confirmation         the same, with Confirm (a restart)
@@ -101,9 +101,9 @@ function PayFirst({ c, onStart }) {
         <Icon name="card" size={24} />
       </span>
       <h2 className="pt-h2" id="pt-setup-intro-title">
-        Set up after your first payment
+        Next: your monthly payment
       </h2>
-      <p>Your agreement is signed. The next step is your monthly payment. After that, add your emergency contacts and choose your codes here. It takes about 5 minutes.</p>
+      <p>Your agreement is signed. The next step is your monthly payment. You can add your emergency contacts and choose your codes before or after you pay. It takes about 5 minutes.</p>
       <div className="pt-setup-actions pt-setup-intro-actions">
         {canPay && (
           <Link to={`/portal/pay?contract=${encodeURIComponent(c.id)}`} className="pt-btn pt-btn-primary">

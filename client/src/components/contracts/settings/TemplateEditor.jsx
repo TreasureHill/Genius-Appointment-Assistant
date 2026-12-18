@@ -113,6 +113,65 @@ function issueOf(e) {
 // line ("Body: Parse error on line 3:", "each doesn't match if - 1:6",
 // "Missing helper: \"foo\"", "The partial x could not be found").
 const FIELD_WORDS = { body: 'the body', subject: 'the subject', title: 'the title', subtitle: 'the subtitle', headerNote: 'the header note' };
+
+// Placeholders the server does not know print blank. The preview and save
+// answers list them as [{ path, field }] (JSON "warnings"; the PDF preview
+// sends them in the X-Template-Warnings header as encoded paths).
+function warningsOf(list) {
+  return (Array.isArray(list) ? list : [])
+    .map((w) => (w && typeof w === 'object' ? { path: String(w.path || ''), field: String(w.field || '') } : { path: String(w || ''), field: '' }))
+    .filter((w) => w.path);
+}
+function warningsFromHeader(value) {
+  return warningsOf(
+    String(value || '')
+      .split(',')
+      .map((part) => {
+        try {
+          return decodeURIComponent(part.trim());
+        } catch {
+          return '';
+        }
+      })
+  );
+}
+const placeholderText = (w) => `{{${w.path}}}`;
+function unknownSentence(list) {
+  const names = list.map(placeholderText);
+  const shown = names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
+  return list.length === 1 ? `${shown} is not a known placeholder, so it prints blank.` : `${shown} are not known placeholders, so they print blank.`;
+}
+
+function UnknownPlaceholders({ list }) {
+  if (!list.length) return null;
+  const where = (w) => (w.field && w.field !== 'body' && FIELD_WORDS[w.field] ? ` (in ${FIELD_WORDS[w.field]})` : '');
+  return (
+    <div className="cts-note warn cts-unknown" role="status">
+      {list.length === 1 ? (
+        <>
+          <strong>
+            Unknown placeholder <code>{placeholderText(list[0])}</code>
+            {where(list[0])}: it prints blank.
+          </strong>{' '}
+          Check the spelling, or pick it from the placeholder list.
+        </>
+      ) : (
+        <>
+          <strong>These placeholders are not known, so they print blank:</strong>
+          <ul>
+            {list.map((w) => (
+              <li key={`${w.field}:${w.path}`}>
+                <code>{placeholderText(w)}</code>
+                {where(w)}
+              </li>
+            ))}
+          </ul>
+          Check the spelling, or pick them from the placeholder list.
+        </>
+      )}
+    </div>
+  );
+}
 function plainTemplateError(message, field) {
   let text = String(message || '').replace(/^Template error:\s*/i, '');
   let where = FIELD_WORDS[field] || '';
@@ -378,6 +437,8 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
   const [width, setWidth] = useState('desktop');
   const [issue, setIssue] = useState(null);
   const [showCompare, setShowCompare] = useState(false);
+  // Unknown placeholders in the last preview, with the input they belong to.
+  const [unknown, setUnknown] = useState({ input: '', list: [] });
   const refs = { body: useRef(null), subject: useRef(null), title: useRef(null), subtitle: useRef(null), headerNote: useRef(null) };
   const activeField = useRef('body');
   const previewSeq = useRef(0);
@@ -405,6 +466,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
     setForm(null);
     setLoadErr(null);
     setMsg('');
+    setUnknown({ input: '', list: [] });
     api
       .get(url)
       .then((t) => {
@@ -460,6 +522,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
   useEffect(() => {
     if (!previewInput || !tpl) return undefined;
     const my = ++previewSeq.current;
+    const forInput = previewInput;
     setPreview((p) => ({ ...p, loading: true }));
     const t = setTimeout(async () => {
       const input = JSON.parse(previewInput);
@@ -468,6 +531,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
           const r = await api.post(`${url}/preview`, input);
           if (my !== previewSeq.current) return;
           setPreview({ state: 'email', subject: r && r.subject, html: (r && r.html) || '', loading: false });
+          setUnknown({ input: forInput, list: warningsOf(r && r.warnings) });
           setIssue(null);
           return;
         }
@@ -480,6 +544,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
           const objectUrl = URL.createObjectURL(blob);
           setPdfUrl(objectUrl);
           setPreview({ state: 'pdf', pdfUrl: objectUrl, loading: false });
+          setUnknown({ input: forInput, list: warningsFromHeader(res.headers.get('x-template-warnings')) });
           setIssue(null);
           return;
         }
@@ -492,6 +557,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
             // A code (server_error included) as its sentence, like errText.
             reason = data.message || (data.error ? errText({ message: data.error, data }) : '');
             textFromPdfCall = data.text || data.html || '';
+            if (Array.isArray(data.warnings)) setUnknown({ input: forInput, list: warningsOf(data.warnings) });
             const found = placeIssue(issueOf({ status: res.status, data }), input);
             setIssue(found);
             if (found) reason = issueMessage(found, (n) => ((tpl && tpl.lockedBlocks) || []).find((b) => b.name === n)?.label || n);
@@ -503,6 +569,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
           if (my !== previewSeq.current) return;
           text = (r && (r.text || r.html)) || '';
           if (!reason && r && r.error) reason = r.error;
+          if (r && Array.isArray(r.warnings)) setUnknown({ input: forInput, list: warningsOf(r.warnings) });
         }
         setPdfUrl('');
         setPreview({ state: 'text', text, error: res.ok ? '' : reason || 'The PDF could not be rendered.', loading: false });
@@ -559,18 +626,28 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
     });
   }
 
-  async function save() {
+  // Save asks first when the preview of the current text found unknown
+  // placeholders ("Save anyway" passes force). The save answer lists them too.
+  async function save({ force = false } = {}) {
     if (!form) return;
     if (form.body.length > MAX_BODY_CHARS) return setMsg(`Error: The body is longer than ${MAX_BODY_CHARS.toLocaleString()} characters.`);
+    if (force !== true && unknown.input === previewInput && unknown.list.length) {
+      setMsg('');
+      setConfirm('unknown');
+      return;
+    }
+    setConfirm((c) => (c === 'unknown' ? '' : c));
     setBusy('save');
     setMsg('');
     try {
       // The loaded version travels with the save: the server answers 409 when
       // someone else saved in between, so nobody silently overwrites an edit.
-      await putJson(url, { ...form, version: tpl && tpl.version ? tpl.version : undefined });
+      const saved = await putJson(url, { ...form, version: tpl && tpl.version ? tpl.version : undefined });
       await reload();
       setIssue(null);
-      setMsg(isEmail ? 'Saved. The next email of this kind uses this version.' : 'Saved. The next document of this kind uses this version.');
+      const left = warningsOf(saved && saved.warnings);
+      const done = isEmail ? 'Saved. The next email of this kind uses this version.' : 'Saved. The next document of this kind uses this version.';
+      setMsg(left.length ? `${done} ${unknownSentence(left)}` : done);
     } catch (e) {
       const found = issueOf(e);
       if (found) {
@@ -881,6 +958,16 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
             onCancel={() => setConfirm('')}
           />
         )}
+        {confirm === 'unknown' && unknown.list.length > 0 && (
+          <ConfirmPanel
+            text={`${unknownSentence(unknown.list)} Save anyway?`}
+            confirmLabel="Save anyway"
+            cancelLabel="Keep editing"
+            busy={busy === 'save'}
+            onConfirm={() => save({ force: true })}
+            onCancel={() => setConfirm('')}
+          />
+        )}
         {confirm === 'reset' && <ConfirmPanel text="Replace the current text with the built-in default? This is saved immediately as a new version; your current text stays in the history." confirmLabel="Reset to default" danger busy={busy === 'reset'} onConfirm={resetToDefault} onCancel={() => setConfirm('')} />}
         {confirm === 'back' && (
           <ConfirmPanel
@@ -1012,6 +1099,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
                 {form.body.length.toLocaleString()} / {MAX_BODY_CHARS.toLocaleString()} characters
               </span>
             </Help>
+            <UnknownPlaceholders list={unknown.input === previewInput ? unknown.list : []} />
           </div>
 
           <div className="card">

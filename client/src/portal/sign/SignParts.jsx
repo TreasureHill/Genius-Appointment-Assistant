@@ -87,7 +87,7 @@ const PROBLEMS = {
     icon: 'info',
     title: 'This agreement can no longer be signed online',
     page: 'Agreement not available',
-    text: 'It may have been withdrawn or replaced.',
+    text: 'It may have been declined, withdrawn or replaced.',
   },
   rate_limited: {
     icon: 'clock',

@@ -599,6 +599,8 @@ t('long brand and household names render without overprinting (cover grows, labe
   long.alarm.callList = long.purchasers.map((p) => ({ name: p.name, relationship: 'Account holder', phone: '647-555-0101' }));
   const s = { alarm: { brand: { companyName: 'Northern Lights Residential Security Monitoring Services Incorporated', monitoringCentreName: 'Northern Lights Central Station Monitoring', phone: '1-800-555-0199', email: 'hello@northernlights.example', website: 'northernlights.example' } } };
   const packet = await templates.renderDocumentTemplate(defaults.defaultTemplate('welcome_packet'), { contract: long, setting: s, logo: PNG, meta: { compress: false } });
+  // The letter runs a few lines onto page 2: what follows the page break
+  // continues there instead of leaving that page nearly empty.
   assert.strictEqual(pageCount(packet), 4);
   const text = pdfText(packet);
   assert.ok(text.includes('Welcome to Northern Lights Residential Security Monitoring Services Incorporated'));
@@ -653,6 +655,97 @@ t('long tables break across pages without throwing', async () => {
   assert.ok(pdfText(buf).includes('Person 80'));
 });
 
+t('a page break never leaves a nearly empty page: a part that ran a few lines onto a page continues there; a page started by a break, and page 1, still break', async () => {
+  const brand = defaults.resolveBrand({});
+  const filler = (n) => Array.from({ length: n }, (_, i) => `Line ${i + 1} of a part that fills the page.`).join('\n\n');
+  const render = (body) => documentPdf.renderDocumentPdf({ template: { title: 'T' }, bodyText: body, brand, logo: null, blocks: {}, meta: { compress: false } });
+  // A break at the top of a page adds nothing.
+  assert.strictEqual(pageCount(await render('# One\nText.\n---\n---\n# Two\nMore.')), 2, 'two breaks in a row = one');
+  // Page 1 always breaks, however little it holds.
+  assert.strictEqual(pageCount(await render('# One\nShort.\n---\n# Two\nMore.')), 2);
+  // About 27 of these lines fill page 1. A part that runs a few lines onto
+  // page 2: the next part follows on page 2 instead of a third page.
+  assert.strictEqual(pageCount(await render(`# One\n${filler(30)}`)), 2, 'the first part alone runs onto page 2');
+  const ran = await render(`# One\n${filler(30)}\n---\n# Two\nSecond part.`);
+  assert.strictEqual(pageCount(ran), 2, 'no page for "Second part." alone');
+  assert.ok(pdfText(ran).includes('Line 30 of a part') && pdfText(ran).includes('Second part.'), 'everything printed');
+  // A part that fills a good part of its page still ends it at the break.
+  assert.strictEqual(pageCount(await render(`# One\n${filler(45)}\n---\n# Two\nSecond part.`)), 3, 'page 2 is well used: break');
+  const full = await render(`# One\n${filler(30)}\n---\n# Two\n${filler(20)}\n---\n# Three\nThird part.`);
+  assert.strictEqual(pageCount(full), 3, 'the second part filled page 2: the third starts page 3');
+  // A page that a break started keeps the next break, even when short.
+  assert.strictEqual(pageCount(await render('# One\nA.\n---\n# Two\nB.\n---\n# Three\nC.')), 3);
+});
+
+group('emails-and-documents fixes (R6-03, R6-07, R4-09, R4-07)');
+
+t('sentence helper: one final period, kept when the value already ends a sentence; blank stays blank; escaped in HTML', () => {
+  const ctx = { v: 'Monday to Friday, 9 a.m. to 5 p.m.', w: 'apexsurveillance.com', q: 'Really?', x: '  two   spaces  ', e: '', tag: '<b>Bold</b> & co', quoted: 'He said "stop."' };
+  assert.strictEqual(templates.renderText('{{sentence v}}|{{sentence w}}|{{sentence q}}|{{sentence x}}|{{sentence e}}|{{sentence missing}}', ctx), 'Monday to Friday, 9 a.m. to 5 p.m.|apexsurveillance.com.|Really?|two spaces.||');
+  assert.strictEqual(templates.renderText('{{sentence quoted}}', ctx), 'He said "stop."');
+  assert.strictEqual(templates.renderHtml('{{sentence tag}}', ctx), '&lt;b&gt;Bold&lt;/b&gt; &amp; co.');
+});
+
+t('R6-03: the welcome packet says monitoring has started only when it has; the duress line mentions a PIN only where we hold PINs', async () => {
+  const tpl = defaults.defaultTemplate('welcome_packet');
+  const started = pdfText(await templates.renderDocumentTemplate(tpl, { contract, setting, logo: null, meta: { compress: false } }));
+  assert.ok(started.includes('Your alarm system has been monitored 24 hours a day by Apex Monitoring since December 13, 2026.'), 'started: since when');
+  for (const clientType of ['lot', 'custom']) {
+    const c = { ...templates.sampleContract({ clientType }), monitoringStartedAt: null };
+    const text = pdfText(await templates.renderDocumentTemplate(tpl, { contract: c, setting, logo: null, meta: { compress: false } }));
+    assert.ok(text.includes('Once your system is connected and tested, it is monitored 24 hours a day by Apex Monitoring. We email you when monitoring starts.'), `${clientType}: not started yet`);
+    assert.ok(!/is monitored 24 hours a day by Apex Monitoring\.(?! We email)|has been monitored|is activated/.test(text), `${clientType}: no claim that monitoring runs`);
+  }
+  const lotDuress = pdfText(await templates.renderDocumentTemplate(tpl, { contract, setting, logo: null, meta: { compress: false } }));
+  assert.ok(lotDuress.includes('If someone forces you to disarm, use your duress PIN, or give your duress word when the monitoring centre calls.'));
+  const custom = templates.sampleContract({ clientType: 'custom' });
+  const customDuress = pdfText(await templates.renderDocumentTemplate(tpl, { contract: custom, setting, logo: null, meta: { compress: false } }));
+  assert.ok(customDuress.includes('If someone forces you to disarm, give your duress word when the monitoring centre calls.'));
+  assert.ok(!customDuress.includes('duress PIN'));
+});
+
+t('R4-09: pinsRequiredFor — lot clients always, custom clients only when we program their panels; the code sheet hides the keypad section otherwise', async () => {
+  const lot = templates.sampleContract();
+  const custom = templates.sampleContract({ clientType: 'custom' });
+  assert.strictEqual(templates.pinsRequiredFor(lot, setting), true);
+  assert.strictEqual(templates.pinsRequiredFor(custom, setting), false);
+  assert.strictEqual(templates.pinsRequiredFor(custom, { alarm: { programCustomPanels: true } }), true);
+  assert.strictEqual(templates.pinsRequiredFor(custom, { alarm: { programCustomPanels: 'true' } }), false, 'only a real true');
+  assert.strictEqual(templates.pinsRequiredFor(null, null), true, 'unknown = lot');
+  const tpl = defaults.defaultTemplate('code_sheet');
+  const noPins = templates.sampleCodes({ pins: false });
+  const sheet = pdfText(await templates.renderDocumentTemplate(tpl, { contract: custom, setting, codes: noPins, logo: null, meta: { compress: false } }));
+  for (const s of ['Keypad codes', 'Duress PIN', 'duress PIN', 'No keypad codes']) assert.ok(!sheet.includes(s), `custom code sheet prints "${s}"`);
+  assert.ok(sheet.includes('Say your duress word only if someone is forcing you. Help is sent quietly.'));
+  assert.ok(sheet.includes('Blue Kettle') && sheet.includes('Paper Lantern'), 'the spoken words stay');
+  // PINs on file anyway (entered before the client type or the setting changed) are still printed.
+  const kept = pdfText(await templates.renderDocumentTemplate(tpl, { contract: custom, setting, codes, logo: null, meta: { compress: false } }));
+  assert.ok(kept.includes('Keypad codes') && kept.includes('7391'));
+  const programmed = pdfText(await templates.renderDocumentTemplate(tpl, { contract: custom, setting: { ...setting, alarm: { ...setting.alarm, programCustomPanels: true } }, codes: noPins, logo: null, meta: { compress: false } }));
+  assert.ok(programmed.includes('Keypad codes') && programmed.includes('or disarm with the duress PIN'));
+  const ctx = templates.buildContext({ contract: custom, setting, codes: noPins });
+  assert.deepStrictEqual([ctx.client.pinsRequired, ctx.codes.pinsRequired], ['', '']);
+  assert.deepStrictEqual([templates.buildContext({ contract: lot, setting, codes: noPins }).codes.pinsRequired], ['yes']);
+});
+
+t('R6-07: a cancellation already scheduled is part of the proof letter status: "Active until <date> (cancellation scheduled)"', async () => {
+  const tpl = defaults.defaultTemplate('proof_of_monitoring');
+  const statusOf = async (c) => {
+    const text = pdfText(await templates.renderDocumentTemplate(tpl, { contract: c, setting, logo: null, meta: { compress: false }, extra: { now: NOW } }));
+    return text.match(/Status today (.*?(?:week|scheduled\)))/)[1];
+  };
+  assert.strictEqual(await statusOf(contract), 'Active: monitored 24 hours a day, 7 days a week');
+  const atPeriodEnd = { ...contract, billing: { ...contract.billing, cancelAtPeriodEnd: true, currentPeriodEnd: new Date('2027-01-13T05:00:00Z') } };
+  assert.strictEqual(await statusOf(atPeriodEnd), 'Active until January 13, 2027 (cancellation scheduled)');
+  const requested = { ...contract, cancelRequest: { requestedAt: new Date('2026-12-10T15:00:00Z'), effectiveAt: new Date('2027-01-01T01:30:00Z') } };
+  assert.strictEqual(await statusOf(requested), 'Active until December 31, 2026 (cancellation scheduled)', 'the request date, in Toronto time');
+  const handled = { ...requested, cancelRequest: { ...requested.cancelRequest, handledAt: new Date('2026-12-11T15:00:00Z') } };
+  assert.strictEqual(await statusOf(handled), 'Active: monitored 24 hours a day, 7 days a week', 'a handled request no longer counts');
+  const ctx = templates.buildContext({ contract: atPeriodEnd, setting });
+  assert.deepStrictEqual([ctx.monitoring.ending, ctx.monitoring.endsAt], ['yes', 'January 13, 2027']);
+  assert.deepStrictEqual([templates.buildContext({ contract, setting }).monitoring.ending], ['']);
+});
+
 // ---------------------------------------------------------------------------
 group('defaults');
 
@@ -662,11 +755,11 @@ t('every key has the right shape; nothing personal in the defaults', () => {
     'email_welcome', 'email_pay_link', 'email_welcome_packet', 'email_payment_nudge', 'email_upcoming_payment', 'email_receipt',
     'email_payment_failed', 'email_card_expiring', 'email_password_reset', 'email_canceled', 'email_admin_alert',
     // §6.3 kinds
-    'email_sign_request', 'email_sign_reminder', 'email_agreement_copy', 'email_setup_reminder', 'email_setup_received',
+    'email_sign_request', 'email_sign_reminder', 'email_agreement_withdrawn', 'email_agreement_copy', 'email_setup_reminder', 'email_setup_received',
     'email_request_received', 'email_cancel_requested', 'email_monitoring_started', 'email_payment_action', 'email_security_notice',
   ]);
   assert.deepStrictEqual(PDF_TEMPLATE_KEYS, ['agreement', 'code_sheet', 'welcome_packet', 'proof_of_monitoring']);
-  assert.strictEqual(EMAIL_TEMPLATE_KEYS.length, 21);
+  assert.strictEqual(EMAIL_TEMPLATE_KEYS.length, 22);
   // Names, addresses, account numbers and codes only ever come from the
   // context: the sample household must not leak into a default, nothing may
   // point at the appointment side, and no price or package name is literal
@@ -743,8 +836,12 @@ t('the sample household is visibly fictional: example.com, 555 numbers, Example 
       ['codes.passcode', 'Blue Kettle'],
       ['codes.duressPhrase', 'Paper Lantern'],
       ['codes.duressPin', '7391'],
+      ['codes.pinsRequired', 'yes'],
     ]
   );
+  // A client whose keypad PINs we do not hold: the spoken words only.
+  const noPins = templates.sampleCodes({ pins: false });
+  assert.deepStrictEqual([noPins.passcode, noPins.duressPhrase, noPins.duressPin, noPins.pins], ['Blue Kettle', 'Paper Lantern', '', []]);
 });
 
 t('every default email renders with sample data through the brand layout (https/mailto/tel links, text part, locked footer)', () => {
@@ -1342,6 +1439,81 @@ t('preview: the sample household as a direct (in person) agreement or a custom c
   const statement = await call('POST', '/agreement/preview?pdf=1', { signingMode: 'in_person', body: DEFAULTS.agreement.body.replace('{{> planAtAGlance}}', `${'Long paragraph. '.repeat(400)}\n\n{{> planAtAGlance}}`) });
   assert.strictEqual(statement.status, 409, 'a first page that pushes the statement off page 2');
   assert.strictEqual(statement.json.error, 'statement_overflow');
+});
+
+t('R4-13: unknown placeholders are listed (paths and fields), never helpers, block params, @root or partials', () => {
+  // Every default is clean.
+  for (const key of TEMPLATE_KEYS) assert.deepStrictEqual(templates.unknownPaths(DEFAULTS[key].kind, DEFAULTS[key]), [], key);
+  const found = templates.unknownPaths('email', {
+    subject: 'Hello {{recipient.nam}}',
+    body: [
+      '<p>{{nope.field}} {{brand.companyName}} {{upper brand.companyName}} {{default homeowner.firstName "there"}}</p>',
+      '{{#each purchasers as |p|}}{{p.name}} {{name}} {{brand.phone}} {{@root.brand.nope}} {{@index}}{{/each}}',
+      '{{#if monitoring.started}}{{monitoring.startedAt}}{{else}}{{monitoring.nope}}{{/if}}',
+      '{{{button links.portalBilling "Update card"}}} {{this}}',
+    ].join('\n'),
+  });
+  assert.deepStrictEqual(
+    found.map((w) => [w.path, w.field]).sort(),
+    [
+      ['@root.brand.nope', 'body'],
+      ['brand.phone', 'body'],
+      ['monitoring.nope', 'body'],
+      ['nope.field', 'body'],
+      ['recipient.nam', 'subject'],
+    ].sort()
+  );
+  // PDF kinds know the code sheet's codes (an email never does).
+  assert.deepStrictEqual(templates.unknownPaths('pdf', { body: '{{codes.passcode}} {{codes.pinsRequired}} {{#each codes.pins}}{{pin}}{{/each}}' }), []);
+  assert.deepStrictEqual(templates.unknownPaths('pdf', { title: '{{account.nubmer}}' }).map((w) => [w.path, w.field]), [['account.nubmer', 'title']]);
+  // A template that does not parse is the validator's business, not a warning.
+  assert.deepStrictEqual(templates.unknownPaths('email', { body: '{{#if}}' }), []);
+});
+
+t('R4-13: a save with an unknown placeholder still saves and answers the warning; previews carry it too', async () => {
+  const model = useStore([]);
+  const saved = await call('PUT', '/email_monitoring_started', { body: `${DEFAULTS.email_monitoring_started.body}\n<p>Thanks again for choosing us, {{nope.field}}.</p>` });
+  assert.strictEqual(saved.status, 200, JSON.stringify(saved.json));
+  assert.deepStrictEqual(saved.json.warnings, [{ path: 'nope.field', field: 'body' }]);
+  assert.ok(model.store.find((x) => x.key === 'email_monitoring_started').body.includes('{{nope.field}}'), 'stored anyway');
+  const clean = await call('PUT', '/email_monitoring_started', { body: DEFAULTS.email_monitoring_started.body });
+  assert.deepStrictEqual(clean.json.warnings, []);
+  restoreDeps();
+  const email = await call('POST', '/email_receipt/preview', { subject: 'Receipt {{payment.nubmer}}' });
+  assert.strictEqual(email.status, 200);
+  assert.deepStrictEqual(email.json.warnings, [{ path: 'payment.nubmer', field: 'subject' }]);
+  const text = await call('POST', '/code_sheet/preview', { body: '# {{account.number}} {{acount.number}}\n[[usercodes]]' });
+  assert.deepStrictEqual(text.json.warnings, [{ path: 'acount.number', field: 'body' }]);
+  const pdf = await call('POST', '/welcome_packet/preview?pdf=1', { title: 'Welcome {{homeowner.frist}}' });
+  assert.strictEqual(pdf.status, 200);
+  assert.strictEqual(pdf.headers.get('x-template-warnings'), encodeURIComponent('homeowner.frist'));
+  const plain = await call('POST', '/welcome_packet/preview?pdf=1', {});
+  assert.strictEqual(plain.headers.get('x-template-warnings'), null, 'no header without warnings');
+});
+
+t('E1: an agreement preview of a draft prints the terms version it will be sent with', () => {
+  const { previewTermsVersion } = require('../../routes/contractTemplates').helpers;
+  const published = { alarm: { termsVersion: '2026-11', agreementApproval: { publishedAt: new Date('2026-12-08T15:00:00Z'), termsVersion: '2026-12' } } };
+  const unpublished = { alarm: { termsVersion: '2026-11' } };
+  assert.strictEqual(previewTermsVersion({ status: 'draft', termsVersion: '2026-10' }, published), '2026-12', 'a draft goes out under the published agreement');
+  assert.strictEqual(previewTermsVersion({ status: 'draft' }, unpublished), '2026-11');
+  assert.strictEqual(previewTermsVersion({ status: 'draft', termsVersion: '2026-10' }, unpublished), '2026-10');
+  assert.strictEqual(previewTermsVersion({ status: 'sent', termsVersion: '2026-10' }, published), '2026-10', 'a sent agreement keeps the version it was sent with');
+  assert.strictEqual(previewTermsVersion({ status: 'active' }, published), '2026-11');
+});
+
+t('E3: an unknown signing place or negotiator is blank in the context; the agreement prints lines to fill in', async () => {
+  const direct = { ...templates.sampleContract(), signingMode: 'in_person', signingDetails: {} };
+  const ctx = templates.buildContext({ contract: direct, setting, now: NOW });
+  assert.strictEqual(ctx.signing.placeText, '');
+  assert.strictEqual(ctx.signing.negotiatedByText, '');
+  restoreDeps();
+  const r = await call('POST', '/agreement/preview', { signingMode: 'in_person' });
+  assert.strictEqual(r.status, 200);
+  assert.ok(!r.json.text.includes('Not recorded'), 'never "Not recorded"');
+  assert.match(r.json.text, /Place signed :: Anytown, Ontario/);
+  assert.match(r.json.text, /First contacted you about this service :: _{10,}/, 'a line to fill in, never an empty label');
+  assert.ok(!/ :: *\n/.test(r.json.text), 'no label without a value');
 });
 
 t('close the test server and restore the email seams', async () => {

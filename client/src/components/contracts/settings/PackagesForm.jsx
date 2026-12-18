@@ -319,17 +319,19 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
     if (form.packages.length > L.maxPackages) out.push(`You can have at most ${L.maxPackages} plans.`);
     const keys = new Set();
     for (const p of form.packages) {
-      if (!SLUG_RE.test(p.key)) out.push(`“${p.key || '(blank)'}” is not a valid key: 2–24 lowercase letters, digits or _, starting with a letter.`);
-      else if (p.key.startsWith(RESERVED_PREFIX)) out.push(`“${p.key}”: keys starting with ${RESERVED_PREFIX} are kept for custom plans. Choose another key.`);
+      // Plans are named by their name (R4-12); the key only when it has none.
+      const name = p.label.trim() || p.key || '(no name)';
+      if (!SLUG_RE.test(p.key)) out.push(`“${name}”: the key “${p.key || '(blank)'}” is not valid: 2–24 lowercase letters, digits or _, starting with a letter.`);
+      else if (p.key.startsWith(RESERVED_PREFIX)) out.push(`“${name}”: keys starting with ${RESERVED_PREFIX} are kept for custom plans. Choose another key.`);
       if (keys.has(p.key)) out.push(`The key “${p.key}” is used twice.`);
       keys.add(p.key);
-      if (!p.label.trim()) out.push(`Plan “${p.key}” needs a name.`);
-      if (p.label.trim().length > L.labelMax) out.push(`Plan “${p.key}”: the name is longer than ${L.labelMax} characters.`);
-      if (p.desc.trim().length > L.descMax) out.push(`Plan “${p.key}”: the description is longer than ${L.descMax} characters.`);
+      if (!p.label.trim()) out.push(`The plan with the key “${p.key}” needs a name.`);
+      if (p.label.trim().length > L.labelMax) out.push(`“${name}”: the name is longer than ${L.labelMax} characters.`);
+      if (p.desc.trim().length > L.descMax) out.push(`“${name}”: the description is longer than ${L.descMax} characters.`);
       const cents = dollarsToCents(p.price);
-      if (!Number.isFinite(cents) || cents < L.unitMin || cents > L.unitMax) out.push(`Plan “${p.key}”: the monthly price must be between ${fmtMoney(L.unitMin)} and ${fmtMoney(L.unitMax)}.`);
+      if (!Number.isFinite(cents) || cents < L.unitMin || cents > L.unitMax) out.push(`“${name}”: the monthly price must be between ${fmtMoney(L.unitMin)} and ${fmtMoney(L.unitMax)}.`);
       const feats = p.features.split('\n').map((x) => x.trim()).filter(Boolean);
-      if (feats.length > L.featuresMax) out.push(`Plan “${p.key}”: at most ${L.featuresMax} features.`);
+      if (feats.length > L.featuresMax) out.push(`“${name}”: at most ${L.featuresMax} features.`);
     }
     if (form.packages.length && !form.packages.some((p) => p.enabled)) out.push('Turn on at least one plan.');
     if (!form.packages.length) out.push('Add at least one plan.');
@@ -360,14 +362,24 @@ export default function PackagesForm({ alarm = {}, stripe = {}, onSaved, onDirty
       return { ...f, packages: list };
     });
 
+  // The name first (R4-12): the key is made from it unless one was typed, so
+  // a key problem is only reported as such when staff typed the key.
   function addPackage(e) {
     e.preventDefault();
-    const key = add.key || slugify(add.label);
-    if (!SLUG_RE.test(key)) return setMsg('Error: The key must be 2–24 lowercase letters, digits or _ and start with a letter (for example premium).');
+    if (!add.label.trim()) return setMsg('Error: Enter a plan name.');
+    const derived = slugify(add.label);
+    const typedKey = Boolean(add.key) && add.key !== derived;
+    const key = add.key || derived;
+    if (!SLUG_RE.test(key)) {
+      return setMsg(
+        typedKey
+          ? 'Error: The key must be 2–24 lowercase letters, digits or _ and start with a letter (for example premium).'
+          : 'Error: Use letters or digits in the plan name, or type a key (for example premium).'
+      );
+    }
     if (key.startsWith(RESERVED_PREFIX)) return setMsg(`Error: Keys starting with ${RESERVED_PREFIX} are kept for custom plans. Choose another key.`);
     if (form.packages.length >= L.maxPackages) return setMsg(`Error: You can have at most ${L.maxPackages} plans.`);
     if (form.packages.some((p) => p.key === key)) return setMsg(`Error: A plan with the key “${key}” already exists.`);
-    if (!add.label.trim()) return setMsg('Error: Give the plan a name.');
     setMsg('');
     setForm((f) => ({
       ...f,

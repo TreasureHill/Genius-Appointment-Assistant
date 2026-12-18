@@ -5,7 +5,7 @@ import { savePdf } from './portalApi.js';
 import { errField, errText, usePortalAuth, usePortalTitle, welcomePacketFollowsPayment } from './portalAuth.jsx';
 import { useContract } from './PortalData.jsx';
 import { dateShort, fileSize, isoOf, sentence } from './format.js';
-import { Card, Dialog, EmptyState, Field, LiveMessage, Notice, PageHeader, PasswordInput, Pill, Spinner, describedBy } from './ui.jsx';
+import { Card, Dialog, EmptyState, Field, LiveMessage, Notice, PageHeader, PasswordInput, Pill, Spinner, describedBy, updateThenFocus } from './ui.jsx';
 import { ContractGate } from './parts.jsx';
 
 // /portal/documents (§5.1, §4.6, §8.5): the signed agreement, the DocuSign
@@ -270,11 +270,13 @@ function CodeSheetDialog({ c, onClose, onDone }) {
       return;
     } catch (err) {
       const field = err.message === 'wrong_password' || errField(err) === 'password' ? 'password' : '';
-      setError({ field, text: errText(err, 'The code sheet could not be made. Please try again.') });
-      setPassword('');
-      if (field && pwRef.current) pwRef.current.focus();
+      // The password is asked again, so focus goes back to it.
+      updateThenFocus(() => {
+        setError({ field, text: errText(err, 'The code sheet could not be made. Please try again.') });
+        setPassword('');
+        setBusy(false);
+      }, pwRef);
     }
-    setBusy(false);
   }
 
   const pwError = error.field === 'password' ? error.text : '';

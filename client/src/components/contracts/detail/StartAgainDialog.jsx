@@ -3,14 +3,17 @@ import { api } from '../../../api';
 import { CONTRACT_STATUS_META } from '../bits.jsx';
 import { sentence } from '../fmt.js';
 import { staffErr } from './errors.js';
-import { Choice, Dialog, FieldError, Notice } from './parts.jsx';
+import { Choice, Dialog, FieldError, Notice, useCompanyName } from './parts.jsx';
+import { withdrawNotice } from '../withdrawn.js';
 
 // Start again (docs/clients-portal-design.md §3.6): a new draft for the same
 // household or a new one, keeping the account number and, for the same
 // people only, the emergency contacts and codes. Two ways in:
 //   mode 'regenerate' — declined / withdrawn / cancelled: POST /:id/regenerate
 //   mode 'withdraw'   — out for signature: POST /:id/cancel {restart} voids
-//                       the envelope ("Replaced by a new agreement") first
+//                       the envelope ("Replaced by a new agreement") first;
+//                       how the clients hear of it depends on the delivery
+//                       (withdrawn.js)
 // Then the page opens the new draft.
 //
 // Props: d, mode, onClose(), onDone(newContractId, response)
@@ -32,6 +35,7 @@ export default function StartAgainDialog({ d, mode = 'regenerate', onClose, onDo
   const [error, setError] = useState('');
   const [tried, setTried] = useState(false);
   const withdraw = mode === 'withdraw';
+  const company = useCompanyName();
   const statusWord = ((CONTRACT_STATUS_META[c.status] || {}).label || c.status).toLowerCase();
   const reasonProblem = withdraw && !reason.trim() ? 'Enter the reason. Staff only, never sent to the client.' : '';
 
@@ -133,7 +137,7 @@ export default function StartAgainDialog({ d, mode = 'regenerate', onClose, onDo
           <div className="cd-summary-title">What happens to {c.number}</div>
           <ul>
             {withdraw ? (
-              <li>It is withdrawn now. DocuSign tells the clients it was replaced by a new agreement.</li>
+              <li>It is withdrawn now. {withdrawNotice(c, company, { restart: true, emailReady: !(d.config && d.config.monitoringEmail === false) })}</li>
             ) : (
               <li>It stays {statusWord} and is marked as replaced. Its documents and history stay.</li>
             )}

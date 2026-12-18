@@ -9,6 +9,12 @@
 //
 // tone: 'err' | 'warn' | 'action' | 'wait' | 'none'. The words always say
 // what to do; the tone only adds an icon and colour.
+//
+// From day 21 after signing, a signed agreement with no monitoring start
+// date asks for it (lateStart.js, the 30-day start rule): the contract page
+// banner says why.
+
+import { startDateDue } from '../lateStart.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // A signed client who has not set up payment after this many days gets the
@@ -33,6 +39,8 @@ function signedFollowUp(r, now) {
   if (r.status === 'past_due' || r.status === 'unpaid') return step('Follow up on the missed payment', 'err');
   if (r.copyMissing) return step('Signed copy not delivered: send it again', 'warn');
   if (r.openRequests > 0) return step(`Answer ${plural(r.openRequests, 'client message', 'client messages')}`, 'warn');
+  const startDue = startDateDue(r, now);
+  if (startDue) return step('Record when monitoring started (30-day start rule)', startDue.late ? 'err' : 'warn');
   if (r.status === 'awaiting_payment') {
     const signed = r.signedAt ? new Date(r.signedAt).getTime() : NaN;
     const stale = Number.isFinite(signed) && now.getTime() - signed > STALE_PAYMENT_DAYS * DAY_MS;

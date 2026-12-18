@@ -53,6 +53,39 @@ const NOT_CONFIGURED = Object.freeze({
   appointments: 'SMTP is not configured: Genius Appointments emails are sent through SMTP only (SMTP_HOST, SMTP_FROM)',
   monitoring: 'Resend is not configured: Alarm Monitoring emails are sent through Resend only (RESEND_API_KEY, RESEND_FROM)',
 });
+// The same fact for staff screens and API answers: no .env names (those stay
+// in the Settings email card and the server log).
+const NOT_SET_UP = Object.freeze({
+  monitoring: 'Email sending is not set up yet. An administrator can set it up in Alarm Monitoring settings, under Email (Resend)',
+});
+
+// One stable reason code for an Alarm Monitoring email that did not go out,
+// read from a send result ({ ok, skipped, error } of
+// contracts/emails.sendContractEmail or billing.sendCancelEmail). Staff
+// screens turn it into a sentence (client emailProblemText); '' when the
+// email went out (or nothing was tried).
+//   resend_not_configured  Resend is not set up
+//   no_recipient           nobody on the agreement has an email address
+//   disabled               this email is turned off in Settings
+//   in_progress / already_sent  (cancellation email) another send holds it
+//   template_error         the template could not be built
+//   not_available          this kind of email does not exist (yet)
+//   provider_error         the email service refused or failed
+const PASSED_REASONS = new Set(['resend_not_configured', 'no_recipient', 'disabled', 'in_progress', 'already_sent']);
+function emailFailureReason(result) {
+  if (!result || result.ok) return '';
+  // Per-recipient results (pay links, setup reminders) carry the skip code
+  // in `error`.
+  for (const code of [result.skipped, result.error]) {
+    const s = String(code || '');
+    if (PASSED_REASONS.has(s)) return s;
+    if (s === 'no_attachment' || s === 'not_implemented') return 'not_available';
+  }
+  const error = String(result.error || '');
+  if (/^unknown_email_kind:/.test(error)) return 'not_available';
+  if (/^(template_invalid|build_failed)\b/.test(error)) return 'template_error';
+  return 'provider_error';
+}
 
 let transporter = null;
 
@@ -289,6 +322,8 @@ module.exports = {
   MODULES,
   PROVIDER_FOR,
   NOT_CONFIGURED,
+  NOT_SET_UP,
+  emailFailureReason,
   getTransporter,
   verifySmtp,
   sendEmail,

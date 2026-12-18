@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Icon from '../icons.jsx';
-import { Spinner, describedBy } from '../ui.jsx';
+import { Spinner, describedBy, updateThenFocus } from '../ui.jsx';
 import { LIMITS, validateContacts } from '../../lib/setupRules.js';
-import { ConsentCheck, FieldError, SetupIcon, readSaveError } from './parts.jsx';
+import { CHECK_FIELDS, ConsentCheck, FieldError, SetupIcon, readSaveError } from './parts.jsx';
 
 // The emergency contacts form (§4.1, §4.2): up to 8 people in call order,
 // each with a name, relationship, phone, email and whether they have a key;
@@ -72,6 +72,10 @@ export default function ContactsEditor({ initial, onSave, onCancel, saveLabel = 
   };
   const consentError = serverErrors.consent || (showAll && !consent ? 'Confirm that your contacts agreed to be called' : '');
   const listError = serverErrors.contacts || (showAll ? clientErrors.contacts || '' : '');
+  // "Check the highlighted fields" only while a field still shows a problem;
+  // any other message stays until the next save.
+  const fieldsInError = Object.values(serverErrors).some(Boolean) || (showAll && (Object.keys(clientErrors).length > 0 || !consent));
+  const shownFormError = formError === CHECK_FIELDS && !fieldsInError ? '' : formError;
 
   function update(key, field, value) {
     setRows((rs) => rs.map((r) => (r.key === key ? { ...r, [field]: value } : r)));
@@ -132,23 +136,18 @@ export default function ContactsEditor({ initial, onSave, onCancel, saveLabel = 
     setLive(`${row.name.trim() || 'Contact'} is now number ${to + 1} of ${rows.length}.`);
   }
 
-  function focusFirstProblem(fieldErrs) {
+  // The first field with a problem, else the consent box, else the form message.
+  function firstProblem(fieldErrs) {
     for (const r of rows) {
       for (const f of FIELDS) {
         if (fieldErrs[`${r.key}.${f}`]) {
           const el = document.getElementById(`${idPrefix}-${r.key}-${f}`);
-          if (el) {
-            el.focus();
-            return;
-          }
+          if (el) return el;
         }
       }
     }
-    if (fieldErrs.consent && consentRef.current) {
-      consentRef.current.focus();
-      return;
-    }
-    if (formErrorRef.current) formErrorRef.current.focus();
+    if (fieldErrs.consent && consentRef.current) return consentRef.current;
+    return formErrorRef.current;
   }
 
   async function save(e) {
@@ -158,8 +157,7 @@ export default function ContactsEditor({ initial, onSave, onCancel, saveLabel = 
     const errs = { ...clientErrors };
     if (!consent) errs.consent = 'Confirm that your contacts agreed to be called';
     if (Object.keys(errs).length) {
-      setFormError(Object.keys(errs).length === 1 && errs.consent ? '' : 'Check the highlighted fields.');
-      focusFirstProblem(errs);
+      updateThenFocus(() => setFormError(Object.keys(errs).length === 1 && errs.consent ? '' : CHECK_FIELDS), () => firstProblem(errs));
       return;
     }
     setBusy(true);
@@ -178,10 +176,13 @@ export default function ContactsEditor({ initial, onSave, onCancel, saveLabel = 
         if (m && rows[Number(m[1])]) mapped[`${rows[Number(m[1])].key}.${m[2]}`] = msg;
         else mapped[path] = msg;
       }
-      setServerErrors(mapped);
-      setFormError(r.form);
-      setBusy(false);
-      focusFirstProblem(mapped);
+      // Fields are enabled again before focus moves (they were disabled
+      // while saving).
+      updateThenFocus(() => {
+        setServerErrors(mapped);
+        setFormError(r.form);
+        setBusy(false);
+      }, () => firstProblem(mapped));
     }
   }
 
@@ -343,10 +344,10 @@ export default function ContactsEditor({ initial, onSave, onCancel, saveLabel = 
 
       <ConsentCheck id={`${idPrefix}-consent`} checked={consent} onChange={(v) => { setConsent(v); if (serverErrors.consent) setServerErrors((e) => ({ ...e, consent: '' })); }} error={consentError} disabled={busy} inputRef={consentRef} />
 
-      {formError && (
+      {shownFormError && (
         <p className="pt-inline-error" role="alert" tabIndex={-1} ref={formErrorRef}>
           <Icon name="alert" size={16} />
-          <span>{formError}</span>
+          <span>{shownFormError}</span>
         </p>
       )}
 

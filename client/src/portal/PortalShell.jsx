@@ -255,11 +255,16 @@ export default function PortalShell({ children }) {
         </Link>
         <div className="pt-header-spacer" />
         {multi && <AgreementSwitcher variant="header" />}
-        <Link to={link('/portal/profile')} className="pt-user-chip" aria-label={`Profile: ${name}`}>
-          <span className="pt-avatar" aria-hidden="true">
-            {initials(me && me.name, me && me.email)}
+        {/* Named by what it shows (the initials, then the name, which phones
+            keep for screen readers only) and where it goes: no aria-label
+            that could differ from the visible text (WCAG 2.5.3). */}
+        <Link to={link('/portal/profile')} className="pt-user-chip">
+          <span className="pt-avatar">{initials(me && me.name, me && me.email)}</span>
+          <span className="pt-user-name">
+            <span className="pt-sr-only"> </span>
+            {name}
           </span>
-          <span className="pt-user-name">{name}</span>
+          <span className="pt-sr-only">(your profile)</span>
         </Link>
         <SignOutButton />
       </header>

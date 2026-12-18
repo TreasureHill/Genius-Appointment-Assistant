@@ -623,6 +623,50 @@ t('POST remind: sends now (ignoring the Settings switch), records the time; refu
     assert.strictEqual((await call('POST', `/${ID}/setup/remind`)).status, 409);
   });
 });
+t('POST remind: when nobody got it, a reason code the page words (R4-05); never a .env name', async () => {
+  const cases = [
+    [() => ({ ok: false, skipped: 'resend_not_configured' }), 'resend_not_configured'],
+    [() => ({ ok: false, error: 'Resend answered 500' }), 'provider_error'],
+    [() => ({ ok: false, skipped: 'disabled' }), 'disabled'],
+    [() => ({ ok: true }), ''],
+  ];
+  for (const [emailResult, reason] of cases) {
+    await inWorld({ c: contract({ setup: { status: 'in_progress' } }) }, async (w) => {
+      w.emailResult = emailResult;
+      const r = await call('POST', `/${ID}/setup/remind`);
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.json.reason, reason, String(reason));
+      assert.ok(!/RESEND_|API_KEY|\.env/.test(JSON.stringify(r.json)), JSON.stringify(r.json));
+    });
+  }
+  // No portal account with an email address: nobody to remind.
+  await inWorld({ c: contract({ setup: { status: 'in_progress' } }), users: [{ _id: 'u3', email: '', name: 'Pat Example' }] }, async () => {
+    const r = await call('POST', `/${ID}/setup/remind`);
+    assert.deepStrictEqual([r.status, r.json.ok, r.json.sent, r.json.reason], [200, false, 0, 'no_recipient']);
+  });
+});
+t('GET /:id/setup: codes Start again copied say when they were copied and when the client set them (R4-14); a new version drops that', async () => {
+  const made = D('2026-11-20T15:00:00Z');
+  const setOn = D('2026-08-02T15:00:00Z');
+  const copied = () =>
+    contract({ regeneratedFrom: '64b0000000000000000000aa', createdAt: made, alarm: { codesVersion: 1, codesGeneratedAt: D('2026-08-01T15:00:00Z') }, setup: { status: 'needs_confirmation', codesUpdatedAt: setOn } });
+  await inWorld({ c: copied() }, async () => {
+    const r = await call('GET', `/${ID}/setup`);
+    assert.strictEqual(r.status, 200);
+    assert.deepStrictEqual([r.json.codes.copiedAt, r.json.codes.setAt], [made.toISOString(), setOn.toISOString()]);
+  });
+  const c = copied();
+  assert.deepStrictEqual(X.codesCopy(c), { copiedAt: made, setAt: setOn });
+  c.alarm.setup.codesUpdatedAt = null;
+  assert.deepStrictEqual(X.codesCopy(c), { copiedAt: made, setAt: D('2026-08-01T15:00:00Z') }, 'set on the old agreement: its draw date');
+  assert.strictEqual(X.codesCopy({ ...c, alarm: { ...c.alarm, codesVersion: 2 } }), null, 'saved since');
+  assert.strictEqual(X.codesCopy({ ...c, alarm: { ...c.alarm, codesGeneratedAt: D('2026-11-21T15:00:00Z') } }), null, 'drawn on this agreement');
+  assert.strictEqual(X.codesCopy({ ...c, regeneratedFrom: null }), null, 'not a restart');
+  await inWorld({ c: contract({ alarm: { codesVersion: 1 } }) }, async () => {
+    const r = await call('GET', `/${ID}/setup`);
+    assert.ok(!('copiedAt' in r.json.codes));
+  });
+});
 t('GET code-sheet.pdf: rendered on demand (never stored), logged with ?verbal=0; refused once purged', async () => {
   await inWorld({ c: contract({ alarm: { codesVersion: 1 } }) }, async (w) => {
     const r = await call('GET', `/${ID}/setup/code-sheet.pdf?verbal=0`);
@@ -704,6 +748,7 @@ t('R2-04: staff code sheets and reveals share 30 an hour per user (then 429, not
     const over = await call('GET', `/${ID}/setup/code-sheet.pdf`);
     assert.deepStrictEqual([over.status, over.json.error], [429, 'rate_limited']);
     assert.ok(over.json.retryAfter > 0 && over.json.retryAfter <= 3600, String(over.json.retryAfter));
+    assert.strictEqual(over.headers.get('retry-after'), String(Math.ceil(over.json.retryAfter)), 'A7: the Retry-After header in seconds');
     assert.ok(!/!/.test(over.json.message));
     assert.strictEqual(w.sheets.length, X.STAFF_REVEAL_MAX, 'nothing rendered past the budget');
     // An hour later the budget is back; one agreement never alerts.
@@ -807,6 +852,8 @@ t('R2-03 / R2-04 / R2-06 on the contract routes: the page shows contacts masked 
       for (let i = 1; i < X.STAFF_REVEAL_MAX; i += 1) assert.strictEqual((await post()).status, 200);
       r = await post();
       assert.strictEqual(r.status, 429);
+      const wait = (await r.json()).retryAfter;
+      assert.ok(wait > 0 && r.headers.get('retry-after') === String(Math.ceil(wait)), `A7: Retry-After ${r.headers.get('retry-after')} for ${wait}`);
       assert.strictEqual(revealed.length, X.STAFF_REVEAL_MAX, 'nothing decrypted past the budget');
     } finally {
       Object.assign(d, saved);

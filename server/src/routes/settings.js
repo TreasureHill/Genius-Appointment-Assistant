@@ -807,6 +807,26 @@ const LEGAL_BRAND_FIELDS = Object.freeze({
 });
 const LEGAL_LABELS = Object.freeze({ ...LEGAL_BRAND_FIELDS, privacyContact: 'Privacy contact', legalDetailsConfirmed: 'These details are correct' });
 
+// The monitoring centre's listing (R6-08): optional, one line, printed by the
+// agreement only when set ("The monitoring centre is …"). branding.js does
+// not carry it, so it is read, checked and shown here.
+const CERTIFICATION_FIELD = 'monitoringCentreCertification';
+const CERTIFICATION_MAX = 200;
+const { cleanCertification } = require('../services/contracts/templateDefaults');
+const certificationOf = (s) => cleanCertification(((plain(s && s.alarm) || {}).brand || {})[CERTIFICATION_FIELD]);
+
+// PATCH body → { value } (cleaned), { problem }, or {} when not sent.
+function certificationInput(body) {
+  if (!body || typeof body !== 'object' || !Object.prototype.hasOwnProperty.call(body, CERTIFICATION_FIELD)) return {};
+  const v = body[CERTIFICATION_FIELD];
+  if (v == null) return { value: '' };
+  if (typeof v !== 'string') return { problem: { field: CERTIFICATION_FIELD, message: `${CERTIFICATION_FIELD} must be text` } };
+  if (v.replace(/[\r\n\t]+/g, ' ').trim().length > CERTIFICATION_MAX) {
+    return { problem: { field: CERTIFICATION_FIELD, message: `${CERTIFICATION_FIELD} must be at most ${CERTIFICATION_MAX} characters` } };
+  }
+  return { value: cleanCertification(v) };
+}
+
 /**
  * The legal details the new agreement needs (pure; exported for tests).
  * `missing` lists the blank fields (brand values as printed and
@@ -971,8 +991,8 @@ function alarmView(s, { logoVersion = '' } = {}) {
     // Read-only preview: the number the next contract will get.
     nextAccountNumber: accountNumberPreview(prefix, seq + 1, digits),
     install: { ...INSTALL_DEFAULTS, ...(plain(a.install) || {}) },
-    brand,
-    brandDefaults: branding.DEFAULT_BRAND,
+    brand: { ...brand, [CERTIFICATION_FIELD]: certificationOf(s) },
+    brandDefaults: { ...branding.DEFAULT_BRAND, [CERTIFICATION_FIELD]: '' },
     logoUrl: branding.logoUrl({ version: logoVersion }),
     logoCustom: Boolean(brand.logoAsset),
     packages: packageRows(),
@@ -1287,7 +1307,10 @@ router.post('/alarm/agreement/publish', handle(async (req, res) => {
 
 router.patch('/alarm/brand', handle(async (req, res) => {
   const { brand, problems } = branding.validateBrandInput(req.body || {});
+  const cert = certificationInput(req.body);
+  if (cert.problem) problems.push(cert.problem);
   if (problems.length) return validationResponse(res, problems);
+  if (cert.value !== undefined) brand[CERTIFICATION_FIELD] = cert.value;
   if (!Object.keys(brand).length) return validationResponse(res, [{ field: 'brand', message: 'No brand fields to update.' }]);
   // A new phone without explicit digits: store the dialable digits too, so
   // tel: links and the PDFs never fall back to the default number.
@@ -1296,10 +1319,10 @@ router.patch('/alarm/brand', handle(async (req, res) => {
   s.alarm = s.alarm || {};
   s.alarm.brand = s.alarm.brand || {};
   // A legal detail the agreement prints changed: confirm them again (§8.1).
-  const printedBefore = branding.brandFor(s);
+  const printedBefore = { ...branding.brandFor(s), [CERTIFICATION_FIELD]: certificationOf(s) };
   for (const [k, v] of Object.entries(brand)) s.alarm.brand[k] = v;
-  const printedAfter = branding.brandFor(s);
-  if (Object.keys(LEGAL_BRAND_FIELDS).some((k) => printedBefore[k] !== printedAfter[k])) clearLegalConfirmation(s);
+  const printedAfter = { ...branding.brandFor(s), [CERTIFICATION_FIELD]: certificationOf(s) };
+  if ([...Object.keys(LEGAL_BRAND_FIELDS), CERTIFICATION_FIELD].some((k) => printedBefore[k] !== printedAfter[k])) clearLegalConfirmation(s);
   await s.save();
   console.log(`[settings] brand changed by ${who(req) || 'admin'}: ${Object.keys(brand).join(', ')}`);
   res.json(await alarmViewWithLogo(s));

@@ -3,7 +3,7 @@ import Icon from '../icons.jsx';
 import { papi, savePdf } from '../portalApi.js';
 import { errText, useBrand, usePortalTitle } from '../portalAuth.jsx';
 import { fileSize, sentence, telHref } from '../format.js';
-import { Card, Dialog, LiveMessage, LoadingCard, Notice, Spinner } from '../ui.jsx';
+import { Card, Dialog, LiveMessage, LoadingCard, Notice, Spinner, updateThenFocus } from '../ui.jsx';
 import { forgetSignToken } from './signToken.js';
 import { CallLine, SignProblem } from './SignParts.jsx';
 import SignOutcome from './SignOutcome.jsx';
@@ -76,9 +76,11 @@ function CorrectionDialog({ token, company, onClose, onSent }) {
       onSent();
     } catch (err) {
       const field = codeOf(err) === 'validation_failed' ? 'message' : '';
-      setError({ field, text: errText(err, 'Your message was not sent. Please try again.') });
-      setBusy(false);
-      if (field && boxRef.current) boxRef.current.focus();
+      // The box is enabled again before focus goes back to it (the text is kept).
+      updateThenFocus(() => {
+        setError({ field, text: errText(err, 'Your message was not sent. Please try again.') });
+        setBusy(false);
+      }, boxRef);
     }
   }
 

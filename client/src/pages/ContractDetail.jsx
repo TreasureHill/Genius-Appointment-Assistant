@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
+import { canAccess } from '../access.js';
 import { useAuth } from '../auth.jsx';
 import { useTimezone } from '../timezone.jsx';
 import MonitoringNav from '../components/contracts/MonitoringNav.jsx';
@@ -16,7 +17,9 @@ import BillingTab from '../components/contracts/detail/BillingTab.jsx';
 import SetupPanel from '../components/contracts/detail/SetupPanel.jsx';
 import DocumentsTab from '../components/contracts/detail/DocumentsTab.jsx';
 import ActivityTab from '../components/contracts/detail/ActivityTab.jsx';
-import CancelDialog from '../components/contracts/detail/CancelDialog.jsx';
+import CancelDialog, { emailState } from '../components/contracts/detail/CancelDialog.jsx';
+import { emailProblemText } from '../components/contracts/emailProblem.js';
+import { withdrawNotice, withdrawnText } from '../components/contracts/withdrawn.js';
 import StartAgainDialog from '../components/contracts/detail/StartAgainDialog.jsx';
 import { FormDialog, Notice, TabBar, fieldErrors, pdfOpener, useCompanyName } from '../components/contracts/detail/parts.jsx';
 import { openCancelRequest, primaryAction } from '../components/contracts/detail/nextAction.js';
@@ -62,15 +65,23 @@ function dayInputIn(d, tz) {
 
 // The setup facts that change what the setup tab shows: when one moves, the
 // setup view is read again (the read is audited, so not on every re-read).
+// The page never gets the notes themselves (R2-03): notesMark changes with
+// them. A call list saved in the alarm card moves contactsUpdatedAt (R4-03).
 function setupVersion(c) {
   const alarm = (c && c.alarm) || {};
   const s = alarm.setup || {};
-  return JSON.stringify([s.status, s.contactsUpdatedAt, s.codesUpdatedAt, s.pendingSync, s.purgedAt, alarm.codesVersion, s.submittedAt, s.syncedAt, s.notes]);
+  return JSON.stringify([s.status, s.contactsUpdatedAt, s.codesUpdatedAt, s.pendingSync, s.purgedAt, alarm.codesVersion, s.submittedAt, s.syncedAt, s.hasNotes, s.notesMark]);
+}
+
+// "jane@example.com gets" / "jane@example.com and sam@example.com each get" (R4-14).
+function emailsGet(emails, fallback) {
+  if (!emails.length) return fallback;
+  return emails.length === 1 ? `${emails[0]} gets` : `${emails.join(' and ')} each get`;
 }
 
 // The More menu: agreement-level actions only (billing, setup and document
 // actions live in their tabs). The primary action is never repeated here.
-function menuItems(d, primaryKey, onAction) {
+function menuItems(d, primaryKey, onAction, { isAdmin = false } = {}) {
   const c = d.contract;
   const a = d.actions || {};
   const st = c.status;
@@ -89,9 +100,17 @@ function menuItems(d, primaryKey, onAction) {
   if (st === 'sent') {
     if (a.signing_view) add('sign_now', 'Continue signing on this device', 'pen');
     if (a.resend) add('resend', 'Resend the signing email', 'mail', { hint: 'To the person whose turn it is' });
+    // A2: admins hand the company's signature to another staff user.
+    if (a.change_countersigner && isAdmin && (d.config || {}).docusign !== false) {
+      add('change_countersigner', 'Change who countersigns…', 'users', { hint: `Now: ${(c.companySigner && c.companySigner.name) || 'the representative named at sending'}` });
+    }
   }
   if (signedLike || st === 'canceled') {
-    if (a.monitoring_live) add('monitoring_live', 'Mark monitoring live…', 'pulse');
+    if (a.monitoring_live) {
+      if (st === 'canceled') add('monitoring_live', 'Record when monitoring started…', 'pulse', { hint: 'The real start date, for the late-start rule' });
+      else add('monitoring_live', 'Mark monitoring live…', 'pulse');
+    }
+    if (a.cancel_email) add('cancel_email', 'Send the cancellation email again', 'mail');
     if (a.copy_received) add('copy_given', 'Copy given to the client…', 'file', { hint: 'Record the day they got the signed copy' });
     if (st === 'awaiting_payment' && a.payment_link && (d.modules || {}).paylink !== false) add('send_pay_link', 'Send the pay link…', 'send');
     if (a.resend_invite) add('resend_invite', 'Resend the welcome email', 'mail', { hint: 'Portal sign-in and the signed copy' });
@@ -121,7 +140,8 @@ export default function ContractDetail() {
   const location = useLocation();
   const [params, setParams] = useSearchParams();
   const { timezone: tz } = useTimezone();
-  const { user } = useAuth();
+  const { user, can, isAdmin } = useAuth();
+  const canManage = can('monitoring', 'manager');
   const company = useCompanyName();
 
   const [d, setD] = useState(null);
@@ -369,6 +389,33 @@ export default function ContractDetail() {
       const delivery = (r && r.contract && r.contract.envelope && r.contract.envelope.delivery) || '';
       return delivery === 'app' ? 'The signing email went out again to the person whose turn it is' : 'DocuSign emailed the person whose turn it is again';
     });
+  // A1: the cancellation email again (forced), worded as the Cancel dialog's result.
+  const cancelEmail = () =>
+    act('cancel_email', () => post('cancel-email'), null).then((r) => {
+      if (!r || !r.email) return;
+      const m = emailState(r.email, { canManage }) || { tone: 'is-warn', text: 'The confirmation email was not sent.' };
+      say(m.tone === 'is-ok' ? 'ok' : 'warn', m.text);
+    });
+  // A2: the users the server accepts (active, working in Alarm Monitoring,
+  // not the one who countersigns now), then the dialog.
+  async function changeCountersigner() {
+    setBusy('change_countersigner');
+    setFlash(null);
+    try {
+      const r = await api.get('/api/users');
+      const current = String((c.companySigner && c.companySigner.userId) || '');
+      const users = ((r && r.items) || []).filter((u) => u && u.active !== false && canAccess(u, 'monitoring') && String(u.id) !== current);
+      if (!users.length) {
+        say('warn', 'No other active user works in Alarm Monitoring. Add one under Users first');
+        return;
+      }
+      openDialog({ kind: 'countersigner', users });
+    } catch (e) {
+      say('err', staffErr(e));
+    } finally {
+      setBusy('');
+    }
+  }
   const resendInvite = () =>
     act('resend_invite', () => post('resend-invite'), (r) => {
       const n = r && r.invite ? Number(r.invite.sent) || 0 : 0;
@@ -484,6 +531,12 @@ export default function ContractDetail() {
       case 'resend_invite':
         resendInvite();
         break;
+      case 'cancel_email':
+        cancelEmail();
+        break;
+      case 'change_countersigner':
+        changeCountersigner();
+        break;
       case 'copy_pay_page':
         copyPayPage();
         break;
@@ -523,7 +576,7 @@ export default function ContractDetail() {
       case 'void':
         return {
           title: `Void ${c.number}?`,
-          intro: `The clients can no longer sign it. DocuSign tells them “${company || 'We'} withdrew this agreement”. The reason you type here stays internal.`,
+          intro: `The clients can no longer sign it. ${withdrawNotice(c, company, { emailReady: !(d.config && d.config.monitoringEmail === false) })} The reason you type here stays internal.`,
           fields: [
             {
               key: 'reason',
@@ -538,7 +591,15 @@ export default function ContractDetail() {
           confirmLabel: 'Void the agreement',
           busyLabel: 'Voiding…',
           danger: true,
-          run: (v) => runDialog(() => post('void', { reason: v.reason }), 'Agreement voided. Nobody can sign it now', ['reason']),
+          run: (v) =>
+            runDialog(
+              () => post('void', { reason: v.reason }),
+              (r) => {
+                const w = withdrawnText(r && r.withdrawn, { canManage });
+                return { tone: w.tone, text: `Agreement voided. Nobody can sign it now. ${w.text}`.trim() };
+              },
+              ['reason']
+            ),
         };
       case 'delete':
         return {
@@ -562,7 +623,7 @@ export default function ContractDetail() {
       case 'reminder':
         return {
           title: 'Send the payment reminder now?',
-          intro: `${emails.length ? `${emails.join(' and ')} get` : 'The clients get'} the reminder about the next charge now. The scheduled reminder still goes out as usual.`,
+          intro: `${emailsGet(emails, 'The clients get')} the reminder about the next charge now. The scheduled reminder still goes out as usual.`,
           fields: [],
           confirmLabel: 'Send the reminder',
           busyLabel: 'Sending…',
@@ -633,31 +694,45 @@ export default function ContractDetail() {
       }
       case 'monitoring_live': {
         const signedDay = c.signedAt ? dayInputIn(c.signedAt, tz) : '';
+        // A cancelled agreement still to finish (R1-07): the real start day,
+        // for the late-start rule of its cancellation; nobody is emailed.
+        const ended = c.status === 'canceled';
+        const endAt = ended ? (c.billing && (c.billing.endedAt || c.billing.canceledAt)) || (c.cancel && c.cancel.at) || (c.cancelRequest && c.cancelRequest.requestedAt) || null : null;
+        const maxDay = endAt && dayInputIn(endAt, tz) < todayInput() ? dayInputIn(endAt, tz) : todayInput();
+        // Start again for the same household (A5): the new agreement's service
+        // starts under it, so the old start date is only a hint.
+        const prev = c.regeneratedFrom ? (d.history || []).find((h) => String(h._id) === String(c.regeneratedFrom)) : null;
+        const prevHint = prev && prev.monitoringStartedAt ? ` The previous agreement ${prev.number} was live from ${dayText(prev.monitoringStartedAt, tz)}; enter the day this agreement’s monitoring started.` : '';
+        const range = signedDay ? `Between the signing day (${dayText(c.signedAt, tz)}) and ${ended && endAt ? `the end of the service (${dayText(endAt, tz)})` : 'today'}.` : 'Today or earlier.';
         return {
-          title: 'Mark monitoring live',
-          intro: 'Record the day the monitoring centre started watching this home. The clients get an email saying monitoring is live.',
+          title: ended ? 'Record when monitoring started' : 'Mark monitoring live',
+          intro: ended
+            ? 'Record the day the monitoring centre started watching this home. The cancellation checks it against the 30-day start rule. No email is sent: the service has ended.'
+            : 'Record the day the monitoring centre started watching this home. The clients get an email saying monitoring is live.',
           fields: [
             {
               key: 'startedOn',
-              label: 'Live since',
+              label: ended ? 'Monitoring started on' : 'Live since',
               type: 'date',
               required: true,
               requiredText: 'Choose the day monitoring started.',
-              initial: todayInput(),
-              max: todayInput(),
+              initial: ended ? '' : todayInput(),
+              max: maxDay,
               min: signedDay || undefined,
-              hint: signedDay ? `Between the signing day (${dayText(c.signedAt, tz)}) and today.` : 'Today or earlier.',
+              hint: `${range}${prevHint}`,
             },
           ],
-          confirmLabel: 'Mark live',
+          confirmLabel: ended ? 'Record the start' : 'Mark live',
           busyLabel: 'Saving…',
           run: (v) =>
             runDialog(
               () => post('monitoring-live', { startedOn: v.startedOn }),
-              (r) =>
-                r && r.email && r.email.ok
-                  ? 'Monitoring marked live. The clients were emailed'
-                  : { tone: 'warn', text: `Monitoring marked live. The email to the clients did not go out${r && r.email && r.email.error ? ` (${String(r.email.error).replace(/_/g, ' ')})` : ''}` },
+              (r) => {
+                if (ended) return 'Start date recorded. No email was sent: the service has ended';
+                if (r && r.email && r.email.ok) return 'Monitoring marked live. The clients were emailed';
+                const why = emailProblemText((r && r.email && (r.email.reason || r.email.skipped || r.email.error)) || '', { canManage, what: 'The email to the clients' });
+                return { tone: 'warn', text: `Monitoring marked live. ${why}` };
+              },
               ['startedOn']
             ),
         };
@@ -692,7 +767,7 @@ export default function ContractDetail() {
         const pl = c.payLink || {};
         return {
           title: 'Send the pay link?',
-          intro: `${emails.length ? `${emails.join(' and ')} each get` : 'Each client gets'} an email with a personal link to set up payment. The link opens the payment page without a password.${
+          intro: `${emailsGet(emails, 'Each client gets')} an email with a personal link to set up payment. The link opens the payment page without a password.${
             pl.lastSentAt ? ` Last sent ${dayText(pl.lastSentAt, tz)}.` : ''
           }`,
           fields: [],
@@ -703,9 +778,40 @@ export default function ContractDetail() {
               () => post('send-pay-link', {}),
               (r) => {
                 const n = r ? Number(r.sent) || 0 : 0;
-                if (n) return `Pay link emailed to ${plural(n, 'person', 'people')}`;
-                return { tone: 'warn', text: r && r.warning ? r.warning : 'The pay link email did not go out. Check the email settings, or copy the payment page link from Billing' };
+                const why = r && r.emailReason ? emailProblemText(r.emailReason, { canManage, what: n ? 'One of the emails' : 'The pay link email' }) : '';
+                if (n) return why ? { tone: 'warn', text: `Pay link emailed to ${plural(n, 'person', 'people')}. ${why}` } : `Pay link emailed to ${plural(n, 'person', 'people')}`;
+                return {
+                  tone: 'warn',
+                  text: `${why || emailProblemText('', { canManage, what: 'The pay link email' })} The link was created: copy the payment page link from Billing.`,
+                };
               }
+            ),
+        };
+      }
+      case 'countersigner': {
+        const cs = c.companySigner || {};
+        return {
+          title: 'Change who countersigns?',
+          intro: `${cs.name || 'The representative named at sending'} countersigns for ${company || 'the company'} now. The person you choose signs instead, from this page, once every client has signed. DocuSign is updated right away; the clients are not told.`,
+          fields: [
+            {
+              key: 'userId',
+              label: 'Countersigns for the company',
+              type: 'select',
+              required: true,
+              requiredText: 'Choose who countersigns.',
+              initial: dlg.users.length === 1 ? dlg.users[0].id : '',
+              options: [{ value: '', label: 'Choose a person' }, ...dlg.users.map((u) => ({ value: u.id, label: u.name ? `${u.name} (${u.username})` : u.username }))],
+            },
+            { key: 'title', label: 'Their title', type: 'text', maxLength: 120, placeholder: 'For example: Sales manager' },
+          ],
+          confirmLabel: 'Change it',
+          busyLabel: 'Saving…',
+          run: (v) =>
+            runDialog(
+              () => post('countersigner', { userId: v.userId, ...(v.title ? { title: v.title } : {}) }),
+              (r) => `${(r && r.contract && r.contract.companySigner && r.contract.companySigner.name) || 'The new representative'} countersigns this agreement now`,
+              ['userId', 'title']
             ),
         };
       }
@@ -738,7 +844,7 @@ export default function ContractDetail() {
         primary={primary}
         onPrimary={(key) => onAction(key)}
         busy={busy}
-        menuItems={menuItems(d, primaryKey, onAction)}
+        menuItems={menuItems(d, primaryKey, onAction, { isAdmin })}
         onRefreshed={(r) => {
           apply(r);
           setReloadErr('');
@@ -804,6 +910,7 @@ export default function ContractDetail() {
             tz={tz}
             version={setupVersion(c)}
             requests={requests}
+            contactsElsewhere={accountSections.includes('callList')}
             onChanged={() => {
               load().catch(() => {});
               loadRequests();
@@ -855,8 +962,12 @@ export default function ContractDetail() {
             if (newId) {
               const rs = (r && r.restart) || {};
               const warn = Array.isArray(rs.warnings) && rs.warnings.length ? ` ${rs.warnings.map(sentence).join(' ')}` : '';
+              // Withdrawn to start again (A3): how the old one's signers heard.
+              const w = r && r.withdrawn ? withdrawnText(r.withdrawn, { canManage }) : null;
+              const told = w && w.text ? ` ${c.number} was withdrawn. ${w.text}` : '';
+              const tone = warn || (w && w.tone === 'warn') ? 'warn' : 'ok';
               navigate(`/contracts/${newId}`, {
-                state: { flash: { tone: warn ? 'warn' : 'ok', text: `New draft ${rs.number || ''} is ready. Check it, then send it.${warn}`.replace('  ', ' ') } },
+                state: { flash: { tone, text: `New draft ${rs.number || ''} is ready. Check it, then send it.${told}${warn}`.replace('  ', ' ') } },
               });
             } else {
               apply(r);

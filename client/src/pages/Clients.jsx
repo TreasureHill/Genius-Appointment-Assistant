@@ -73,6 +73,13 @@ const INSTALL_META = {
   scheduled: { label: 'Install scheduled', badge: 'contacted' },
   installed: { label: 'Installed', badge: 'ok' },
 };
+// A custom client's own system is connected and tested, not installed
+// (R4-09): same statuses, the words of the contract page's "Connect & test".
+const CONNECT_META = {
+  pending: { label: 'Not connected', badge: 'pending' },
+  scheduled: { label: 'Test scheduled', badge: 'contacted' },
+  installed: { label: 'Connected', badge: 'ok' },
+};
 const INSTALL_OPTIONS = [
   ['', 'Installation: any'],
   ['pending', 'Not installed'],
@@ -544,10 +551,15 @@ export function ConfirmSendModal({ row, action, busy, error, tz, onConfirm, onCl
 // server) and shows the values for 60 s. When the countdown ends the values
 // are dropped from component state, not just masked (Show again = another
 // audited reveal). `row` needs _id, number, purchasers and (optionally)
-// alarm.accountNumber / alarm.usersCount / codesVersion.
+// alarm.accountNumber / alarm.usersCount / codesVersion / clientType.
+// The names are the portal's (R4-09): disarm phrase, duress word. A custom
+// client may have no keypad PINs (we do not program its panel): its masked
+// view has no PIN rows, and a reveal shows only the PINs stored.
 export function RevealCodesModal({ row, onClose }) {
   const [codes, setCodes] = useState(null);
   const [shown, setShown] = useState(false); // revealed at least once while open
+  // Which PINs the last reveal had (names and types, never the values).
+  const [shape, setShape] = useState(null);
   const [err, setErr] = useState('');
   const [loading, setLoading] = useState(false);
   const [left, setLeft] = useState(REVEAL_SECONDS);
@@ -565,7 +577,10 @@ export function RevealCodesModal({ row, onClose }) {
       const c = (r && r.codes) || r || null;
       const ok = Boolean(c && (c.passcode || c.pins || c.duressPhrase));
       setCodes(ok ? c : null);
-      if (ok) setShown(true);
+      if (ok) {
+        setShown(true);
+        setShape({ pins: (c.pins || []).map((p) => ({ name: p.name, type: p.type })), duressPin: Boolean(c.duressPin) });
+      }
       else setErr('The server returned no codes.');
       setLeft(REVEAL_SECONDS);
     } catch (e) {
@@ -589,18 +604,28 @@ export function RevealCodesModal({ row, onClose }) {
 
   const visible = Boolean(codes);
   const pins = (codes && codes.pins) || [];
+  const custom = row.clientType === 'custom';
+  // Rows while hidden: what the last reveal had. Before one, the row carries
+  // only a count of PIN holders, so the masked table shows the main user plus
+  // one line per additional user; a custom client shows none (it may have no
+  // PINs at all).
+  const masked = shape
+    ? shape.pins
+    : custom
+      ? []
+      : Array.from({ length: usersCount }, (_, i) => ({ name: i === 0 ? 'Main user' : `User ${i + 1}`, type: i === 0 ? 'main' : 'user' }));
+  const pinRows = visible ? pins : masked;
+  const duressRow = !custom || (visible ? Boolean(codes.duressPin) : Boolean(shape && shape.duressPin));
+  const pinTable = pinRows.length > 0 || duressRow;
   const allText = visible
     ? [
         `${account || row.number} — ${homeownerNames(row)}`,
-        `Passcode: ${codes.passcode || ''}`,
-        `Duress phrase: ${codes.duressPhrase || ''}`,
-        `Duress PIN: ${codes.duressPin || ''}`,
+        `Disarm phrase: ${codes.passcode || ''}`,
+        `Duress word: ${codes.duressPhrase || ''}`,
+        ...(duressRow ? [`Duress PIN: ${codes.duressPin || ''}`] : []),
         ...pins.map((p, i) => `${p.name || `User ${i + 1}`} (${p.type === 'main' ? 'main' : 'user'}): ${p.pin || ''}`),
       ].join('\n')
     : '';
-  // Rows before a reveal: the row carries only a count of PIN holders, so the
-  // masked table shows the main user plus one line per additional user.
-  const pinRows = visible ? pins : Array.from({ length: usersCount }, (_, i) => ({ name: i === 0 ? 'Main user' : `User ${i + 1}`, type: i === 0 ? 'main' : 'user' }));
   const show = (v) => (visible ? v || '—' : '••••');
   const cta = loading ? 'Decrypting…' : err ? 'Try again' : shown ? 'Show again' : 'Reveal codes';
 
@@ -623,27 +648,33 @@ export function RevealCodesModal({ row, onClose }) {
 
         <div className="ct-reveal-grid">
           <div className="ct-code-box">
-            <div className="ct-label">Passcode (verbal)</div>
+            <div className="ct-label">Disarm phrase</div>
             <div className="ct-code-row">
               <div className={`ct-code-value${visible ? '' : ' is-hidden'}`}>{show(codes && codes.passcode)}</div>
               {visible && <CopyButton text={codes.passcode} />}
             </div>
             <div className="muted" style={{ fontSize: 11.5 }}>
-              What the homeowner says to the monitoring centre to confirm an alarm is false.
+              Proves it is really the client, so the operator can cancel a false alarm.
             </div>
           </div>
           <div className="ct-code-box is-duress">
-            <div className="ct-label">Duress phrase</div>
+            <div className="ct-label">Duress word</div>
             <div className="ct-code-row">
               <div className={`ct-code-value${visible ? '' : ' is-hidden'}`}>{show(codes && codes.duressPhrase)}</div>
               {visible && <CopyButton text={codes.duressPhrase} />}
             </div>
             <div className="muted" style={{ fontSize: 11.5 }}>
-              Sounds like a cancel but silently requests police dispatch.
+              Said instead of the disarm phrase if someone is forcing the client. The operator sounds normal and sends help.
             </div>
           </div>
         </div>
 
+        {!pinTable && (
+          <div className="muted" style={{ fontSize: 12.5, margin: '10px 0' }}>
+            {visible || shape ? 'No keypad PINs: we monitor this system but do not program its keypad.' : 'Keypad PINs, if this client has any, show with the codes.'}
+          </div>
+        )}
+        {pinTable && (
         <table className="compact-table ct-pins">
           <thead>
             <tr>
@@ -666,16 +697,19 @@ export function RevealCodesModal({ row, onClose }) {
                 <td className="ct-num">{visible && <CopyButton text={p.pin} />}</td>
               </tr>
             ))}
-            <tr>
-              <td>Duress PIN</td>
-              <td>
-                <span className="badge err">Duress</span>
-              </td>
-              <td className="ct-num ct-pin">{show(codes && codes.duressPin)}</td>
-              <td className="ct-num">{visible && <CopyButton text={codes.duressPin} />}</td>
-            </tr>
+            {duressRow && (
+              <tr>
+                <td>Duress PIN</td>
+                <td>
+                  <span className="badge err">Duress</span>
+                </td>
+                <td className="ct-num ct-pin">{show(codes && codes.duressPin)}</td>
+                <td className="ct-num">{visible && <CopyButton text={codes.duressPin} />}</td>
+              </tr>
+            )}
           </tbody>
         </table>
+        )}
 
         {err && (
           <div className="error" role="alert">
@@ -719,9 +753,10 @@ export function RevealCodesModal({ row, onClose }) {
 // ---------------------------------------------------------------------------
 function rowFacts(r) {
   const a = r.alarm || {};
+  const installMeta = r.clientType === 'custom' ? CONNECT_META : INSTALL_META;
   return {
     a,
-    im: INSTALL_META[a.installationStatus] || INSTALL_META.pending,
+    im: installMeta[a.installationStatus] || installMeta.pending,
     address: r.clientType === 'custom' ? r.propertyLabel || (r.property && r.property.address) || '' : (r.property && r.property.address) || r.address || '',
     lotNumber: (r.lot && r.lot.lotNumber) || (r.property && r.property.lotNumber) || '',
     emails: homeowners(r).filter((p) => p.email),

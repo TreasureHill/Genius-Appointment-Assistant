@@ -4,7 +4,7 @@ import Icon from '../icons.jsx';
 import { useContract } from '../PortalData.jsx';
 import { usePortalAuth } from '../portalAuth.jsx';
 import { dateLong, dateShort } from '../format.js';
-import { Card, Dialog, LiveMessage, Notice, Pill, Spinner } from '../ui.jsx';
+import { Card, Dialog, LiveMessage, Notice, Pill, Spinner, updateThenFocus } from '../ui.jsx';
 import ContactsEditor from './ContactsEditor.jsx';
 import CodesEditor from './CodesEditor.jsx';
 import NotesEditor from './NotesEditor.jsx';
@@ -186,6 +186,7 @@ function ConfirmDialog({ view, onClose, onConfirm }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState({ consent: '', form: '' });
   const consentRef = useRef(null);
+  const confirmRef = useRef(null);
 
   async function submit() {
     if (needConsent && !consent) {
@@ -202,8 +203,11 @@ function ConfirmDialog({ view, onClose, onConfirm }) {
       const fieldMessages = Object.entries(r.fields)
         .filter(([k]) => k !== 'consent')
         .map(([, m]) => m);
-      setError({ consent: r.fields.consent || '', form: fieldMessages.length ? fieldMessages.join('. ') : r.form });
-      setBusy(false);
+      // The dialog is enabled again before focus moves (it was disabled meanwhile).
+      updateThenFocus(() => {
+        setError({ consent: r.fields.consent || '', form: fieldMessages.length ? fieldMessages.join('. ') : r.form });
+        setBusy(false);
+      }, r.fields.consent && consentRef.current ? consentRef : confirmRef);
     }
   }
 
@@ -220,7 +224,7 @@ function ConfirmDialog({ view, onClose, onConfirm }) {
           <button type="button" className="pt-btn pt-btn-secondary" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <button type="submit" className="pt-btn pt-btn-primary" disabled={busy}>
+          <button type="submit" className="pt-btn pt-btn-primary" disabled={busy} ref={confirmRef}>
             {busy ? <Spinner /> : <Icon name="check" size={18} />}
             <span>{busy ? 'Confirming…' : 'Confirm'}</span>
           </button>

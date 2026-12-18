@@ -3,13 +3,15 @@ import { GuardedLink } from '../../Access.jsx';
 import { dayText, plural, sentence, whenText } from '../fmt.js';
 import { Banner } from './parts.jsx';
 import { openCancelRequest, signingState } from './nextAction.js';
+import { startDateDue } from '../lateStart.js';
 
 // What needs attention on this agreement, above the tabs (§10): the signing
 // email that bounced, the countersignature, a customer's cancel request,
 // open portal requests, the signed copy that never reached the client, a
 // setup the monitoring centre does not have yet, an agreement that cannot be
-// sent until the new one is published, a signed agreement with no plan, and
-// a replaced agreement. Each banner has a title in words (never colour
+// sent until the new one is published, a signed agreement with no plan, a
+// cancellation email that did not go out, a monitoring start date still
+// missing from day 21 after signing, and a replaced agreement. Each banner has a title in words (never colour
 // alone) and at most two actions; an action that is already the page's
 // primary action is not repeated here.
 //
@@ -81,6 +83,37 @@ export default function ContractBanners({ d, tz, requests, primaryKey, busy, onA
         {req.effective === 'today'
           ? 'The subscription already stopped. Finish here to choose the refund and send the one confirmation email.'
           : 'Stripe already has the end date, so nothing more is charged. Finish here to confirm and send the confirmation email.'}
+      </Banner>
+    );
+  }
+
+  // The cancellation email did not go out (A1): the server's flag, so the
+  // page never guesses (no email held by a cancel still to finish).
+  if (a.cancel_email) {
+    const noEmail = d.config && d.config.monitoringEmail === false;
+    out.push(
+      <Banner key="cancel-email" tone="warn" icon="mail" title="The cancellation email did not go out" actions={btn('cancel_email', 'Send the cancellation email again')}>
+        {noEmail
+          ? 'The client has no written confirmation of the cancellation. Email sending is not set up yet: tell the client yourself, then send the email once it is set up.'
+          : 'The client has no written confirmation of the cancellation yet. Send the email again.'}
+      </Banner>
+    );
+  }
+
+  // No monitoring start date from day 21 after signing (A5, §3.3): without
+  // it the client's right to cancel for a late start cannot be ruled out.
+  const startDue = a.monitoring_live ? startDateDue(c) : null;
+  if (startDue) {
+    out.push(
+      <Banner
+        key="start-date"
+        tone={startDue.late ? 'err' : 'warn'}
+        icon="pulse"
+        title="No monitoring start date recorded"
+        actions={primaryKey !== 'monitoring_live' ? btn('monitoring_live', 'Mark monitoring live…', { secondary: false }) : null}
+      >
+        Signed on {dayText(c.signedAt, tz)}. If monitoring {startDue.late ? 'did not start' : 'does not start'} by {dayText(startDue.by, tz)}, the client may cancel
+        with a full refund. Record the day it started: without it, that right cannot be ruled out.
       </Banner>
     );
   }

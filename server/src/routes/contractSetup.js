@@ -129,6 +129,27 @@ function effectiveSetupStatus(c, setting) {
   return 'legacy';
 }
 
+/**
+ * Codes Start again carried over from the previous agreement and nobody has
+ * changed since (pure; R4-14): still the copied version 1, drawn no later
+ * than this agreement was made (a fresh draw on the draft is newer, and any
+ * save moves the version on). copiedAt = when this agreement was made (the
+ * copy happens with it); setAt = when they were set on the previous one.
+ * @param {object} c lean contract
+ * @returns {null|{copiedAt: Date, setAt: Date|null}}
+ */
+function codesCopy(c) {
+  const a = alarmOf(c);
+  const day = (v) => {
+    const d = v ? new Date(v) : null;
+    return d && !Number.isNaN(d.getTime()) ? d : null;
+  };
+  const drawn = day(a.codesGeneratedAt);
+  const made = day(c && c.createdAt);
+  if (!c || !c.regeneratedFrom || Number(a.codesVersion) !== 1 || !drawn || !made || drawn.getTime() > made.getTime()) return null;
+  return { copiedAt: made, setAt: day(setupOf(c).codesUpdatedAt) || drawn };
+}
+
 /** Can contacts, codes and notes be changed? (pure) Current, signed, running, not purged. */
 function isSetupOpen(c) {
   return Boolean(c) && c.isCurrent !== false && SIGNED_LIVE.includes(c.status) && !setupOf(c).purgedAt;
@@ -304,6 +325,8 @@ async function setupView(c, { setting = null, audience = 'homeowner', revealedUn
     },
   };
   if (audience === 'staff') {
+    const copy = flags.set ? codesCopy(c) : null;
+    if (copy) view.codes = { ...view.codes, copiedAt: copy.copiedAt, setAt: copy.setAt };
     Object.assign(view, {
       submittedBy: S(setup.submittedBy),
       syncedBy: S(setup.syncedBy),
@@ -672,6 +695,9 @@ const handle = (fn) => async (req, res) => {
     if (res.headersSent) return res.destroy();
     const { status, body } = errorResponse(err);
     if (status >= 500) console.error('[contracts]', body.error, err && err.message);
+    // A 429 (the staff reveal budget) says when to come back in the header
+    // too, in seconds (A7).
+    if (status === 429 && Number(body.retryAfter) > 0) res.set('Retry-After', String(Math.ceil(Number(body.retryAfter))));
     return res.status(status).json(body);
   }
 };
@@ -858,9 +884,22 @@ router.post(
       actorName: who(req),
     });
     if (r.sent) await deps.AlarmContract().updateOne({ _id: c._id }, { $set: { 'alarm.setup.lastReminderAt': deps.now() } });
-    res.json({ ok: r.sent > 0, sent: r.sent, results: r.results });
+    res.json({ ok: r.sent > 0, sent: r.sent, results: r.results, reason: remindReason(r) });
   })
 );
+
+// Why a staff reminder reached nobody (R4-05): the first failure's reason
+// code (services/mailer emailFailureReason), 'no_recipient' when no portal
+// account has an email address; '' once one went out.
+function remindReason(r) {
+  if (r.sent > 0) return '';
+  const failed = (r.results || []).find((x) => x && !x.ok);
+  if (!failed) return 'no_recipient';
+  const mailer = require('../services/mailer');
+  const reason = mailer.emailFailureReason({ ok: false, skipped: failed.skipped, error: failed.error });
+  if (reason === 'resend_not_configured') console.warn(`[contracts] setup reminder not sent: ${mailer.NOT_CONFIGURED.monitoring}`);
+  return reason;
+}
 
 function sendPdf(res, pdf, filename) {
   res.setHeader('Content-Type', 'application/pdf');
@@ -990,6 +1029,7 @@ router.setup = {
   NOTICE_THROTTLE_MS,
   effectiveSetupStatus,
   isSetupOpen,
+  codesCopy,
   pinsRequiredFor,
   statusAfterSave,
   isMaskedStatus,

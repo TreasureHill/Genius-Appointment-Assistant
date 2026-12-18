@@ -8,8 +8,13 @@ import { ConfirmPanel, EMAIL_RE, Field, HEX_RE, Help, Msg, Problems, SaveBar, Se
 // button colour) and the homeowner portal. PATCH /api/settings/alarm/brand;
 // the logo goes through POST / DELETE /api/settings/alarm/brand/logo.
 // The agreement prints the legal name, address, phone, email and the
-// monitoring centre (name and phone): changing one of them clears the
-// "These details are correct" confirmation in Agreement & legal (server).
+// monitoring centre (name, phone and, when set, its certification): changing
+// one of them clears the "These details are correct" confirmation in
+// Agreement & legal (server).
+//
+// Every PDF and email header puts the logo on the dark colour. A
+// see-through logo with dark lettering gets a white plate there (server:
+// templateDefaults.logoNeedsPlate); the preview applies the same rule.
 
 const FIELDS = [
   'companyName',
@@ -18,6 +23,7 @@ const FIELDS = [
   'monitoringCentreName',
   'monitoringCentrePhone',
   'monitoringCentrePhoneDigits',
+  'monitoringCentreCertification',
   'officeHours',
   'phone',
   'phoneDigits',
@@ -30,8 +36,8 @@ const FIELDS = [
   'emailFromName',
   'portalTitle',
 ];
-// What the agreement prints (routes/settings.js LEGAL_BRAND_FIELDS).
-const LEGAL_FIELDS = ['legalName', 'address', 'phone', 'email', 'monitoringCentreName', 'monitoringCentrePhone'];
+// What the agreement prints (routes/settings.js LEGAL_BRAND_FIELDS + the certification).
+const LEGAL_FIELDS = ['legalName', 'address', 'phone', 'email', 'monitoringCentreName', 'monitoringCentrePhone', 'monitoringCentreCertification'];
 const MAX_LOGO = 2 * 1024 * 1024;
 
 function fromAlarm(alarm) {
@@ -51,6 +57,97 @@ export function phoneToDigits(phone) {
     .join('');
   if (mapped.length >= 10) return mapped;
   return String(phone || '').replace(/\D/g, '');
+}
+
+// ---- The logo on the dark colour (same rule as the server) ----------------
+
+const INK_BUCKETS = 64;
+const channel = (v) => {
+  const s = v / 255;
+  return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+};
+function hexLuminance(hex) {
+  const h = String(hex || '').replace('#', '');
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) || 0);
+  return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+}
+// Black or white text on a colour (server templateDefaults.textOn).
+const textOn = (hex) => (hexLuminance(hex) > 0.4 ? '#111111' : '#FFFFFF');
+const contrast = (a, b) => {
+  const [x, y] = [hexLuminance(a), hexLuminance(b)];
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+};
+function mixHex(a, b, t) {
+  const rgb = (hex) => [0, 2, 4].map((i) => parseInt(String(hex).replace('#', '').slice(i, i + 2), 16) || 0);
+  const [x, y] = [rgb(a), rgb(b)];
+  return `#${x.map((v, i) => Math.round(v * (1 - t) + y[i] * t).toString(16).padStart(2, '0')).join('')}`;
+}
+// The primary as PDFs print it on the dark colour (server templateDefaults.accentOn).
+function accentOn(color, bg) {
+  if (contrast(color, bg) >= 4.5) return color;
+  const toward = textOn(bg) === '#FFFFFF' ? '#FFFFFF' : '#000000';
+  for (let t = 0.05; t <= 1.0001; t += 0.05) {
+    const m = mixHex(color, toward, t);
+    if (contrast(m, bg) >= 4.5) return m;
+  }
+  return toward;
+}
+
+// { clear, ink } of the logo: the share of see-through pixels and the
+// luminance histogram of the visible ones (null until loaded, or when the
+// image cannot be read).
+function useLogoInk(src) {
+  const [profile, setProfile] = useState(null);
+  useEffect(() => {
+    let live = true;
+    setProfile(null);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, 200 / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+        const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const cx = canvas.getContext('2d', { willReadFrequently: true });
+        cx.drawImage(img, 0, 0, w, h);
+        const px = cx.getImageData(0, 0, w, h).data;
+        const ink = new Array(INK_BUCKETS).fill(0);
+        let visible = 0;
+        for (let i = 0; i < px.length; i += 4) {
+          if (px[i + 3] < 128) continue;
+          visible += 1;
+          const l = 0.2126 * channel(px[i]) + 0.7152 * channel(px[i + 1]) + 0.0722 * channel(px[i + 2]);
+          ink[Math.min(INK_BUCKETS - 1, Math.floor(l * INK_BUCKETS))] += 1;
+        }
+        const seen = px.length / 4;
+        if (live) setProfile(visible ? { clear: (seen - visible) / seen, ink: ink.map((n) => n / visible) } : null);
+      } catch {
+        if (live) setProfile(null);
+      }
+    };
+    img.onerror = () => live && setProfile(null);
+    img.src = src;
+    return () => {
+      live = false;
+    };
+  }, [src]);
+  return profile;
+}
+
+function faintShare(profile, hex) {
+  const bg = hexLuminance(hex);
+  return profile.ink.reduce((sum, n, i) => {
+    const l = (i + 0.5) / INK_BUCKETS;
+    return (Math.max(l, bg) + 0.05) / (Math.min(l, bg) + 0.05) < 2 ? sum + n : sum;
+  }, 0);
+}
+
+function needsPlate(profile, dark) {
+  if (!profile || !(profile.clear > 0.02)) return false;
+  const onBand = faintShare(profile, dark);
+  return onBand >= 0.25 && faintShare(profile, '#FFFFFF') < onBand;
 }
 
 function ColorField({ id, label, value, onChange, help }) {
@@ -161,6 +258,7 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
 
   const logoBase = alarm.logoUrl || '/api/brand/logo';
   const logoSrc = `${logoBase}${logoBase.includes('?') ? '&' : '?'}v=${logoV}`;
+  const logoInk = useLogoInk(logoSrc);
   const customLogo = alarm.logoCustom != null ? Boolean(alarm.logoCustom) : Boolean(alarm.brand && alarm.brand.logoAsset);
   const defaults = alarm.brandDefaults || null;
   const saved = fromAlarm(alarm);
@@ -172,7 +270,13 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
   const halfNamed = !defaults ? '' : !same('companyName') && same('legalName') ? 'company' : same('companyName') && !same('legalName') ? 'legal' : '';
   const primary = HEX_RE.test(form.primaryColor) ? form.primaryColor : '#F5A800';
   const dark = HEX_RE.test(form.darkColor) ? form.darkColor : '#0B0B0B';
-  const previewVars = { '--cts-primary': primary, '--cts-dark': dark };
+  const previewVars = { '--cts-primary': primary, '--cts-dark': dark, '--cts-on-dark': textOn(dark), '--cts-primary-on-dark': accentOn(primary, dark) };
+  const plate = needsPlate(logoInk, dark);
+  const bandLogo = (
+    <span className={`cts-band-logo${plate ? ' is-plated' : ''}`}>
+      <img src={logoSrc} alt="" />
+    </span>
+  );
   const footerLine = [form.companyName, form.phone, form.email, form.website].map((s) => String(s || '').trim()).filter(Boolean).join(' · ');
 
   return (
@@ -214,7 +318,7 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
               <Field label="Legal name" htmlFor="br-legalName" help="The registered business name. The agreement is made with this name.">
                 <input id="br-legalName" value={form.legalName} onChange={set('legalName')} placeholder="Example Home Security Inc." maxLength={120} />
               </Field>
-              <Field label="Tagline" htmlFor="br-tagline" help="Under the logo on the cover page.">
+              <Field label="Tagline" htmlFor="br-tagline" help="A short slogan. The standard documents do not print it; add {{brand.tagline}} to a template to use it.">
                 <input id="br-tagline" value={form.tagline} onChange={set('tagline')} placeholder="Professional alarm monitoring" maxLength={120} />
               </Field>
             </div>
@@ -238,6 +342,20 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
               </Field>
               <Field label="Office hours" htmlFor="br-officeHours" help="For questions about the account (not alarms). Shown on the portal contact card and in email footers.">
                 <input id="br-officeHours" value={form.officeHours} onChange={set('officeHours')} placeholder="Monday to Friday, 9 a.m. to 5 p.m." maxLength={120} />
+              </Field>
+              <Field
+                label="Certification (only if true)"
+                htmlFor="br-monitoringCentreCertification"
+                wide
+                help="Completes “The monitoring centre is …” in the agreement, with a note that a listing is not a government or police approval. Leave it blank unless the centre holds this listing: the agreement then says nothing about certification."
+              >
+                <input
+                  id="br-monitoringCentreCertification"
+                  value={form.monitoringCentreCertification}
+                  onChange={set('monitoringCentreCertification')}
+                  placeholder="listed by ULC for residential intrusion alarm monitoring under CAN/ULC-S301"
+                  maxLength={200}
+                />
               </Field>
             </div>
           </Section>
@@ -283,7 +401,10 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
             </div>
           </Section>
 
-          <Section title="Logo" hint="PNG, JPEG or SVG up to 2 MB; a wide logo on a transparent background works best. Used at about 1 inch wide in PDF headers and 2 inches on the cover.">
+          <Section
+            title="Logo"
+            hint="A wide PNG or JPEG up to 2 MB, ideally on a transparent background. PDFs and emails show it on your dark colour (up to about 2 inches wide in page headers, 4½ inches on a cover page). A dark logo gets a white plate there automatically: check the preview. An SVG shows in the portal only, so PDFs and emails need a PNG or JPEG."
+          >
             <div className="cts-logo">
               <div className="cts-logo-box">
                 <img src={logoSrc} alt={`${form.companyName || 'Company'} logo`} />
@@ -313,17 +434,10 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
           <div className="cts-preview">
             <div className="cts-preview-cap">PDF header and footer</div>
             <div className="cts-doc-head">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                <img src={logoSrc} alt="" />
-                <div style={{ minWidth: 0 }}>
-                  <div className="cts-doc-title">{form.companyName || 'Company name'}</div>
-                  <div className="cts-doc-sub">{form.tagline || 'Tagline'}</div>
-                </div>
-              </div>
+              {bandLogo}
               <div className="cts-doc-note">
-                Code sheet
-                <br />
-                Account AK84501
+                <div className="cts-doc-title">Code sheet</div>
+                <div className="cts-doc-sub">Account AK84501</div>
               </div>
             </div>
             <div style={{ padding: '10px 18px', fontFamily: 'Helvetica, Arial, sans-serif', fontSize: 12, color: '#374151' }}>
@@ -341,10 +455,10 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
 
           <div className="cts-preview">
             <div className="cts-preview-cap">Email</div>
+            <div className="cts-email-band">{bandLogo}</div>
             <div className="cts-email-mock">
-              <div className="cts-email-brand">{form.companyName || 'Company name'}</div>
               <p>Hi Jane,</p>
-              <p>Your monitoring agreement is signed. Set up your monthly payment to activate the service.</p>
+              <p>Your monitoring agreement is signed. The next step is to set up your monthly payment.</p>
               <p>
                 <span className="cts-email-btn">Set up your monthly payment</span>
               </p>
@@ -362,8 +476,8 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
           <div className="cts-preview">
             <div className="cts-preview-cap">Homeowner portal</div>
             <div className="cts-portal-bar">
-              <i aria-hidden="true" />
               <img src={logoSrc} alt="" />
+              <i aria-hidden="true" />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{form.portalTitle || 'Homeowner portal'}</span>
             </div>
             <div style={{ padding: '10px 16px', fontSize: 12.5, color: 'var(--text-soft)' }}>

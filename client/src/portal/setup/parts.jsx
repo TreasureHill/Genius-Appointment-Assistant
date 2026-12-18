@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import Icon from '../icons.jsx';
 import { errField, errText } from '../portalAuth.jsx';
 import { sentence } from '../format.js';
-import { Dialog, Field, PasswordInput, Spinner, describedBy } from '../ui.jsx';
+import { Dialog, Field, PasswordInput, Spinner, describedBy, updateThenFocus } from '../ui.jsx';
 import { MESSAGES } from '../../lib/setupRules.js';
 
 // Pieces the setup page shares: the masked code input, the password check
@@ -109,6 +109,9 @@ export function ConsentCheck({ id, checked, onChange, error, disabled = false, i
   );
 }
 
+/** The form message while fields show their own problems. */
+export const CHECK_FIELDS = 'Check the highlighted fields.';
+
 /**
  * A server error → {fields: {'contacts.0.phone': message, …}, form: sentence}.
  * validation_failed carries every problem; consent_required and
@@ -123,7 +126,7 @@ export function readSaveError(err, fallback = 'Your changes were not saved. Plea
       if (p && p.field && !fields[p.field]) fields[p.field] = String(p.message || '');
     }
     if (!Object.keys(fields).length && data.field) fields[data.field] = String(data.message || '');
-    return { code, fields, form: 'Check the highlighted fields.' };
+    return { code, fields, form: CHECK_FIELDS };
   }
   if (code === 'consent_required') return { code, fields: { consent: MESSAGES.consent }, form: '' };
   if (code === 'wrong_password') return { code, fields: { [errField(err) || 'password']: 'That password is not right.' }, form: '' };
@@ -164,10 +167,12 @@ export function PasswordDialog({ title, description, confirmLabel, busyLabel = '
       if (!live.current) return;
       const code = (err && err.data && err.data.error) || (err && err.message) || '';
       const field = code === 'wrong_password' || (code === 'validation_failed' && errField(err) === 'password') ? 'password' : '';
-      setError({ field, text: field ? (code === 'wrong_password' ? 'That password is not right. Try again.' : 'Enter your password.') : errText(err) });
-      setPassword('');
-      setBusy(false);
-      if (field && pwRef.current) pwRef.current.focus();
+      // The password is asked again, so focus goes back to it.
+      updateThenFocus(() => {
+        setError({ field, text: field ? (code === 'wrong_password' ? 'That password is not right. Try again.' : 'Enter your password.') : errText(err) });
+        setPassword('');
+        setBusy(false);
+      }, pwRef);
     }
   }
 

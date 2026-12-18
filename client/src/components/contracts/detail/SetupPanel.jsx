@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { api } from '../../../api';
+import { useAuth } from '../../../auth.jsx';
 import { CodesModal } from '../AlarmAccountCard.jsx';
 import { SetupStatusChip, StatusChip } from '../bits.jsx';
-import { plural, sentence, whenText } from '../fmt.js';
+import { emailProblemText } from '../emailProblem.js';
+import { dayText, plural, sentence, whenText } from '../fmt.js';
 import { staffErr } from './errors.js';
 import { LIMITS, MAX_CONTACTS, MAX_PIN_USERS, NOTES_MAX, validateCodes, validateContacts, validateNotes } from '../../../lib/setupRules.js';
 import { CardHead, Empty, FieldError, Icon, KV, Notice, fieldErrors, pdfOpener, putJson } from './parts.jsx';
@@ -22,7 +24,9 @@ import { CardHead, Empty, FieldError, Icon, KV, Notice, fieldErrors, pdfOpener, 
 //
 // Props: d (detail), tz, version (string that changes with the setup),
 // requests ({requests, open} | null), onChanged() (re-read the contract and
-// the requests).
+// the requests), contactsElsewhere (the page edits the call list in the
+// alarm card before signing, so this panel does not show a second editor:
+// R4-03).
 
 const EMPTY_CONTACT = { name: '', relationship: '', phone: '', email: '', hasKeys: false };
 // Whether the client can open the code sheet in the portal (view.codeSheet,
@@ -390,7 +394,23 @@ function CodesEditor({ view, busy, errors, onCancel, onSave }) {
   );
 }
 
-function CodesCard({ d, view, canEdit, closedReason, busy, onSave, onReveal, onGenerate, notice }) {
+// Who set the codes, for the card's subtitle.
+const CODES_SOURCE = { homeowner: 'the client', staff: 'staff', generated: 'the system' };
+
+// "Version 2, saved Dec 3 by the client"; codes Start again copied and nobody
+// changed since: "Version 1, copied Dec 3 from the previous agreement (set by
+// the client on Aug 2)" (R4-14: the server's copiedAt / setAt).
+function codesSubtitle(codes, tz) {
+  if (!codes.set) return '';
+  const by = CODES_SOURCE[codes.source] || '';
+  if (codes.copiedAt) {
+    const set = codes.setAt ? ` (set${by ? ` by ${by}` : ''} on ${dayText(codes.setAt, tz)})` : '';
+    return `Version ${codes.version}, copied ${dayText(codes.copiedAt, tz)} from the previous agreement${set}`;
+  }
+  return `Version ${codes.version}${codes.updatedAt ? `, saved ${whenText(codes.updatedAt, tz)}` : ''}${by ? ` by ${by}` : ''}`;
+}
+
+function CodesCard({ d, tz, view, canEdit, closedReason, busy, onSave, onReveal, onGenerate, notice }) {
   const [editing, setEditing] = useState(false);
   const [errors, setErrors] = useState({});
   const codes = view.codes || {};
@@ -409,7 +429,7 @@ function CodesCard({ d, view, canEdit, closedReason, busy, onSave, onReveal, onG
         icon="key"
         title="Codes"
         id="cd-codes-title"
-        sub={codes.set ? `Version ${codes.version}${codes.updatedAt ? `, saved ${whenText(codes.updatedAt)}` : ''}${codes.source ? ` by ${codes.source === 'homeowner' ? 'the client' : codes.source === 'staff' ? 'staff' : 'the system'}` : ''}` : ''}
+        sub={codesSubtitle(codes, tz)}
       >
         {!editing && codes.set && !codes.unreadable && (
           <button type="button" className="secondary small" onClick={onReveal} disabled={Boolean(busy)} title="Shows the codes for 60 seconds. Recorded in the history.">
@@ -602,9 +622,10 @@ function RequestsCard({ requests, busy, onHandled, tz }) {
 // The panel
 // ---------------------------------------------------------------------------
 
-export default function SetupPanel({ d, tz, version, requests, onChanged, children }) {
+export default function SetupPanel({ d, tz, version, requests, onChanged, contactsElsewhere = false, children }) {
   const c = d.contract;
   const id = c._id;
+  const canManage = useAuth().can('monitoring', 'manager');
   const [view, setView] = useState(null);
   const [loadErr, setLoadErr] = useState('');
   const [busy, setBusy] = useState('');
@@ -650,7 +671,8 @@ export default function SetupPanel({ d, tz, version, requests, onChanged, childr
       const r = await fn();
       if (r && r.contractId) setView(r);
       const text = typeof okText === 'function' ? okText(r) : okText;
-      if (text) say(place, 'ok', text);
+      if (text && typeof text === 'object') say(place, text.tone, text.text);
+      else if (text) say(place, 'ok', text);
       onChanged && onChanged();
       return { ok: true, r };
     } catch (e) {
@@ -674,7 +696,9 @@ export default function SetupPanel({ d, tz, version, requests, onChanged, childr
   const markSynced = () => run('synced', 'status', () => api.post(`/api/contracts/${id}/setup/mark-synced`, {}), 'Marked as copied to the monitoring centre.');
   const remind = () =>
     run('remind', 'status', () => api.post(`/api/contracts/${id}/setup/remind`, {}), (r) =>
-      r && r.sent ? `Reminder emailed to ${plural(r.sent, 'person', 'people')}.` : 'The reminder could not be emailed. Check the client’s email address and the email settings.'
+      r && r.sent
+        ? `Reminder emailed to ${plural(r.sent, 'person', 'people')}.`
+        : { tone: 'warn', text: emailProblemText((r && r.reason) || '', { canManage, what: 'The reminder' }) }
     );
   async function handled(eventId) {
     setBusy(`handled-${eventId}`);
@@ -871,9 +895,10 @@ export default function SetupPanel({ d, tz, version, requests, onChanged, childr
         <>
           <RequestsCard requests={requests} busy={busy} onHandled={handled} tz={tz} />
           {noticeFor('requests')}
-          <ContactsCard view={view} canEdit={canEdit} closedReason={closedReason} busy={busy} onSave={saveContacts} notice={noticeFor('contacts')} />
+          {!contactsElsewhere && <ContactsCard view={view} canEdit={canEdit} closedReason={closedReason} busy={busy} onSave={saveContacts} notice={noticeFor('contacts')} />}
           <CodesCard
             d={d}
+            tz={tz}
             view={view}
             canEdit={canEdit}
             closedReason={closedReason}
@@ -910,6 +935,7 @@ export default function SetupPanel({ d, tz, version, requests, onChanged, childr
       {modal && (
         <CodesModal
           {...modal}
+          pinsRequired={view.pinsRequired !== false}
           error={modalErr}
           onClose={() => {
             setModal(null);

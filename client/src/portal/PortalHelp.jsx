@@ -5,7 +5,7 @@ import { papi } from './portalApi.js';
 import { errField, errText, useBrand, usePortalAuth, usePortalTitle } from './portalAuth.jsx';
 import { useContract } from './PortalData.jsx';
 import { dateLong, dateTime, keepTimesTogether, sentence, telHref } from './format.js';
-import { Card, Notice, PageHeader, Spinner, describedBy } from './ui.jsx';
+import { Card, Notice, PageHeader, Spinner, describedBy, updateThenFocus } from './ui.jsx';
 import { EmergencyNumbers, emergencyOf } from './parts.jsx';
 
 // /portal/help (§5.1): what to do when the alarm goes off, false alarms,
@@ -210,7 +210,12 @@ function MessageCard() {
     } catch (err) {
       const field = errField(err);
       const text = errText(err, 'Your message could not be sent. Please try again, or call us.');
-      setErrors({ topic: field === 'type' ? text : '', message: field === 'message' ? text : '', form: field === 'type' || field === 'message' ? '' : text });
+      // The form is enabled again before focus goes back to it (the text is kept).
+      updateThenFocus(() => {
+        setErrors({ topic: field === 'type' ? text : '', message: field === 'message' ? text : '', form: field === 'type' || field === 'message' ? '' : text });
+        setBusy(false);
+      }, field === 'type' ? topicRef : textRef);
+      return;
     }
     setBusy(false);
   }

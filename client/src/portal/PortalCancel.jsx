@@ -5,7 +5,7 @@ import { papi } from './portalApi.js';
 import { errField, errText, useBrand, usePortalAuth, usePortalTitle } from './portalAuth.jsx';
 import { useContract } from './PortalData.jsx';
 import { dateLong, money, sentence, telHref } from './format.js';
-import { Card, Field, KeepTogether, Notice, PageHeader, PasswordInput, Spinner, describedBy } from './ui.jsx';
+import { Card, Field, KeepTogether, Notice, PageHeader, PasswordInput, Spinner, describedBy, updateThenFocus } from './ui.jsx';
 import { CallUsLink, ContractGate } from './parts.jsx';
 
 // /portal/help/cancel — "Cancel my service" (§3.5): choose when the service
@@ -117,7 +117,7 @@ function CancelFlow({ c }) {
       c.status === 'canceled'
         ? 'This agreement has already ended, so there is nothing to cancel.'
         : c.status === 'sent'
-          ? 'This agreement is not signed yet, so there is nothing to cancel. If you do not want it, you can simply not sign it, or call us.'
+          ? 'This agreement is not signed yet, so there is nothing to cancel. If you do not want it, you do not have to sign it. Questions? Call us.'
           : 'This agreement cannot be cancelled online. Please call us and we will help.';
     return (
       <Notice tone="neutral" title="Nothing to cancel online" actions={<CallUsLink />}>
@@ -173,16 +173,22 @@ function CancelFlow({ c }) {
       setResult({ ...r, effective: (r && r.cancelRequest && r.cancelRequest.effective) || effective, before: c });
       reload();
     } catch (err) {
-      setPassword('');
       const code = err.message;
+      let next;
       if (code === 'wrong_password' || errField(err) === 'password') {
-        setError({ field: 'password', text: errText(err) });
-        if (pwRef.current) pwRef.current.focus();
+        next = { field: 'password', text: errText(err) };
       } else if (code === 'not_configured') {
-        setError({ field: '', text: `Cancelling online is not available right now. Please call us${brand.phone ? ` at ${brand.phone}` : ''} to cancel.` });
+        next = { field: '', text: `Cancelling online is not available right now. Please call us${brand.phone ? ` at ${brand.phone}` : ''} to cancel.` };
       } else {
-        setError({ field: '', text: errText(err, 'Your request could not be sent. Please try again, or call us.') });
+        next = { field: '', text: errText(err, 'Your request could not be sent. Please try again, or call us.') };
       }
+      // The password is asked again, so focus goes back to it.
+      updateThenFocus(() => {
+        setPassword('');
+        setError(next);
+        setBusy(false);
+      }, pwRef);
+      return;
     }
     setBusy(false);
   }

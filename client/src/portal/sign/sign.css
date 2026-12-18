@@ -146,10 +146,11 @@
   margin-left: -8px;
   margin-right: 8px;
 }
-.pt-sign-decline {
+/* Two classes, so .pt-btn-ghost (also !important) never wins on load order. */
+.pt-btn.pt-sign-decline {
   color: var(--pt-danger) !important;
 }
-.pt-sign-decline:hover {
+.pt-btn.pt-sign-decline:hover {
   background: var(--pt-danger-bg) !important;
   color: var(--pt-danger) !important;
 }
@@ -237,5 +238,10 @@
 @media (max-width: 480px) {
   .pt-sign-call-text {
     display: none;
+  }
+  /* The header's call button is icon-only here: a full 44px square. */
+  .pt-header .pt-btn-sm {
+    min-width: 44px;
+    min-height: 44px;
   }
 }

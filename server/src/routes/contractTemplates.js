@@ -21,6 +21,7 @@ const { requireModule } = require('../middleware/auth');
 //   GET    /:key                  full template + upgradeAvailable + `default` (the code copy, for
 //                                 Compare with default) (+ lockedBlocks for the agreement)
 //   PUT    /:key                  { subject?, title?, subtitle?, headerNote?, cover?, body?, enabled?, version? } → template
+//                                 + warnings [{ path, field }]: placeholders that print blank (saved anyway)
 //                                 version = the version the editor loaded; 409 invalid_state when the stored
 //                                 template moved on since (reload), so two editors never overwrite each other
 //   POST   /:key/reset            { version? } → default restored (previous version kept in history)
@@ -28,8 +29,9 @@ const { requireModule } = require('../middleware/auth');
 //   POST   /:key/dismiss-upgrade  { version? } → "Keep my version": hides the banner, text unchanged
 //   POST   /:key/preview          { body?, subject?, title?, subtitle?, headerNote?, cover?, contractId?,
 //                                 signingMode?, clientType? }
-//                                 email kinds → { subject, html, text }; PDF kinds → application/pdf when
-//                                 ?pdf=1 or Accept: application/pdf, else { text } (the rendered markup).
+//                                 email kinds → { subject, html, text, warnings }; PDF kinds → application/pdf
+//                                 when ?pdf=1 or Accept: application/pdf (warnings in X-Template-Warnings),
+//                                 else { text, warnings } (the rendered markup).
 //                                 signingMode (remote | in_person | paper) and clientType (lot | custom)
 //                                 pick the sample household when no contractId is given
 //   POST   /:key/test             { to, contractId?, subject?, body? } → sends the email kind to `to` as a
@@ -216,12 +218,37 @@ async function previewEmailLogo() {
   }
 }
 
+// The terms version an agreement preview prints: for a draft, the version
+// it will be sent with (envelopeSync.sendSnapshot: the published agreement's
+// once one is published, R4-10), as agreementPdf.renderAgreementForContract
+// and the send do; else the version the contract was sent with.
+function previewTermsVersion(contract, setting) {
+  const alarm = (setting && setting.alarm) || {};
+  if (!contract.status || contract.status === 'draft') {
+    const v = require('../services/contracts/envelopeSync').sendSnapshot(contract, alarm).termsVersion;
+    if (v) return v;
+  }
+  return contract.termsVersion || alarm.termsVersion || '';
+}
+
 // The agreement PDF for a preview or a test attachment: never frozen, never
 // stored (agreementData prices the rows without writing them).
 async function agreementPreviewPdf(contract, setting, template) {
-  const termsVersion = contract.termsVersion || (setting && setting.alarm && setting.alarm.termsVersion) || '';
+  const termsVersion = previewTermsVersion(contract, setting);
+  const c = termsVersion && termsVersion !== contract.termsVersion ? { ...contract, termsVersion } : contract;
   const logo = await templates.loadLogo(setting);
-  return agreementPdf.buildAgreementPdf(agreementPdf.agreementData(contract, { termsVersion, template, setting, logo }));
+  return agreementPdf.buildAgreementPdf(agreementPdf.agreementData(c, { termsVersion, template, setting, logo }));
+}
+
+// Placeholders the edited fields name that print nothing (R4-13): the
+// editor warns, the save still goes through.
+function warningsFor(key, fields) {
+  try {
+    return templates.unknownPaths(DEFAULTS[key].kind, fields || {});
+  } catch (err) {
+    console.warn('[contracts] template check: unknown placeholders not checked', err.message);
+    return [];
+  }
 }
 
 function wantsPdf(req) {
@@ -277,7 +304,8 @@ router.put(
     const key = requireKey(req);
     const body = requireBody(req);
     const t = await templates.saveTemplate(key, body, { user: who(req) });
-    res.json(t);
+    // Saved either way; warnings = placeholders that print blank.
+    res.json({ ...t, warnings: warningsFor(key, t) });
   })
 );
 
@@ -325,14 +353,22 @@ router.post(
       if (payment) data.payment = payment;
       const logo = await previewEmailLogo();
       const r = templates.renderEmailTemplate({ ...tpl, key }, { contract, setting, data, payment, logo });
-      return res.json({ subject: r.subject, html: r.html, text: r.text, sample: !real });
+      return res.json({ subject: r.subject, html: r.html, text: r.text, sample: !real, warnings: warningsFor(key, tpl) });
     }
 
     // PDF kinds
-    const codes = templates.sampleCodes(); // never the real codes here
+    // Never the real codes here; no PINs for a client whose PINs we do not hold.
+    const codes = templates.sampleCodes({ pins: templates.pinsRequiredFor(contract, setting) });
     const data = {};
+    const warnings = warningsFor(key, tpl);
     if (!wantsPdf(req)) {
-      const ctx = templates.buildContext({ contract, setting, data, codes: key === 'code_sheet' ? codes : null });
+      let ctx = templates.buildContext({ contract, setting, data, codes: key === 'code_sheet' ? codes : null });
+      if (key === 'agreement') {
+        // As the PDF prints it: the send's terms version, and a direct
+        // agreement's unknown details as lines to fill in (printedSigning).
+        ctx = { ...ctx, contract: { ...ctx.contract, termsVersion: previewTermsVersion(contract, setting) } };
+        if (ctx.signing) ctx = { ...ctx, signing: agreementPdf.printedSigning(ctx.signing, contract) };
+      }
       const text = templates.renderText(tpl.body, ctx);
       return res.json({
         text,
@@ -340,6 +376,7 @@ router.post(
         subtitle: templates.renderText(tpl.subtitle, ctx),
         headerNote: templates.renderText(tpl.headerNote, ctx),
         sample: !real,
+        warnings,
       });
     }
     let pdf;
@@ -354,6 +391,9 @@ router.post(
     res.setHeader('Content-Disposition', `inline; filename="${key}-preview.pdf"`);
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    // The same warnings as the JSON previews, for a PDF answer: the unknown
+    // paths, URI-encoded and comma-separated.
+    if (warnings.length) res.setHeader('X-Template-Warnings', warnings.map((w) => encodeURIComponent(w.path)).join(','));
     res.send(pdf);
   })
 );
@@ -458,6 +498,6 @@ function requireTemplateEditor(req, res, next) {
 }
 
 router.requireTemplateEditor = requireTemplateEditor;
-router.helpers = { isStaffTemplateRequest, catalogKind, LOCAL_ERROR_HTTP };
+router.helpers = { isStaffTemplateRequest, catalogKind, LOCAL_ERROR_HTTP, previewTermsVersion, warningsFor };
 
 module.exports = router;

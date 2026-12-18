@@ -1,6 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../../api';
+import { useAuth } from '../../../auth.jsx';
+import { emailProblemText } from '../emailProblem.js';
 import { OFFICE_TZ, dayText, dollars, plural, sentence } from '../fmt.js';
 import { staffErr } from './errors.js';
 import { Choice, Dialog, FieldError, Icon, Notice } from './parts.jsx';
@@ -21,7 +23,8 @@ import { Choice, Dialog, FieldError, Icon, Notice } from './parts.jsx';
 // Type CANCEL to confirm. The result says what happened to the refund, the
 // unpaid invoices and the email, with "Send it again" when the email did not
 // go out (POST /:id/cancel-email). "Prepare a new agreement right after"
-// sends restart: true and links to the new draft.
+// sends restart: true and links to the new draft. A new notice day reloads
+// the numbers once typing pauses (300 ms); an older answer is dropped.
 //
 // Props: d (detail), preset ({initiatedBy, when, restart} | null),
 // onClose(), onDone(response) — the page applies the detail.
@@ -109,17 +112,18 @@ function refundSummary({ kind, kindCents, afterCents, otherCents, alreadyCents, 
   return s;
 }
 
-// What became of the confirmation email, and whether "Send it again" helps.
-function emailState(email) {
+// What became of the confirmation email, and whether "Send it again" helps
+// (exported: the contract page words its own "Send the cancellation email
+// again" the same way). email.reason is the server's code (R4-05).
+export function emailState(email, { canManage = false } = {}) {
   if (!email) return null;
   if (email.ok) return { tone: 'is-ok', text: 'The client was emailed the confirmation.', resend: false };
-  const why = email.skipped || email.error || '';
+  const why = email.reason || email.skipped || email.error || '';
   if (why === 'no_recipient') return { tone: 'is-warn', text: 'No email address is on file, so no confirmation email was sent.', resend: false };
   if (why === 'in_progress') return { tone: 'is-ok', text: 'The confirmation email is being sent.', resend: false };
   if (why === 'already_sent') return { tone: 'is-ok', text: 'The confirmation email went out before.', resend: false };
   if (why === 'disabled') return { tone: 'is-warn', text: 'Cancellation emails are turned off in Alarm Monitoring settings, so none was sent.', resend: true, label: 'Send it anyway' };
-  if (why === 'resend_not_configured') return { tone: 'is-warn', text: 'Email sending is not set up yet, so the confirmation email was not sent.', resend: true };
-  return { tone: 'is-warn', text: `The confirmation email was not sent${why ? ` (${String(why).replace(/_/g, ' ')})` : ''}.`, resend: true };
+  return { tone: 'is-warn', text: emailProblemText(why, { canManage, what: 'The confirmation email' }), resend: true };
 }
 
 // A refund choice: the amount sits in one right-hand column for every row.
@@ -149,7 +153,8 @@ function ResultView({ result, outcome, d, onClose, onDone }) {
   const [email, setEmail] = useState(result.email || null);
   const [sending, setSending] = useState(false);
   const [sendErr, setSendErr] = useState('');
-  const mail = emailState(email);
+  const canManage = useAuth().can('monitoring', 'manager');
+  const mail = emailState(email, { canManage });
   const scheduled = Boolean(result.contract && result.contract.status !== 'canceled' && result.contract.billing && result.contract.billing.cancelAtPeriodEnd);
 
   async function resend() {
@@ -279,6 +284,8 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
   const [outcome, setOutcome] = useState({ keptCents: 0 });
   const [tried, setTried] = useState(false);
   const seq = useRef(0);
+  const noticeTimer = useRef(null);
+  useEffect(() => () => clearTimeout(noticeTimer.current), []);
 
   async function load(who, day) {
     const n = ++seq.current;
@@ -318,23 +325,34 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A phone or email notice: the windows and the after-notice charges are
-  // judged on that day, so the numbers and the suggestion are read again.
-  async function changeNotice(day) {
+  // judged on that day, so the numbers and the suggestion are read again,
+  // once the typing pauses (A4). The submit waits meanwhile (reloading), and
+  // an answer for a day since changed is dropped (load's sequence).
+  function changeNotice(day) {
     setNoticeDraft(day);
     setFields((f) => {
       const next = { ...f };
       delete next.noticeOn;
       return next;
     });
-    if (!day) return;
+    clearTimeout(noticeTimer.current);
+    if (!day) {
+      seq.current += 1;
+      setReloading(false);
+      return;
+    }
     const entered = baseNotice && day === dayInput(baseNotice.at) ? '' : day;
     setReloading(true);
-    const p = await load(initiatedBy, entered);
-    setReloading(false);
-    if (!p) return;
-    setNoticeOn(entered);
-    setForced({ less: false, statutory: false });
-    apply(p, initiatedBy);
+    noticeTimer.current = setTimeout(async () => {
+      const mine = seq.current + 1;
+      const p = await load(initiatedBy, entered);
+      if (seq.current !== mine) return;
+      setReloading(false);
+      if (!p) return;
+      setNoticeOn(entered);
+      setForced({ less: false, statutory: false });
+      apply(p, initiatedBy);
+    }, 300);
   }
 
   const check = useMemo(() => (preview ? legalCheck(preview, { when, refund, initiatedBy }) : null), [preview, when, refund, initiatedBy]);
@@ -481,6 +499,9 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
   } The legal cancellation windows are judged on this day, and anything charged after it is refunded.`;
   const kindCents = when === 'now' && check ? check.amounts[refund] : 0;
   const emailLine = c.signingMode !== 'in_person' || (c.purchasers || []).some((p) => p.email);
+  // Whether Alarm Monitoring email can go out at all (R4-05); an older server
+  // does not say, and the promise stays.
+  const emailReady = !(d.config && d.config.monitoringEmail === false);
 
   return (
     <Dialog title={title} titleId={titleId} describedBy={`${base}-intro`} onClose={onClose} busy={busy} wide as="form" onSubmit={submit}>
@@ -575,7 +596,7 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
             ))}
             {lateStartUnconfirmed && d.actions && d.actions.monitoring_live && (
               <p className="cd-quiet" style={{ marginTop: 0 }}>
-                To record the start date, close this dialog and choose Mark monitoring live.
+                To record the start date, close this dialog and choose {finishing ? 'Record when monitoring started' : 'Mark monitoring live'} in the More menu.
               </p>
             )}
 
@@ -821,7 +842,13 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
                     })}
                   </li>
                 )}
-                {emailLine ? <li>The client gets one email confirming the cancellation.</li> : null}
+                {emailLine ? (
+                  emailReady ? (
+                    <li>The client gets one email confirming the cancellation.</li>
+                  ) : (
+                    <li>No email can be sent now: email sending is not set up yet. Tell the client yourself, then send the confirmation once it is set up.</li>
+                  )
+                ) : null}
                 {restart && <li>A new draft agreement opens for the same household. Send it from there.</li>}
               </ul>
             </div>

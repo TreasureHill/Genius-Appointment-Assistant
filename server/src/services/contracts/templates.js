@@ -425,6 +425,14 @@ const humanize = (v) => cap(S(v).replace(/[_-]+/g, ' ').trim().toLowerCase());
 // Context (§4.2, §6.2, §8.3)
 // ---------------------------------------------------------------------------
 
+// Whether we hold the client's keypad PINs: always for a lot client; for a
+// custom client only when we program their panel (Settings
+// alarm.programCustomPanels), as routes/contractSetup.pinsRequiredFor.
+function pinsRequiredFor(contract, setting) {
+  const alarmS = (setting && setting.alarm) || {};
+  return !clientLabel.isCustomClient(contract) || alarmS.programCustomPanels === true;
+}
+
 /**
  * The object every template is rendered with (pure).
  * @param {{contract?: object, setting?: object, data?: object, codes?: object|null,
@@ -472,6 +480,7 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
   const sys = alarm.system || {};
   const status = S(c.status);
   const isCustom = clientLabel.isCustomClient(c);
+  const pinsByRule = pinsRequiredFor(c, s);
   // The Settings install defaults describe the builder package, so they fill
   // blanks only for lot clients (custom clients bring their own system), and
   // name an installer only once the install is done: alarmAccount's rule.
@@ -578,6 +587,15 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
   // Monitoring start (§8.6)
   const startedRaw = c.monitoringStartedAt || d.startedAt || null;
   const startedAt = fmtDate(startedRaw, tz);
+  // A cancellation already on the books (§3.4): Stripe ends the subscription
+  // at the period end, or a portal request waits for staff with its date.
+  // The proof-of-monitoring letter must not leave that date out.
+  const crq = c.cancelRequest || {};
+  const openRequest = Boolean(crq.requestedAt && !crq.handledAt);
+  const requestEnd = openRequest ? crq.effectiveAt || null : null;
+  const endingRaw = b.cancelAtPeriodEnd ? b.currentPeriodEnd || requestEnd : requestEnd;
+  const ending = Boolean(b.cancelAtPeriodEnd || requestEnd || (openRequest && S(crq.effective) === 'today'));
+  const endsAtText = fmtDate(endingRaw, tz);
 
   // Signing (§7.4)
   const sd = c.signingDetails || {};
@@ -585,7 +603,9 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
   const mode = S(c.signingMode);
   const direct = statutory.isDirect(c);
   const withTitle = (name, title) => [line(name), line(title)].filter(Boolean).join(', ');
-  const negotiatedByText = withTitle(sd.negotiatedBy, sd.representativeTitle) || 'Not recorded';
+  // Blank when unknown: a direct agreement prints a line to fill in instead
+  // (agreementPdf.printedSigning), and other templates print nothing.
+  const negotiatedByText = withTitle(sd.negotiatedBy, sd.representativeTitle);
   const concludedByText = line(sd.concludedBy) || withTitle(cs.name, cs.title) || negotiatedByText;
 
   // Links. Emails never carry a Stripe Checkout URL (they expire): the portal
@@ -595,6 +615,8 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
   const purpose = S(d.purpose);
   const links = {
     portal: emails.portalUrl('/'),
+    // The Billing page of this contract: Update card, Payment reminders.
+    portalBilling: emails.portalUrl(id ? `/billing?contract=${encodeURIComponent(id)}` : '/billing'),
     pay: S(d.payUrl) || (id ? emails.payUrl(id) : ''),
     payNow: S(d.payLinkUrl),
     action: actionUrl,
@@ -608,6 +630,12 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
 
   const setupStatus = S(alarm.setup && alarm.setup.status);
   const cr = c.cancelRequest || {};
+  // The agreement staff withdrew (agreement_withdrawn): when it went out.
+  const envl = c.envelope || {};
+  const firstRequest = purchasers
+    .map((p) => p.signRequestSentAt)
+    .filter(Boolean)
+    .sort((a, z) => new Date(a) - new Date(z))[0];
   const what = S(d.what);
   // The portal cancel request (cancel_requested): data from the portal route.
   const requestToday = S(d.effective || cr.effective) === 'today';
@@ -646,6 +674,9 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
       type: isCustom ? 'custom' : 'lot',
       isLot: yes(!isCustom),
       isCustom: yes(isCustom),
+      // Keypad PINs are ours to hold: lot clients, and custom clients only
+      // when Settings has us program their panels (setupRules / §1.4).
+      pinsRequired: yes(pinsByRule),
       propertyLabel: clientLabel.propertyLabel(c),
       address: clientLines.join(', '),
       addressLines: clientLines,
@@ -717,7 +748,7 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
       isDirect: yes(direct),
       isInternet: yes(!direct),
       place: line(sd.place),
-      placeText: line(sd.place) || 'Not recorded',
+      placeText: line(sd.place),
       solicitedBy: line(sd.solicitedBy),
       solicitedByText: line(sd.solicitedBy) || 'No one (you contacted us first)',
       negotiatedBy: line(sd.negotiatedBy),
@@ -731,6 +762,9 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
       started: yes(startedAt),
       startedAt,
       startText: startedAt || 'When we confirm by email that your system is communicating with the monitoring centre',
+      // A cancellation is scheduled (endsAt: its date, when known).
+      ending: yes(ending),
+      endsAt: endsAtText,
     },
     limits: limitsContext(),
     fees: { falseAlarmText: S(alarmS.falseAlarmFeeText).trim() || FALSE_ALARM_FEE_TEXT },
@@ -789,6 +823,12 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
       reminderNumber: S(d.reminderNumber || ''),
     },
     reminder: { number: S(d.reminderNumber || '') },
+    withdrawn: {
+      sentAt: fmtDate(d.sentAt || envl.sentAt || firstRequest || null, tz),
+      at: fmtDate(d.withdrawnAt || envl.voidedAt || null, tz),
+      // A new agreement replaces it ("Withdraw and start again").
+      replaced: yes(d.replaced),
+    },
     submission: {
       at: fmtDate(d.submittedAt || (alarm.setup && alarm.setup.submittedAt), tz),
       confirmed: yes(d.confirmed),
@@ -877,13 +917,17 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
     delete ctx.callList;
     delete ctx.setup;
   } else if (codes && typeof codes === 'object') {
+    const pins = (codes.pins || [])
+      .filter(Boolean)
+      .map((p) => ({ name: S(p.name), pin: S(p.pin), type: S(p.type) || 'user', typeLabel: PIN_TYPE_LABEL[p.type] || PIN_TYPE_LABEL.user }));
     ctx.codes = {
       passcode: S(codes.passcode),
       duressPhrase: S(codes.duressPhrase),
       duressPin: S(codes.duressPin),
-      pins: (codes.pins || [])
-        .filter(Boolean)
-        .map((p) => ({ name: S(p.name), pin: S(p.pin), type: S(p.type) || 'user', typeLabel: PIN_TYPE_LABEL[p.type] || PIN_TYPE_LABEL.user })),
+      pins,
+      // The keypad section: where we hold PINs, or when some are on file
+      // anyway (entered before the client type or the setting changed).
+      pinsRequired: yes(pinsByRule || S(codes.duressPin).trim() || pins.some((p) => S(p.pin).trim())),
     };
   }
   return ctx;
@@ -903,6 +947,15 @@ function moneyHelper(v) {
   if (!s) return '';
   if (/^[^\d-]/.test(s) && !/^\d/.test(s)) return s; // already "$32.99"
   return fmtCad(s);
+}
+
+// A value that ends a sentence (R4-07): "9 a.m. to 5 p.m." stays as it is,
+// "apexsurveillance.com" gets its period. A final . ! or ? (a closing quote
+// or bracket after it counts) is kept; blank stays blank.
+function sentenceHelper(v) {
+  const s = isOptions(v) ? '' : S(v).replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  return /[.!?]["'\u201D\u2019)\]]*$/.test(s) ? s : `${s}.`;
 }
 
 function dateHelper(v, options) {
@@ -972,6 +1025,7 @@ function createEngine({ html }) {
   hbs.registerHelper('lower', (v) => S(v).toLowerCase());
   hbs.registerHelper('eq', (a, b) => S(a) === S(b));
   hbs.registerHelper('default', (v, fallback) => (S(v).trim() !== '' ? v : typeof fallback === 'string' ? fallback : ''));
+  hbs.registerHelper('sentence', sentenceHelper);
   registerEmailHelpers(hbs, html);
   return hbs;
 }
@@ -1169,6 +1223,135 @@ function validateTemplate(kind, fields, { key } = {}) {
   check('text', f.title, 'Title', 'title');
   check('text', f.subtitle, 'Subtitle', 'subtitle');
   check('text', f.headerNote, 'Header note', 'headerNote');
+}
+
+const MISSING = Symbol('missing');
+const UNKNOWN = Symbol('unknown'); // a scope we cannot see into: nothing in it is checked
+
+// A path's value in a scope: MISSING when a part is not there, UNKNOWN when
+// an empty sample list hides the shape. A list is looked into through its
+// first sample item; its length is there too.
+function resolveIn(scope, parts) {
+  let v = scope;
+  for (const part of parts) {
+    if (v === UNKNOWN) return UNKNOWN;
+    if (Array.isArray(v)) {
+      if (part === 'length') {
+        v = v.length;
+        continue;
+      }
+      if (!/^\d+$/.test(part)) return MISSING;
+      if (!v.length) return UNKNOWN;
+      v = v[Number(part)] !== undefined ? v[Number(part)] : v[0];
+      continue;
+    }
+    if (!v || typeof v !== 'object' || !Object.prototype.hasOwnProperty.call(v, part)) return MISSING;
+    v = v[part];
+  }
+  return v;
+}
+
+// The scope inside {{#each list}} / {{#with x}} / {{#group}}: the first
+// sample item of a list, the object itself, else UNKNOWN.
+function innerScope(v) {
+  if (Array.isArray(v)) return v.length && v[0] && typeof v[0] === 'object' ? v[0] : UNKNOWN;
+  return v && typeof v === 'object' ? v : UNKNOWN;
+}
+
+/**
+ * The placeholders a template names that print nothing (R4-13; pure).
+ * Rendering is not strict, so a typo such as {{homeowner.nmae}} prints a
+ * blank, and so does {{brand.phone}} inside {{#each}} without "../" or
+ * "@root." (Handlebars does not look outside the list item). These are
+ * paths the editor's sample context for that kind does not have; the
+ * editor shows them as warnings and saving is still allowed. Helpers,
+ * @index / @first and the like, "this", block parameters, literals and
+ * the agreement's locked blocks are not checked.
+ * @param {'email'|'pdf'} kind
+ * @param {object} fields subject, title, subtitle, headerNote, body
+ * @returns {{path: string, field: string}[]} in order, each path once per field
+ */
+function unknownPaths(kind, fields) {
+  const f = fields || {};
+  const root = kind === 'email' ? sampleContext({ forEmail: true }) : sampleContext({ codes: true });
+  const helpers = new Set([...Object.keys(engines.text.helpers), ...Object.keys(engines.html.helpers)]);
+  const out = [];
+  const seen = new Set();
+  for (const [field] of FIELD_LABELS) {
+    let ast;
+    try {
+      ast = Handlebars.parse(S(f[field]));
+    } catch {
+      continue; // validateTemplate reports what does not compile
+    }
+    const add = (path) => {
+      const k = `${field}\u0000${path}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push({ path, field });
+    };
+    // scopes: the context stack (root first); params: block parameter names in reach.
+    const checkPath = (p, scopes, params) => {
+      if (!p || p.type !== 'PathExpression') return;
+      const parts = (p.parts || []).map(S);
+      if (p.data) {
+        if (parts[0] === 'root' && parts.length > 1 && resolveIn(scopes[0], parts.slice(1)) === MISSING) add(S(p.original));
+        return;
+      }
+      if (!parts.length || params.has(parts[0])) return;
+      const scope = scopes[Math.max(0, scopes.length - 1 - (Number(p.depth) || 0))];
+      if (resolveIn(scope, parts) === MISSING) add(S(p.original));
+    };
+    const valueOf = (p, scopes) => {
+      if (!p || p.type !== 'PathExpression' || p.data) return UNKNOWN;
+      const v = resolveIn(scopes[Math.max(0, scopes.length - 1 - (Number(p.depth) || 0))], (p.parts || []).map(S));
+      return v === MISSING ? UNKNOWN : v;
+    };
+    // {{name}} with no arguments is a helper call when a helper has that
+    // name; "this.name" and "../name" never are.
+    const isHelper = (p) =>
+      p && p.type === 'PathExpression' && !p.data && !(Number(p.depth) > 0) && (p.parts || []).length === 1 && !/^(?:this|\.)(?:[./]|$)/.test(S(p.original)) && helpers.has(S(p.parts[0]));
+    const checkArgs = (node, scopes, params) => {
+      for (const a of node.params || []) {
+        if (a.type === 'SubExpression') visit(a, scopes, params);
+        else checkPath(a, scopes, params);
+      }
+      for (const pair of (node.hash && node.hash.pairs) || []) {
+        if (pair.value && pair.value.type === 'SubExpression') visit(pair.value, scopes, params);
+        else checkPath(pair.value, scopes, params);
+      }
+    };
+    const visit = (node, scopes, params) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.type === 'Program') {
+        for (const st of node.body || []) visit(st, scopes, params);
+        return;
+      }
+      if (node.type === 'MustacheStatement' || node.type === 'SubExpression') {
+        const hasArgs = (node.params || []).length > 0 || ((node.hash && node.hash.pairs) || []).length > 0;
+        if (!hasArgs && !isHelper(node.path)) checkPath(node.path, scopes, params);
+        checkArgs(node, scopes, params);
+        return;
+      }
+      if (node.type !== 'BlockStatement') return; // text, comments, partials, decorators
+      checkArgs(node, scopes, params);
+      const name = node.path && node.path.type === 'PathExpression' ? S(node.path.original) : '';
+      let inner = scopes;
+      if (isHelper(node.path)) {
+        if (name === 'each' || name === 'with') inner = [...scopes, innerScope(valueOf((node.params || [])[0], scopes))];
+      } else if (!(node.params || []).length) {
+        // A section on a value: {{#group}}…{{/group}}.
+        checkPath(node.path, scopes, params);
+        const v = valueOf(node.path, scopes);
+        if (v && typeof v === 'object') inner = [...scopes, innerScope(v)];
+      }
+      const blockParams = (node.program && node.program.blockParams) || [];
+      visit(node.program, inner, blockParams.length ? new Set([...params, ...blockParams]) : params);
+      visit(node.inverse, scopes, params);
+    };
+    visit(ast, [root], new Set());
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1700,8 +1883,12 @@ function defaultBlocks(key, ctx) {
   const planText = pkg.key || pricing.total ? `${pkg.label}${pricing.total ? `, ${pricing.total} a month including ${pricing.taxLabel}` : ''}` : '';
   // The proof letter goes to insurers: it states the monitoring, never the
   // billing (a past due account is still monitored).
-  const statusToday =
-    contract.status === 'active' || contract.status === 'past_due' ? 'Active: monitored 24 hours a day, 7 days a week' : S(contract.statusLabel);
+  // A cancellation already scheduled is part of the status: an insurer must
+  // not rely on monitoring that ends on a date we already know.
+  const monitoredNow = contract.status === 'active' || contract.status === 'past_due';
+  let statusToday = S(contract.statusLabel);
+  if (monitoredNow && mon.ending) statusToday = mon.endsAt ? `Active until ${mon.endsAt} (cancellation scheduled)` : 'Active (cancellation scheduled)';
+  else if (monitoredNow) statusToday = 'Active: monitored 24 hours a day, 7 days a week';
   const blocks = {
     cover: {
       title: `Welcome to ${b.companyName}`,
@@ -2026,15 +2213,19 @@ function sampleContract({ signingMode = 'remote', clientType = 'lot' } = {}) {
 }
 
 // Made-up codes (they pass codes.isWeakPin, so a sample sheet looks real).
-function sampleCodes() {
+// Fictional codes for previews. pins:false = a client whose keypad PINs we
+// do not hold (pinsRequiredFor): the spoken words only, like their real codes.
+function sampleCodes({ pins = true } = {}) {
   return {
     passcode: 'Blue Kettle',
     duressPhrase: 'Paper Lantern',
-    duressPin: '7391',
-    pins: [
-      { name: 'Jordan Example', type: 'main', pin: '2580' },
-      { name: 'Casey Example', type: 'user', pin: '1593' },
-    ],
+    duressPin: pins ? '7391' : '',
+    pins: pins
+      ? [
+          { name: 'Jordan Example', type: 'main', pin: '2580' },
+          { name: 'Casey Example', type: 'user', pin: '1593' },
+        ]
+      : [],
   };
 }
 
@@ -2105,7 +2296,7 @@ function sampleData(kind, { contract } = {}) {
         nextAttemptAt: new Date('2026-12-16T15:00:00Z'),
       };
     case 'card_expiring':
-      return { expMonth: 11, expYear: 2026, chargeDate: new Date('2027-01-13T15:00:00Z') };
+      return { expMonth: 12, expYear: 2026, chargeDate: new Date('2027-01-13T15:00:00Z') };
     case 'password_reset':
       return { actionUrl: emails.setPasswordUrl('sample-token', 'reset'), purpose: 'reset' };
     case 'canceled':
@@ -2156,6 +2347,9 @@ function sampleData(kind, { contract } = {}) {
       return { amountCents: 3728, dueAt: new Date('2026-12-20T15:00:00Z'), invoiceUrl: 'https://invoice.stripe.com/i/sample' };
     case 'security_notice':
       return { what: 'contacts', at: new Date('2026-12-14T15:05:00Z'), recipientName: signer };
+    case 'agreement_withdrawn':
+      // A real contract in the preview shows the date it was sent.
+      return contract && contract.envelope && contract.envelope.sentAt ? {} : { sentAt: new Date('2026-12-01T15:00:00Z') };
     default:
       return {};
   }
@@ -2196,7 +2390,7 @@ const GROUP_NAMES = {
   packages: 'Packages on offer (list, configured prices)',
   contract: 'Agreement',
   signing: 'Signing',
-  monitoring: 'Monitoring start',
+  monitoring: 'Monitoring start and end',
   limits: 'Limits and notice periods',
   fees: 'Fees',
   cancel: 'Cancellation',
@@ -2206,6 +2400,7 @@ const GROUP_NAMES = {
   links: 'Links',
   sign: 'Signing request',
   reminder: 'Reminder',
+  withdrawn: 'Withdrawn agreement',
   submission: 'Setup submission',
   request: 'Portal request',
   security: 'Security notice',
@@ -2231,6 +2426,8 @@ const DESCRIPTIONS = {
   'brand.monitoringCentrePhone': 'Monitoring centre phone number',
   'brand.centrePhone': 'Monitoring centre phone, or the company phone when none is set',
   'brand.officeHours': 'Office hours',
+  'brand.monitoringCentreCertification':
+    'The monitoring centre\'s listing, completing "The monitoring centre is …" (Settings → Branding; blank unless the centre holds it)',
   'brand.phone': 'Customer phone number',
   'brand.phoneDigits': 'Phone number digits only (tel: links)',
   'brand.emergencyNumber': 'Emergency number (911)',
@@ -2245,6 +2442,7 @@ const DESCRIPTIONS = {
   'property.closingDate': 'Closing date',
   'client.isLot': 'A builder lot client (use with {{#if}})',
   'client.isCustom': 'A client without a builder lot (use with {{#if}})',
+  'client.pinsRequired': 'We hold the keypad PINs: lot clients, and custom clients when we program their panel (use with {{#if}})',
   'client.address': 'Service address on one line (the property label when no address is on file)',
   'account.number': 'Monitoring account number (prefix + counter from Settings, e.g. AK00042)',
   'account.installedOn': 'Installation date',
@@ -2272,6 +2470,8 @@ const DESCRIPTIONS = {
   'signing.placeText': 'Where the agreement was signed (direct agreements)',
   'monitoring.startedAt': 'Date monitoring started',
   'monitoring.startText': 'The start date, or when monitoring will start',
+  'monitoring.ending': 'A cancellation is scheduled (use with {{#if}})',
+  'monitoring.endsAt': 'Date the scheduled cancellation ends monitoring',
   'limits.maxContacts': 'Most emergency contacts allowed',
   'limits.retentionDays': 'Days after the agreement ends before contacts and codes are deleted',
   'fees.falseAlarmText': 'False-alarm fee text (Settings → Agreement & legal)',
@@ -2296,6 +2496,7 @@ const DESCRIPTIONS = {
   'payment.nextAttempt': 'Next automatic retry date',
   'payment.invoiceUrl': 'Stripe hosted invoice link',
   'links.portal': 'Homeowner portal',
+  'links.portalBilling': 'Billing page of the homeowner portal (Update card, Payment reminders)',
   'links.pay': 'Portal pay page (password protected)',
   'links.payNow': 'Magic pay link (no password; welcome and pay-link emails)',
   'links.action': 'The personal link of this email (create password / log in / reset)',
@@ -2303,12 +2504,16 @@ const DESCRIPTIONS = {
   'links.setup': 'Portal page for contacts and codes',
   'links.invoice': 'Hosted invoice link (payment confirmation)',
   'links.contractAdmin': 'Admin page of the agreement (staff emails)',
+  'withdrawn.sentAt': 'Date the withdrawn agreement was sent for signing',
+  'withdrawn.at': 'Date it was withdrawn',
+  'withdrawn.replaced': 'A new agreement replaces it (use with {{#if}})',
   'sign.expiresAt': 'Date the signing link stops working',
   'security.whatText': 'What changed ("Your emergency contacts were changed")',
   'security.at': 'When it changed',
   'codes.passcode': 'Passcode phrase for the monitoring centre',
   'codes.duressPhrase': 'Duress word',
   'codes.duressPin': 'Duress PIN',
+  'codes.pinsRequired': 'The sheet has a keypad PIN section (use with {{#if}})',
   'dates.today': "Today's date",
   'dates.year': 'Current year',
   'settings.payLinkTtlDays': 'Days a pay link stays valid',
@@ -2387,6 +2592,7 @@ const HELPERS = [
   { name: 'upper', usage: '{{upper account.number}}', description: 'Upper case' },
   { name: 'lower', usage: '{{lower homeowner.primary.email}}', description: 'Lower case' },
   { name: 'default', usage: '{{default system.sensors "not recorded"}}', description: 'Fallback text when the value is blank' },
+  { name: 'sentence', usage: 'Office hours: {{sentence brand.officeHours}}', description: 'Ends a sentence with the value: adds the final period only when it does not already end in . ! or ?' },
   { name: 'if / each', usage: '{{#if flags.hasPassword}}…{{else}}…{{/if}}  {{#each plan.rows}}{{label}}{{/each}}', description: 'Conditions and lists' },
   { name: 'each with separators', usage: '{{#each packages}}{{label}} ({{unit}}/month){{#unless @last}} or {{/unless}}{{/each}}', description: 'List items joined by a word' },
 ];
@@ -2459,6 +2665,7 @@ module.exports = {
   renderText,
   renderHtml,
   validateTemplate,
+  unknownPaths,
   getTemplate,
   listTemplates,
   saveTemplate,
@@ -2496,6 +2703,7 @@ module.exports = {
   SAMPLE_ACCOUNT,
   sampleContract,
   sampleCodes,
+  pinsRequiredFor,
   samplePayment,
   sampleSetting,
   sampleData,

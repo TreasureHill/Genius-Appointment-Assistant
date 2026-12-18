@@ -202,7 +202,13 @@ const ACTION_GUARDS = Object.freeze({
   cancel: (c) => ['sent', ...SIGNED_LIVE].includes(st(c)) || (st(c) === 'canceled' && cancelToFinish(c)),
   sync_stripe: (c) => Boolean(c && c.billing && c.billing.customerId) && [...SIGNED_LIVE, 'canceled'].includes(st(c)),
   // §8.6: staff mark the monitoring live once, on a signed current contract.
-  monitoring_live: (c) => SIGNED_LIVE.includes(st(c)) && c.isCurrent !== false && !c.monitoringStartedAt,
+  // A signed one already cancelled, while its cancellation is still to
+  // finish, may get its real (past) start date: the late-start check of that
+  // cancel reads it (R1-07; the route then requires the day and sends no email).
+  monitoring_live: (c) =>
+    c.isCurrent !== false &&
+    !c.monitoringStartedAt &&
+    (SIGNED_LIVE.includes(st(c)) || (st(c) === 'canceled' && Boolean(c.signedAt) && cancelToFinish(c))),
   // §7.4: "Copy given to the client?" after an in-person / paper signing.
   copy_received: (c) => [...SIGNED_LIVE, 'canceled'].includes(st(c)) && Boolean(c.signedAt),
   // Monitoring v2 — the alarm account. A live contract (not dead, not replaced)

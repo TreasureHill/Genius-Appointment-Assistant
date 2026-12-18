@@ -614,11 +614,12 @@ function payNowFor(c, payments = []) {
 /**
  * The homeowner-safe view of one signed contract (pure).
  * @param {object} c lean contract
- * @param {{payments?: object[], documents?: object[], setting?: object, ownedIds?: Set<string>}} [o]
+ * @param {{payments?: object[], documents?: object[], setting?: object, ownedIds?: Set<string>, cardShared?: boolean}} [o]
  *   ownedIds: the user's contract ids (replacedBy / regeneratedFrom are only
  *   linked when they are this user's too)
+ *   cardShared: the Stripe customer is another household's too (no "Update card")
  */
-function publicContract(c, { payments = [], documents = [], setting = null, ownedIds = null, now = new Date() } = {}) {
+function publicContract(c, { payments = [], documents = [], setting = null, ownedIds = null, now = new Date(), cardShared = false } = {}) {
   const b = c.billing || {};
   const alarm = (setting && setting.alarm) || {};
   const system = (c.alarm && c.alarm.system) || {};
@@ -669,7 +670,10 @@ function publicContract(c, { payments = [], documents = [], setting = null, owne
     },
     actions: {
       checkout: canPerform('checkout', c) && Boolean(env.stripe.billable),
-      manageCard: Boolean(b.customerId) && Boolean(env.stripe.configured),
+      // Not when the Stripe customer is another household's too: the billing
+      // portal refuses then (cardSharedWithOtherHousehold), and the page says
+      // how to reach us instead.
+      manageCard: Boolean(b.customerId) && Boolean(env.stripe.configured) && !cardShared,
     },
     paymentsConfigured: Boolean(env.stripe.billable),
     payments: visiblePayments.map(publicPayment),
@@ -1288,7 +1292,8 @@ router.post('/me/password', requireFullPortalScope, ...passwordLimits, route(asy
   await checkPassword(req, res, body.currentPassword, { field: 'currentPassword' });
   let pw;
   try {
-    pw = portalTokens.assertPasswordOk(body.newPassword);
+    // Same rules as the set-password link, the email check included.
+    pw = portalTokens.assertPasswordOk(body.newPassword, { email: user.email });
   } catch (err) {
     err.field = 'newPassword';
     throw err;
@@ -1349,8 +1354,25 @@ router.get('/contracts/:id', route(async (req, res) => {
   const seen = new Set();
   const latestDocs = documents.filter((d) => (seen.has(d.kind) ? false : seen.add(d.kind)));
   const ownedIds = new Set((req.portalUser.contracts || []).map(idStr));
-  return res.json(publicContract(c, { payments, documents: latestDocs, setting, ownedIds, now: deps.now() }));
+  const cardShared = await cardSharedWithOtherHousehold(c);
+  return res.json(publicContract(c, { payments, documents: latestDocs, setting, ownedIds, now: deps.now(), cardShared }));
 }));
+
+// Stripe's billing portal shows the customer's saved card and every invoice
+// on it, so billing.createBillingPortalSession refuses a customer another
+// household owns or is billed on (§3.6). The page hides "Update card" then
+// and says how to reach us. A failed lookup hides it too.
+async function cardSharedWithOtherHousehold(c) {
+  const b = c.billing || {};
+  if (!b.customerId || !env.stripe.configured) return false;
+  try {
+    const share = await deps.billing().customerShare(c);
+    return Boolean(share && (share.inherited || share.otherBilling));
+  } catch (err) {
+    console.warn('[portal] card check failed; Update card hidden', err.message);
+    return true;
+  }
+}
 
 router.post('/contracts/:id/checkout', route(async (req, res) => {
   const c = await loadOwnedContract(req, { lean: false });

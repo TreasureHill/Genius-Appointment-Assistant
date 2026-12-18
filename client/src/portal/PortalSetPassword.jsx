@@ -3,8 +3,8 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import Icon from './icons.jsx';
 import { papi } from './portalApi.js';
 import { PortalAuthFrame } from './PortalShell.jsx';
-import { errText, readHashToken, safeReturnPath, stripHash, useBrand, usePortalAuth, usePortalTitle } from './portalAuth.jsx';
-import { Field, PasswordInput, PasswordRule, Spinner, describedBy } from './ui.jsx';
+import { errField, errText, readHashToken, safeReturnPath, stripHash, useBrand, usePortalAuth, usePortalTitle } from './portalAuth.jsx';
+import { Field, NEW_PASSWORD_HINT, PasswordInput, PasswordRule, Spinner, describedBy, updateThenFocus } from './ui.jsx';
 
 const MIN_PASSWORD_LENGTH = 10; // server: portalTokens.MIN_PASSWORD_LENGTH
 const MAX_PASSWORD_LENGTH = 200;
@@ -87,15 +87,18 @@ export default function PortalSetPassword({ mode = 'set' }) {
       const r = await setPassword(mode, token, pw, linkNext || undefined);
       nav(safeReturnPath(r && r.next) || '/portal', { replace: true });
     } catch (err) {
-      setBusy(false);
       if (err.message === 'invalid_token') {
+        setBusy(false);
         setPhase('expired');
-      } else if (err.message === 'weak_password') {
-        setErrors({ ...errs, pw: errText(err) });
-        if (pwRef.current) pwRef.current.focus();
-      } else {
-        setErrors({ ...errs, form: errText(err) });
+        return;
       }
+      // The server's own words for a password it refuses (too common, your
+      // email address...), next to the field.
+      const onPassword = err.message === 'weak_password' || errField(err) === 'password';
+      updateThenFocus(() => {
+        setBusy(false);
+        setErrors(onPassword ? { ...errs, pw: errText(err) } : { ...errs, form: errText(err) });
+      }, pwRef);
     }
   }
 
@@ -160,7 +163,7 @@ export default function PortalSetPassword({ mode = 'set' }) {
         />
         <PasswordRule id="portal-new-password-rule" value={pw} min={MIN_PASSWORD_LENGTH} />
         <p className="pt-hint" id="portal-new-password-hint">
-          A short sentence is easy to remember and hard to guess.
+          {NEW_PASSWORD_HINT}
         </p>
       </Field>
       <Field id="portal-new-password2" label="New password again" error={errors.pw2}>

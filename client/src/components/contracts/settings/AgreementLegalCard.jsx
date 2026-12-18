@@ -263,7 +263,10 @@ export default function AgreementLegalCard({ alarm = {}, onSaved, onDirty, onNav
         <div className="cts-status-tile">
           <div className="cts-status-label">Lawyer review</div>
           <div className="cts-status-value">{approval.lawyerReviewed ? 'Reviewed' : 'Not recorded'}</div>
-          <div className="cts-status-sub">{approval.lawyerReviewed && approval.reviewedOn ? `On ${dayText(approval.reviewedOn, 'UTC')}` : 'Add it when you publish.'}</div>
+          {/* Once published, the review record is still kept below (R4-14). */}
+          <div className="cts-status-sub">
+            {approval.lawyerReviewed && approval.reviewedOn ? `On ${dayText(approval.reviewedOn, 'UTC')}` : published ? 'Record it below.' : 'Add it when you publish.'}
+          </div>
         </div>
         <div className="cts-status-tile">
           <div className="cts-status-label">Company details</div>

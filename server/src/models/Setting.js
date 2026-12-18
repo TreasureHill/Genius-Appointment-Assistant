@@ -209,6 +209,12 @@ const SettingSchema = new mongoose.Schema(
         monitoringCentrePhone: { type: String, default: '' },
         monitoringCentrePhoneDigits: { type: String, default: '' },
         officeHours: { type: String, default: '' },
+        // The centre's listing, completing "The monitoring centre is …" on
+        // the agreement (e.g. "listed by ULC for residential intrusion alarm
+        // monitoring under CAN/ULC-S301"). Blank = the agreement says nothing
+        // about certification (docs/legal/ontario-monitoring-clauses.md §4:
+        // only a true statement may be printed).
+        monitoringCentreCertification: { type: String, default: '' },
       },
       // Monitoring account numbers ("AK84501"): prefix + zero-padded counter.
       // Only ever $inc'd (services/contracts/alarmAccount.js).

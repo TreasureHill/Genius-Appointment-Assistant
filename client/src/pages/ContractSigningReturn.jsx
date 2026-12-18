@@ -16,8 +16,16 @@ import '../components/contracts/ct-admin.css';
 // representative who countersigns (docs/clients-portal-design.md §7.4), or a
 // staff member back from a remote agreement's countersignature. The event
 // is display-only (anyone can type it into the address bar), so the real
-// status comes from the server: POST /refresh up to 12 times in 60 s
-// (§7.6), falling back to a plain read. Rendered outside the staff layout
+// status comes from the server (§7.6, A6). DocuSign allows one status check
+// per envelope every 15 minutes, except the one check a return from a
+// signing this server opened earns: POST /refresh {returnFor, event} asks
+// for it (again 5 s later while the server says it is a few seconds too
+// soon), then the page only re-reads the contract (GET, which DocuSign
+// Connect keeps current) every 5 s for up to a minute. The return event
+// moves the screen on meanwhile: the signer who came back with
+// signing_complete counts as signed here, so the next client or the
+// countersignature opens at once; the server and DocuSign still decide
+// (an out-of-turn view is refused). Rendered outside the staff layout
 // (App.jsx): a client may be holding the device, so leaving for the staff
 // app goes through a "Staff only" confirmation.
 //
@@ -37,6 +45,10 @@ const EVENT_TEXT = {
 };
 const POLL_MS = 5_000;
 const POLLS = 12;
+// A return check refused as "too soon" by at most this many seconds is the
+// 5-second spacing between checks: ask again on the next poll. Longer waits
+// are the 15-minute limit (the server did not open that session): stop.
+const RETURN_RETRY_S = 6;
 const DONE = new Set(['signed', 'completed']);
 
 function officeDay(d = new Date()) {
@@ -66,12 +78,19 @@ export default function ContractSigningReturn() {
   useEffect(() => {
     let live = true;
     let n = 0;
+    // The one DocuSign check this return earns (nothing to ask without a
+    // returning recipient).
+    let asked = !back;
     async function tick() {
       try {
-        // In-person envelopes out for signature have a short refresh
-        // throttle, so each poll asks DocuSign; a refused refresh (DocuSign
-        // down) falls back to a plain read.
-        const detail = await api.post(`/api/contracts/${id}/refresh`, {}).catch(() => api.get(`/api/contracts/${id}`));
+        let detail = null;
+        if (!asked) {
+          detail = await api.post(`/api/contracts/${id}/refresh`, { returnFor: back, event }).catch(() => null);
+          const r = detail && detail.refresh;
+          const wait = r && r.envelope && r.envelope.throttled ? Number(r.envelope.retryAfter) || 0 : 0;
+          if (!(r && r.reason === 'too_soon' && wait <= RETURN_RETRY_S)) asked = true;
+        }
+        if (!detail) detail = await api.get(`/api/contracts/${id}`);
         if (!live) return;
         setD(detail);
         const c = detail.contract;
@@ -133,7 +152,11 @@ export default function ContractSigningReturn() {
   const waiting = c
     ? (c.purchasers || []).filter((p) => p.signs !== false && p.clientUserId && String(p.recipientId) !== justSigned && !DONE.has(p.signStatus) && p.signStatus !== 'declined')
     : [];
-  const companyNext = Boolean(c && c.status === 'sent' && st && st.companyTurn && !(companyBack && justSigned));
+  // Every client has signed, the one who just came back included (A6): the
+  // countersignature opens without waiting for DocuSign's confirmation.
+  const signers = c ? (c.purchasers || []).filter((p) => p.signs !== false) : [];
+  const clientsDone = signers.length > 0 && signers.every((p) => DONE.has(p.signStatus) || (String(p.recipientId) === justSigned && p.signStatus !== 'declined'));
+  const companyNext = Boolean(c && c.status === 'sent' && st && st.hasCompany && !st.companyDone && clientsDone && !(companyBack && justSigned));
   const mine = Boolean(user && cs.userId && String(cs.userId) === String(user.id));
   const a = (d && d.actions) || {};
   const signedNow = c && ['awaiting_payment', 'active', 'past_due', 'unpaid'].includes(c.status);

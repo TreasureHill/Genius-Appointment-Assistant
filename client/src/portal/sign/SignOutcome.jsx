@@ -7,9 +7,9 @@ import { CallLine, CenterCard, SignedNextSteps } from './SignParts.jsx';
 
 // Where a signer stands after signing (POST /api/portal/sign/return, §7.2):
 // signed, waiting for the other signer (or the company's countersignature),
-// signed but DocuSign still confirming, declined, not finished, or no longer
-// available. Shared by the review page (a link that was already used) and
-// the page DocuSign returns to.
+// signed but DocuSign still confirming, declined (or declined and still being
+// recorded), not finished, or no longer available. Shared by the review page
+// (a link that was already used) and the page DocuSign returns to.
 
 // DocuSign's return events that are not a signature.
 const NOT_FINISHED_TEXT = {
@@ -21,6 +21,7 @@ const NOT_FINISHED_TEXT = {
   id_check_failed: 'The identity check did not go through. Nothing was signed.',
   access_code_failed: 'The access code was not accepted. Nothing was signed.',
   fax_pending: 'Signing by fax is not used for this agreement. Nothing was signed.',
+  decline: 'You chose not to sign. Nothing was signed.',
 };
 
 function AccountLink({ variant = 'primary' }) {
@@ -45,6 +46,7 @@ export default function SignOutcome({ outcome, event = '', checking = false, onC
     waiting_for_others: 'Waiting for the other signer',
     signed_pending: 'Confirming your signature',
     declined: 'Agreement declined',
+    declined_pending: 'Agreement declined',
     not_finished: 'Not signed yet',
     not_available: 'Agreement not available',
   };
@@ -110,6 +112,18 @@ export default function SignOutcome({ outcome, event = '', checking = false, onC
       <CenterCard icon="info" title="You declined the agreement">
         <p className="pt-lead">We let {brand.companyName} know. If this was a mistake, or you would like a different agreement, call us.</p>
         <CallLine prefix="" />
+      </CenterCard>
+    );
+  }
+
+  // Declined in DocuSign; our copy catches up within minutes. Nothing to
+  // return to.
+  if (state === 'declined_pending') {
+    return (
+      <CenterCard icon="info" title="You chose not to sign">
+        <p className="pt-lead">We are recording your answer and will let {brand.companyName} know. Nothing was signed.</p>
+        <p className="pt-muted">You can close this page.</p>
+        <CallLine prefix="Was this a mistake, or would you like a different agreement?" />
       </CenterCard>
     );
   }

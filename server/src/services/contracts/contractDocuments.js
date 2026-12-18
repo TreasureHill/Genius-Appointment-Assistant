@@ -378,18 +378,30 @@ async function loadContract(contract) {
   return c;
 }
 
+// The request details an audit event may carry (the routes' clientMeta(req):
+// IP and browser), cut to the same lengths; anything else is dropped.
+function requestMeta(meta) {
+  const m = meta && typeof meta === 'object' ? meta : {};
+  const out = {};
+  if (m.ip) out.ip = String(m.ip).slice(0, 64);
+  if (m.userAgent) out.userAgent = String(m.userAgent).slice(0, 200);
+  return out;
+}
+
 /**
  * Render one generated document to a PDF Buffer. Nothing is stored.
  * A code sheet needs the codes and the account number; when a person asks for
- * it the reveal is audited (codes_viewed via 'code_sheet').
+ * it the reveal is audited (codes_viewed via 'code_sheet', with the request's
+ * IP and browser from `meta`).
  * @param {'code_sheet'|'welcome_packet'} kind
  * @param {string|object} contract id or lean contract
- * @param {{actor?: string, actorName?: string, log?: boolean, verbal?: boolean}} [opts]
+ * @param {{actor?: string, actorName?: string, log?: boolean, verbal?: boolean, meta?: {ip?: string, userAgent?: string}}} [opts]
  *   log:false when the caller stores (and logs) it; verbal:false leaves the
- *   spoken words (passcode, duress word) off a code sheet (§4.6 `?verbal=0`)
+ *   spoken words (passcode, duress word) off a code sheet (§4.6 `?verbal=0`);
+ *   meta = the routes' clientMeta(req), for the audit events
  * @throws not_found | invalid_state (code sheet without codes / account) | not_available (templates missing)
  */
-async function renderGenerated(kind, contract, { actor = 'system', actorName = '', log = true, verbal = true } = {}) {
+async function renderGenerated(kind, contract, { actor = 'system', actorName = '', log = true, verbal = true, meta = null } = {}) {
   const spec = specFor(kind);
   const c = await loadContract(contract);
   const setting = plainObj(await deps.getSetting());
@@ -401,10 +413,15 @@ async function renderGenerated(kind, contract, { actor = 'system', actorName = '
       throw contractError('invalid_state', 'Assign the monitoring account number before printing the code sheet');
     }
     try {
-      codes = await deps.codes().revealCodes(c._id, { actor, actorName, audit: PERSON_ACTORS.has(actor), via: 'code_sheet' });
+      codes = await deps.codes().revealCodes(c._id, { actor, actorName, audit: false, via: 'code_sheet' });
     } catch (err) {
       if (err && err.code === 'not_found') throw contractError('invalid_state', 'Generate the panel codes before printing the code sheet');
       throw err;
+    }
+    // A person asked for it: the reveal is audited with who, how and from
+    // where (the IP and browser of the request, as the reveal route does).
+    if (PERSON_ACTORS.has(actor)) {
+      await deps.codes().auditCodesViewed(c._id, { actor, actorName, via: 'code_sheet', version: codes && codes.version, meta: requestMeta(meta) });
     }
     // Without the spoken words the sheet can be kept by the panel: the PINs
     // stay, the passcode and duress word are never drawn (the template's
@@ -426,7 +443,7 @@ async function renderGenerated(kind, contract, { actor = 'system', actorName = '
       actorName,
       message: `${spec.label} generated (not stored)`,
       // The audit says whether the spoken words were printed.
-      meta: { kind, stored: false, ...(spec.needsCodes && verbal === false ? { verbal: false } : {}) },
+      meta: { kind, stored: false, ...(spec.needsCodes && verbal === false ? { verbal: false } : {}), ...requestMeta(meta) },
     });
   }
   return pdf;
@@ -435,7 +452,8 @@ async function renderGenerated(kind, contract, { actor = 'system', actorName = '
 /**
  * Code sheet PDF (audited reveal for a person actor; logs document_generated).
  * @param {string|object} contract id or lean contract
- * @param {{actor?: string, actorName?: string, log?: boolean, verbal?: boolean}} [opts] verbal:false = no spoken words
+ * @param {{actor?: string, actorName?: string, log?: boolean, verbal?: boolean, meta?: object}} [opts]
+ *   verbal:false = no spoken words; meta = clientMeta(req) (IP, browser) for the audit
  * @returns {Promise<Buffer>}
  */
 function renderCodeSheet(contract, opts = {}) {
@@ -460,11 +478,11 @@ const MONITORED_STATUSES = new Set(['active', 'past_due']);
  * account number and a monitoring start date: anything else would be a letter
  * an insurer could rely on wrongly.
  * @param {string|object} contract id or lean contract
- * @param {{actor?: string, actorName?: string, log?: boolean}} [opts]
+ * @param {{actor?: string, actorName?: string, log?: boolean, meta?: object}} [opts] meta = clientMeta(req) for the event
  * @returns {Promise<Buffer>}
  * @throws not_found | invalid_state | not_available (templates missing)
  */
-async function renderProofOfMonitoring(contract, { actor = 'system', actorName = '', log = true } = {}) {
+async function renderProofOfMonitoring(contract, { actor = 'system', actorName = '', log = true, meta = null } = {}) {
   const c = await loadContract(contract);
   if (!MONITORED_STATUSES.has(c.status) || c.isCurrent === false) {
     throw contractError('invalid_state', 'A proof of monitoring letter is only available for an active, monitored contract');
@@ -489,7 +507,7 @@ async function renderProofOfMonitoring(contract, { actor = 'system', actorName =
       actor,
       actorName,
       message: 'Proof of monitoring generated (not stored)',
-      meta: { kind: 'proof_of_monitoring', stored: false },
+      meta: { kind: 'proof_of_monitoring', stored: false, ...requestMeta(meta) },
     });
   }
   return pdf;
@@ -587,12 +605,13 @@ async function storeGeneratedDocument(contract, kind, buffer, { actor = 'system'
 /**
  * Render (+ store unless store:false) one document. One document_generated
  * event either way. A code sheet is never stored (§4.6: generated on demand,
- * each generation audited), whatever `store` says.
+ * each generation audited), whatever `store` says. meta = clientMeta(req)
+ * (IP, browser) for the code sheet's codes_viewed and the event.
  * @returns {Promise<{buffer: Buffer, document: object|null}>}
  */
-async function generateDocument(contract, kind, { actor = 'system', actorName = '', store = true } = {}) {
+async function generateDocument(contract, kind, { actor = 'system', actorName = '', store = true, meta = null } = {}) {
   const keep = Boolean(store) && kind !== 'code_sheet';
-  const buffer = await renderGenerated(kind, contract, { actor, actorName, log: !keep });
+  const buffer = await renderGenerated(kind, contract, { actor, actorName, log: !keep, meta });
   const document = keep ? await storeGeneratedDocument(contract, kind, buffer, { actor, actorName }) : null;
   return { buffer, document };
 }

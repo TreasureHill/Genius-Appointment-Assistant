@@ -380,7 +380,7 @@ function renderDeps(rec, { contract = sampleContract(), templates, codesMod, doc
     ContractDocument: () => ContractDocument,
     getSetting: async () => SETTING,
     logContractEvent: async (ev) => rec.events.push(ev),
-    codes: () => codesMod || { revealCodes: async (id, o) => ({ ...CODES, audit: o.audit }) },
+    codes: () => codesMod || { revealCodes: async (id, o) => ({ ...CODES, audit: o.audit }), auditCodesViewed: async (id, o) => rec.audits && rec.audits.push({ id, ...o }) },
     templates:
       templates ||
       (() => ({
@@ -394,7 +394,7 @@ function renderDeps(rec, { contract = sampleContract(), templates, codesMod, doc
     dbReady: () => true,
   };
 }
-const makeRec = () => ({ updates: [], docs: [], events: [], renders: [], emails: [] });
+const makeRec = () => ({ updates: [], docs: [], events: [], renders: [], emails: [], audits: [] });
 const noCodeValuesIn = (obj) => {
   const s = JSON.stringify(obj);
   for (const v of ['Blue Kettle', 'Paper Lantern', '7391', '2580', '1593']) assert.ok(!s.includes(v), `code value ${v} leaked: ${s.slice(0, 160)}`);
@@ -403,22 +403,30 @@ const noCodeValuesIn = (obj) => {
 t('renderCodeSheet for a person is an audited reveal (via code_sheet); passes blocks + logo to templates; logs document_generated {kind} only', async () => {
   const rec = makeRec();
   const revealCalls = [];
+  const audits = [];
   const codesMod = {
     revealCodes: async (id, o) => {
       revealCalls.push(o);
       return CODES;
     },
+    auditCodesViewed: async (id, o) => audits.push({ id, ...o }),
   };
   await withDeps(contractDocuments, renderDeps(rec, { codesMod }), async () => {
     const pdf = await contractDocuments.renderCodeSheet('c1', { actor: 'user', actorName: 'office.example' });
     assert.strictEqual(pdf, PDF);
-    assert.deepStrictEqual(revealCalls, [{ actor: 'user', actorName: 'office.example', audit: true, via: 'code_sheet' }]);
+    // The values are read without an audit of their own; the reveal is then
+    // audited once, by who asked (E2: with the request's IP and browser).
+    assert.deepStrictEqual(revealCalls, [{ actor: 'user', actorName: 'office.example', audit: false, via: 'code_sheet' }]);
+    assert.deepStrictEqual(audits, [{ id: 'c1', actor: 'user', actorName: 'office.example', via: 'code_sheet', version: 1, meta: {} }]);
     // An unattended system render is not a reveal to anyone.
     await contractDocuments.renderCodeSheet('c1', { actor: 'system' });
     assert.deepStrictEqual(revealCalls[1], { actor: 'system', actorName: '', audit: false, via: 'code_sheet' });
+    assert.strictEqual(audits.length, 1, 'no codes_viewed for the system');
     await contractDocuments.renderCodeSheet('c1', { actor: 'homeowner', actorName: 'jordan@example.com' });
-    assert.strictEqual(revealCalls[2].audit, true);
+    assert.strictEqual(audits.length, 2);
+    assert.strictEqual(audits[1].actor, 'homeowner');
     revealCalls.length = 0;
+    audits.length = 0;
     rec.events.length = 0;
     rec.renders.length = 0;
     await contractDocuments.renderCodeSheet('c1', { actor: 'user', actorName: 'office.example' });
@@ -445,6 +453,7 @@ t('renderCodeSheet verbal:false (§4.6 ?verbal=0): the PINs stay, the passcode a
       revealCalls.push(o);
       return CODES;
     },
+    auditCodesViewed: async () => {},
   };
   await withDeps(contractDocuments, renderDeps(rec, { codesMod }), async () => {
     await contractDocuments.renderCodeSheet('c1', { actor: 'homeowner', actorName: 'jordan@example.com', verbal: false });
@@ -462,6 +471,55 @@ t('renderCodeSheet verbal:false (§4.6 ?verbal=0): the PINs stay, the passcode a
     // the welcome packet has no spoken words to leave out
     await contractDocuments.renderWelcomePacket('c1', { verbal: false });
     assert.deepStrictEqual(rec.events[1].meta, { kind: 'welcome_packet', stored: false });
+  });
+});
+t('E2: the code sheet reveal and the generated-document events carry the request IP and browser (clientMeta), cut to length; nothing else from meta', async () => {
+  const rec = makeRec();
+  const audits = [];
+  const codesMod = {
+    revealCodes: async () => CODES,
+    auditCodesViewed: async (id, o) => audits.push({ id, ...o }),
+  };
+  const meta = { ip: '203.0.113.7', userAgent: `Mozilla/5.0 (Example) ${'x'.repeat(300)}`, cookie: 'secret', passcode: 'Blue Kettle' };
+  await withDeps(contractDocuments, renderDeps(rec, { codesMod }), async () => {
+    await contractDocuments.renderCodeSheet('c1', { actor: 'user', actorName: 'office.example', meta });
+    assert.strictEqual(audits.length, 1);
+    assert.deepStrictEqual(Object.keys(audits[0].meta), ['ip', 'userAgent']);
+    assert.strictEqual(audits[0].meta.ip, '203.0.113.7');
+    assert.strictEqual(audits[0].meta.userAgent.length, 200);
+    assert.ok(audits[0].meta.userAgent.startsWith('Mozilla/5.0 (Example)'));
+    const ev = rec.events.find((e) => e.type === 'document_generated');
+    assert.deepStrictEqual(ev.meta, { kind: 'code_sheet', stored: false, ip: '203.0.113.7', userAgent: audits[0].meta.userAgent });
+    noCodeValuesIn(rec.events);
+    noCodeValuesIn(audits.map((a) => a.meta));
+    // generateDocument passes it through; a stored welcome packet logs as before.
+    rec.events.length = 0;
+    await contractDocuments.generateDocument('c1', 'code_sheet', { actor: 'user', actorName: 'office.example', meta: { ip: '198.51.100.2' } });
+    assert.deepStrictEqual(audits[1].meta, { ip: '198.51.100.2' });
+    assert.deepStrictEqual(rec.events[0].meta, { kind: 'code_sheet', stored: false, ip: '198.51.100.2' });
+    rec.events.length = 0;
+    await contractDocuments.generateDocument('c1', 'welcome_packet', { actor: 'user', store: false, meta: { ip: '198.51.100.3', userAgent: 'Example/1.0' } });
+    assert.deepStrictEqual(rec.events[0].meta, { kind: 'welcome_packet', stored: false, ip: '198.51.100.3', userAgent: 'Example/1.0' });
+    // No meta, or junk: nothing extra.
+    rec.events.length = 0;
+    await contractDocuments.renderCodeSheet('c1', { actor: 'user', meta: 'not an object' });
+    assert.deepStrictEqual(audits[2].meta, {});
+    assert.deepStrictEqual(rec.events[0].meta, { kind: 'code_sheet', stored: false });
+  });
+});
+t('E2: a failed audit write fails the code sheet: no PDF without its codes_viewed event', async () => {
+  const rec = makeRec();
+  const codesMod = {
+    revealCodes: async () => CODES,
+    auditCodesViewed: async () => {
+      throw new Error('db down');
+    },
+  };
+  await withDeps(contractDocuments, renderDeps(rec, { codesMod }), async () => {
+    await assert.rejects(contractDocuments.renderCodeSheet('c1', { actor: 'user', actorName: 'office.example' }), /db down/);
+    assert.strictEqual(rec.renders.length, 0, 'nothing rendered');
+    // An unattended render does not audit, so it is not affected.
+    assert.strictEqual(await contractDocuments.renderCodeSheet('c1', { actor: 'system' }), PDF);
   });
 });
 t('the rendered documents see the completion-time defaults (call list from purchasers, install defaults) without changing the contract', async () => {
@@ -504,6 +562,9 @@ t('renderProofOfMonitoring: only for a current, monitored contract with an accou
     assert.strictEqual(rec.docs.length, 0, 'never stored');
     await contractDocuments.renderProofOfMonitoring('c1', { log: false });
     assert.strictEqual(rec.events.length, 1);
+    // E2: the request's IP and browser go on the event when the route passes them.
+    await contractDocuments.renderProofOfMonitoring('c1', { actor: 'homeowner', actorName: 'jordan@example.com', meta: { ip: '203.0.113.9', userAgent: 'Example/2.0', other: 'x' } });
+    assert.deepStrictEqual(rec.events[1].meta, { kind: 'proof_of_monitoring', stored: false, ip: '203.0.113.9', userAgent: 'Example/2.0' });
   });
   // past due is still monitored, and the letter never says so
   const late = live();

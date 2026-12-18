@@ -1192,7 +1192,8 @@ t('POST /:id/cancel-email: staff send the cancellation email again (forced) once
   hooks.cancelEmailResult = { ok: false, error: 'resend_not_configured' };
   r = await call('POST', `/${ended._id}/cancel-email`, {});
   assert.strictEqual(r.status, 200);
-  assert.deepStrictEqual(r.json.email, { ok: false, error: 'resend_not_configured' });
+  // With the reason code the page words (R4-05).
+  assert.deepStrictEqual(r.json.email, { ok: false, error: 'resend_not_configured', reason: 'resend_not_configured' });
   assert.strictEqual(rec.cancelEmails.length, 4);
 });
 
@@ -1223,7 +1224,7 @@ t('POST /:id/monitoring-live: once, on a signed current agreement; the monitorin
   r = await call('POST', `/${other._id}/monitoring-live`, { startedOn: '2026-12-05' });
   assert.strictEqual(r.status, 200);
   assert.strictEqual(rowOf(other).monitoringStartedAt.toISOString(), '2026-12-05T12:00:00.000Z');
-  assert.deepStrictEqual(r.json.email, { ok: false, error: 'Email provider unavailable' });
+  assert.deepStrictEqual(r.json.email, { ok: false, error: 'Email provider unavailable', reason: 'provider_error' });
   delete hooks.emailError;
   // Not signed / replaced: refused.
   assert.strictEqual((await call('POST', `/${addContract()._id}/monitoring-live`, {})).status, 409);

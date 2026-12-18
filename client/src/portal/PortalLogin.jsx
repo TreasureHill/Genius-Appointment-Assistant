@@ -3,7 +3,7 @@ import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react
 import Icon from './icons.jsx';
 import { PortalAuthFrame } from './PortalShell.jsx';
 import { errText, isPayScope, safeReturnPath, useBrand, usePortalAuth, usePortalTitle } from './portalAuth.jsx';
-import { Notice, PasswordInput, Spinner } from './ui.jsx';
+import { Notice, PasswordInput, Spinner, updateThenFocus } from './ui.jsx';
 
 // /portal/login. `?next=` (a portal page the session was lost on, kept by
 // PortalProtected and the session-expiry handler) is sent to the server and
@@ -51,10 +51,11 @@ export default function PortalLogin() {
       const r = await login(email.trim(), password, next || undefined);
       nav(next || safeReturnPath(r && r.next) || '/portal', { replace: true });
     } catch (err) {
-      setError(errText(err, 'You could not be signed in. Please try again.'));
-      setPassword('');
-      setBusy(false);
-      if (pwRef.current) pwRef.current.focus();
+      updateThenFocus(() => {
+        setError(errText(err, 'You could not be signed in. Please try again.'));
+        setPassword('');
+        setBusy(false);
+      }, pwRef);
     }
   }
 

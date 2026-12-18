@@ -1,7 +1,18 @@
 const env = require('../../config/env');
 const { splitRecipients, htmlToText, decodeEntities } = require('../emailFormat');
 const { formatInTimezone, resolveScheduleTimezone, DEFAULT_TIMEZONE } = require('../sendWindow');
-const { resolveBrand, textOn, linkColorFor, contrastRatio, mix, normalizeColor, BRAND_DEFAULTS } = require('./templateDefaults');
+const {
+  resolveBrand,
+  textOn,
+  linkColorFor,
+  contrastRatio,
+  mix,
+  normalizeColor,
+  BRAND_DEFAULTS,
+  logoInk,
+  logoNeedsPlate,
+  PLATE_COLOR,
+} = require('./templateDefaults');
 const Handlebars = require('handlebars');
 
 // Alarm monitoring contract emails — our own emails (Stripe's receipts /
@@ -87,6 +98,7 @@ const EMAIL_KINDS = Object.freeze([
   'admin_alert',
   'sign_request',
   'sign_reminder',
+  'agreement_withdrawn',
   'agreement_copy',
   'setup_reminder',
   'setup_received',
@@ -392,7 +404,7 @@ function contactText(b) {
  * @param {{brand?: object, contract?: object, setting?: object, minimal?: boolean,
  *   logo?: {url: string, width: number, height: number}|null, preheader?: string}} [a]
  *   logo: from emailLogoFrom (PNG/JPEG on an https APP_URL), else the
- *   company name is printed
+ *   company name is printed; a dark see-through logo sits on a light plate
  * @returns {string} HTML starting with '<div'
  */
 function brandLayout(bodyHtml, { brand, contract, setting, minimal = false, logo = null, preheader } = {}) {
@@ -405,12 +417,20 @@ function brandLayout(bodyHtml, { brand, contract, setting, minimal = false, logo
   const number = contract && contract.number ? S(contract.number) : '';
   const pre = preheader != null ? S(preheader) : preheaderFrom(bodyHtml);
 
-  const brandMark =
-    // https only: mail clients block http images (emailLogoFrom checks too).
-    logo && logo.url && /^https:\/\//i.test(S(logo.url)) && isSafeHref(logo.url)
-      ? `<img src="${esc(logo.url)}" width="${Number(logo.width) || ''}" height="${Number(logo.height) || ''}" alt="${esc(company)}" ` +
-        `style="display:block;border:0;outline:none;text-decoration:none;width:${Number(logo.width)}px;height:${Number(logo.height)}px;max-width:100%;${FONT_FAMILY}font-size:20px;font-weight:bold;color:${nameColor};">`
-      : `<span style="${FONT_FAMILY}font-size:20px;line-height:28px;font-weight:bold;color:${nameColor};">${esc(company)}</span>`;
+  // https only: mail clients block http images (emailLogoFrom checks too).
+  const hasLogo = Boolean(logo && logo.url && /^https:\/\//i.test(S(logo.url)) && isSafeHref(logo.url));
+  // A dark logo on the dark header sits on a light plate (R6-10), as in the PDFs.
+  const plate = hasLogo && logoNeedsPlate(logo.ink || null, dark);
+  const logoImg = hasLogo
+    ? `<img src="${esc(logo.url)}" width="${Number(logo.width) || ''}" height="${Number(logo.height) || ''}" alt="${esc(company)}" ` +
+      `style="display:block;border:0;outline:none;text-decoration:none;width:${Number(logo.width)}px;height:${Number(logo.height)}px;max-width:100%;${FONT_FAMILY}font-size:20px;font-weight:bold;color:${plate ? INK : nameColor};">`
+    : '';
+  const brandMark = !hasLogo
+    ? `<span style="${FONT_FAMILY}font-size:20px;line-height:28px;font-weight:bold;color:${nameColor};">${esc(company)}</span>`
+    : plate
+      ? `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:separate;"><tr>` +
+        `<td bgcolor="${PLATE_COLOR}" style="background:${PLATE_COLOR};padding:8px 12px;border-radius:6px;">${logoImg}</td></tr></table>`
+      : logoImg;
 
   const closing = minimal
     ? ''
@@ -441,7 +461,7 @@ function brandLayout(bodyHtml, { brand, contract, setting, minimal = false, logo
       : '') +
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${PAGE_BG}" style="background:${PAGE_BG};"><tr><td align="center" style="padding:24px 12px;">` +
     `<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;border-collapse:separate;">` +
-    `<tr><td bgcolor="${dark}" style="background:${dark};padding:20px 32px;border-radius:8px 8px 0 0;">${brandMark}</td></tr>` +
+    `<tr><td bgcolor="${dark}" style="background:${dark};padding:${plate ? '12px' : '20px'} 32px;border-radius:8px 8px 0 0;">${brandMark}</td></tr>` +
     `<tr><td bgcolor="${primary}" style="background:${primary};height:4px;font-size:4px;line-height:4px;">&nbsp;</td></tr>` +
     `<tr><td bgcolor="#FFFFFF" style="background:#FFFFFF;padding:32px 32px 28px;${FONT_FAMILY}font-size:15px;line-height:1.6;color:${INK};border-radius:0 0 8px 8px;">\n` +
     `${card}\n${closing}</td></tr>` +
@@ -518,8 +538,9 @@ function imageSize(buf) {
 }
 
 /**
- * The header logo for emails (pure): { url, width, height } with the height
- * fixed at 48 px (width proportional, at most 220 px), or null when APP_URL
+ * The header logo for emails (pure): { url, width, height, ink } with the
+ * height fixed at 48 px (width proportional, at most 220 px; ink: the
+ * logoInk profile behind the light-plate choice), or null when APP_URL
  * is not https or the image is not a PNG / JPEG. The URL carries the
  * content hash so a new upload is never served from a stale cache.
  * @param {{buffer: Buffer, sha256?: string}|null} logo branding.getLogo()
@@ -537,7 +558,8 @@ function emailLogoFrom(logo, { appUrl = env.appUrl } = {}) {
     height = Math.max(1, Math.round((size.height * width) / size.width));
   }
   const { logoUrl } = require('./branding');
-  return { url: `${base}${logoUrl({ version: S(logo.sha256).slice(0, 12) })}`, width, height };
+  // ink: what brandLayout needs to decide on the light plate (logoNeedsPlate).
+  return { url: `${base}${logoUrl({ version: S(logo.sha256).slice(0, 12) })}`, width, height, ink: logoInk(logo.buffer) };
 }
 
 // ---------------------------------------------------------------------------
@@ -561,6 +583,9 @@ function emailLogoFrom(logo, { appUrl = env.appUrl } = {}) {
 //   admin_alert      { title, lines: string[], alertKind, minimal? }  // to staff; minimal = title + account + link only
 //   sign_request     { signUrl | signToken, signerName?, expiresAt? }
 //   sign_reminder    { signUrl | signToken, signerName?, expiresAt?, reminderNumber }
+//   agreement_withdrawn { sentAt?, withdrawnAt?, replaced? }  // all optional: the dates
+//                    default to envelope.sentAt (else the first signing email) and envelope.voidedAt;
+//                    replaced = a new agreement follows in its own email ("Withdraw and start again")
 //   agreement_copy   { recipientName? } + the signed PDF attached (required)
 //   setup_reminder   { reminderNumber, hasPassword, actionUrl? }  // actionUrl = setPasswordUrl(raw, 'invite', {next}) without a password
 //   setup_received   { submittedAt, confirmed?, variant?: ''|'staff' }
@@ -611,6 +636,8 @@ const adminAlertEmail = builder('admin_alert');
 const signRequestEmail = builder('sign_request');
 /** App signing reminder, 2 and 5 days after the turn began. */
 const signReminderEmail = builder('sign_reminder');
+/** Staff voided an agreement out for signing: the old link no longer works. */
+const agreementWithdrawnEmail = builder('agreement_withdrawn');
 /** The signed agreement on its own (§7.5). */
 const agreementCopyEmail = builder('agreement_copy');
 /** Enter contacts and codes in the portal (§4.5). */
@@ -642,6 +669,7 @@ const BUILDERS = Object.freeze({
   admin_alert: adminAlertEmail,
   sign_request: signRequestEmail,
   sign_reminder: signReminderEmail,
+  agreement_withdrawn: agreementWithdrawnEmail,
   agreement_copy: agreementCopyEmail,
   setup_reminder: setupReminderEmail,
   setup_received: setupReceivedEmail,
@@ -704,6 +732,7 @@ const KIND_LABEL = {
   admin_alert: 'Internal alert',
   sign_request: 'Signing request',
   sign_reminder: 'Signing reminder',
+  agreement_withdrawn: 'Agreement withdrawn email',
   agreement_copy: 'Signed agreement copy',
   setup_reminder: 'Setup reminder',
   setup_received: 'Setup received confirmation',
@@ -1081,6 +1110,7 @@ module.exports = {
   adminAlertEmail,
   signRequestEmail,
   signReminderEmail,
+  agreementWithdrawnEmail,
   agreementCopyEmail,
   setupReminderEmail,
   setupReceivedEmail,

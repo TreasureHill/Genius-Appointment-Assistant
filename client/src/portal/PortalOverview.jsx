@@ -336,7 +336,10 @@ export function heroFor(c, { tz, brand, replacement = null }) {
     const parts = [];
     if (b.lastFailureMessage) parts.push(sentence(b.lastFailureMessage));
     if (retry) parts.push(`We will try your card again on ${dateLong(retry, tz)}.`);
-    parts.push(c.payNow && c.payNow.url ? 'Pay now, or update your card so the next try goes through.' : 'Update your card and we will try the payment again.');
+    // When the card cannot be changed online (Stripe off, or the customer is
+    // shared with another household), it is updated by phone: say so.
+    const update = c.actions && c.actions.manageCard ? 'update your card' : `call us${phone} to update your card`;
+    parts.push(c.payNow && c.payNow.url ? `Pay now, or ${update} so the next try goes through.` : `${update.charAt(0).toUpperCase()}${update.slice(1)} and we will try the payment again.`);
     return {
       tone: 'danger',
       icon: 'alert',
@@ -365,7 +368,8 @@ export function heroFor(c, { tz, brand, replacement = null }) {
       title: 'Set up your monthly payment',
       body: `Your agreement is signed. Add a card to start your monitoring${total ? `: the first payment of ${total} is charged today, then every month` : ''}.`,
       action: canPay ? 'pay' : 'call',
-      note: canPay ? '' : `Online payment is not available right now. We will contact you, or you can call us${phone}.`,
+      // The Call button right above shows the number, so the note does not repeat it.
+      note: canPay ? '' : 'Online payment is not available right now. We will contact you, or you can call us.',
     };
   }
 
@@ -484,13 +488,15 @@ function NextSteps({ c, steps }) {
     if (s.key === 'setup' && c.setup && c.setup.open) {
       return (
         <Link to={link('/portal/setup')} className="pt-link pt-link-strong">
-          {c.setup.status === 'in_progress' ? 'Continue setup' : 'Start setup'}
+          {c.setup.needsConfirmation ? 'Review and confirm' : c.setup.status === 'in_progress' ? 'Continue setup' : 'Start setup'}
           <Icon name="arrowRight" size={16} />
         </Link>
       );
     }
     return null;
   }
+  // Copied from the previous agreement: there is nothing to choose, only to check.
+  const helpFor = (s) => (s.key === 'setup' && c.setup && c.setup.needsConfirmation ? 'Check the contacts and codes we copied, then confirm them.' : STEP_HELP[s.key]);
   return (
     <Card title="Your next steps" subtitle={`${doneCount} of ${steps.length} done`} icon="checkCircle">
       <ol className="pt-steps" style={{ '--pt-steps': steps.length }}>
@@ -518,7 +524,7 @@ function NextSteps({ c, steps }) {
                   <span>Coming up</span>
                 )}
               </p>
-              {s.state === 'current' && STEP_HELP[s.key] && <p className="pt-step-help">{STEP_HELP[s.key]}</p>}
+              {s.state === 'current' && helpFor(s) && <p className="pt-step-help">{helpFor(s)}</p>}
               {s.state === 'current' && stepAction(s)}
             </div>
           </li>
@@ -545,7 +551,7 @@ function SummaryRow({ c }) {
   let next = { value: '', sub: '' };
   if (c.status === 'canceled') next = { value: 'None', sub: 'This agreement has ended' };
   else if (c.status === 'awaiting_payment') next = { value: 'Not set up yet', sub: p ? `First payment of ${money(p.totalCents)} when you add a card` : 'Starts when you add a card' };
-  else if (c.status === 'past_due' || c.status === 'unpaid') next = { value: 'Overdue', sub: c.payNow ? `${money(c.payNow.amountCents)} to pay now` : 'Please update your card' };
+  else if (c.status === 'past_due' || c.status === 'unpaid') next = { value: 'Overdue', sub: c.payNow ? `${money(c.payNow.amountCents)} to pay now` : c.actions && c.actions.manageCard ? 'Please update your card' : 'Call us to update your card' };
   else if (ending) next = { value: 'None', sub: 'You will not be charged again' };
   else if (c.nextChargeAt) next = { value: dateShort(c.nextChargeAt, tz), sub: [p ? money(p.totalCents) : '', card ? `${cardBrand(card.brand)} ending ${card.last4}` : ''].filter(Boolean).join(' · ') };
   else next = { value: 'Not scheduled', sub: '' };

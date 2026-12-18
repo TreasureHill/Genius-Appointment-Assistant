@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Link } from 'react-router-dom';
 import Icon from './icons.jsx';
 import { addressLine, statusMeta } from './format.js';
@@ -220,13 +221,26 @@ export function Field({ id, label, hint, error, optional = false, children, clas
         </p>
       )}
       {error && (
-        <p className="pt-field-error" id={`${id}-error`}>
+        <p className="pt-field-error" id={`${id}-error`} role="alert">
           <Icon name="alert" size={16} />
           <span>{error}</span>
         </p>
       )}
     </div>
   );
+}
+
+/**
+ * After a failed submit: apply the state updates now (fields enabled again,
+ * the error in the page), then move focus. Batched updates would leave the
+ * field disabled when focus() runs, and focus would fall to the page.
+ * @param {Function} update the setState calls
+ * @param {{current?: HTMLElement}|HTMLElement|Function|null} [target] a ref, an element, or a function that returns one
+ */
+export function updateThenFocus(update, target) {
+  flushSync(update);
+  const el = typeof target === 'function' ? target() : target && 'current' in target ? target.current : target;
+  if (el && typeof el.focus === 'function') el.focus();
 }
 
 /** aria-describedby for a Field's control. */
@@ -264,6 +278,9 @@ export function PasswordInput({ id, value, onChange, autoComplete = 'current-pas
     </div>
   );
 }
+
+/** The rest of the new-password rule, shown before the first try (the server checks the same). */
+export const NEW_PASSWORD_HINT = 'Do not use your email address or a common password. A short sentence is easy to remember and hard to guess.';
 
 /**
  * The live length rule under a new-password field: always one line (no

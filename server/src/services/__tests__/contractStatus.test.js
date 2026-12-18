@@ -153,6 +153,17 @@ t('monitoring live: once, on a signed current agreement (§8.6)', () => {
   assert.ok(!S.canPerform('monitoring_live', live));
   assert.throws(() => S.assertCan('monitoring_live', live), (e) => e.code === 'invalid_state' && /already marked live/.test(e.message));
 });
+t('monitoring live on a cancelled agreement: only while its cancellation is still to finish, so the late-start check can read the real start (R1-07)', () => {
+  const signedAt = new Date('2026-10-01');
+  const asked = { cancelRequest: { requestedAt: new Date('2026-12-01'), effective: 'today' } };
+  assert.ok(S.canPerform('monitoring_live', c('completed', 'canceled', { signedAt, ...asked })), 'portal "cancel today" left to staff');
+  assert.ok(S.canPerform('monitoring_live', c('completed', 'canceled', { signedAt, cancel: { emailPending: true } })), 'an unfinished staff cancel');
+  assert.ok(!S.canPerform('monitoring_live', c('completed', 'canceled', { signedAt })), 'cancellation finished: nothing reads it any more');
+  assert.ok(!S.canPerform('monitoring_live', c('completed', 'canceled', { ...asked })), 'never signed');
+  assert.ok(!S.canPerform('monitoring_live', c('completed', 'canceled', { signedAt, ...asked, isCurrent: false })), 'replaced');
+  assert.ok(!S.canPerform('monitoring_live', c('completed', 'canceled', { signedAt, ...asked, monitoringStartedAt: signedAt })), 'already recorded');
+  assert.ok(!S.canPerform('monitoring_live', c('voided', 'none', { signedAt, ...asked })));
+});
 t('copy received: signed agreements (cancelled ones too), never before signing (§7.4)', () => {
   const signedAt = new Date('2026-12-01');
   for (const b of ['none', 'active', 'canceled']) assert.ok(S.canPerform('copy_received', c('completed', b, { signedAt })), b);

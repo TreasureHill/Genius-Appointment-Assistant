@@ -358,7 +358,7 @@ export default function RemindersForm({ alarm = {}, onSaved, onReload, onDirty, 
 
       <Section title="Documents">
         <Switch id="rm-packet" checked={form.sendWelcomePacketOnActivation} onChange={(v) => set('sendWelcomePacketOnActivation', v)} label="Email the welcome packet when the first payment lands" help="Generates the PDF from the Welcome packet template and attaches it. Off = staff send it from the contract page." />
-        <Switch id="rm-codesheet" checked={form.codeSheetInPortal} onChange={(v) => set('codeSheetInPortal', v)} label="Let homeowners download their code sheet in the portal" help="The code sheet carries the panel PINs and the duress phrase. Off (default) = staff hand it over in person or by secure means." />
+        <Switch id="rm-codesheet" checked={form.codeSheetInPortal} onChange={(v) => set('codeSheetInPortal', v)} label="Let homeowners download their code sheet in the portal" help="The code sheet carries the panel PINs and the duress word. Off (default) = staff hand it over in person or by secure means." />
       </Section>
 
       <Section title="Agreements">

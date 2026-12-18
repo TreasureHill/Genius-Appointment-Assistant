@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { GuardedLink } from '../Access.jsx';
 import { api } from '../../api';
+import { useAuth } from '../../auth.jsx';
 import Tile from '../Tile.jsx';
 import ContractSendModal from './ContractSendModal.jsx';
 import RefreshButton from './RefreshButton.jsx';
@@ -30,6 +31,7 @@ import { staffErr } from './detail/errors.js';
 import { statusLine } from './detail/nextAction.js';
 import { pdfOpener, useCompanyName } from './detail/parts.jsx';
 import { InstallBadge } from './AlarmAccountCard.jsx';
+import { withdrawNotice, withdrawnText } from './withdrawn.js';
 import './ct-admin.css';
 import './ct-account.css';
 
@@ -309,6 +311,9 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   const focusChange = useRef(false);
   const [busy, setBusy] = useState('');
   const [msg, setMsg] = useState('');
+  // The message is a warning, not a success (a void whose email did not go out).
+  const [msgWarn, setMsgWarn] = useState(false);
+  const canManage = useAuth().can('monitoring', 'manager');
   const [consentUrl, setConsentUrl] = useState('');
   const [modal, setModal] = useState(false);
   const [pkg, setPkg] = useState({ package: '', note: '' });
@@ -335,6 +340,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   async function act(kind, fn, okMsg) {
     setBusy(kind);
     setMsg('');
+    setMsgWarn(false);
     setConsentUrl('');
     try {
       const r = await fn();
@@ -387,7 +393,12 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
     if (dlg.kind === 'reopen') await act('reopen', () => api.post(`/api/lots/${lot._id}/closing`, { closed: false }), 'Lot reopened.');
     else if (dlg.kind === 'void') {
       if (!values.reason) return setMsg('Error: Enter the reason. It stays internal.');
-      await act('void', () => post('void', { reason: values.reason.slice(0, 200) }), 'Agreement voided. The clients can no longer sign it.');
+      // How the clients hear of it depends on the delivery (A3, withdrawn.js).
+      await act('void', () => post('void', { reason: values.reason.slice(0, 200) }), (r) => {
+        const w = withdrawnText(r && r.withdrawn, { canManage });
+        setMsgWarn(w.tone === 'warn');
+        return `Agreement voided. The clients can no longer sign it. ${w.text}`.trim();
+      });
     } else if (dlg.kind === 'delete') await act('delete', () => api.del(`/api/contracts/${c._id}`), 'Draft deleted.');
     else if (dlg.kind === 'reminder') await act('reminder', () => post('send-reminder'), 'Reminder sent.');
     setDialog(null);
@@ -397,7 +408,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
     if (dlg.kind === 'void') {
       return {
         title: `Void ${c.number}?`,
-        intro: `The clients can no longer sign it. DocuSign tells them “${company || 'We'} withdrew this agreement”. The reason you type here stays internal.`,
+        intro: `The clients can no longer sign it. ${withdrawNotice(c, company)} The reason you type here stays internal.`,
         fields: [{ key: 'reason', label: 'Reason (staff only, up to 200 characters)', type: 'textarea', required: true, placeholder: 'For example: wrong plan, a corrected agreement follows' }],
         confirmLabel: 'Void the agreement',
         busyLabel: 'Voiding…',
@@ -479,7 +490,7 @@ export default function LotContractCard({ lot, contract, alarm, tz, onChanged })
   );
 
   const message = (msg || consentUrl) && (
-    <div className={msg.startsWith('Error') ? 'error' : 'success'} style={{ marginTop: 8 }}>
+    <div className={msg.startsWith('Error') ? 'error' : msgWarn ? 'ct-strip warn' : 'success'} style={{ marginTop: 8 }}>
       {msg}
       {consentUrl && (
         <>

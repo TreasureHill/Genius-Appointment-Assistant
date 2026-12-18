@@ -11,11 +11,13 @@ import SignOutcome from './SignOutcome.jsx';
 // POST /api/portal/sign/return; while DocuSign is still confirming
 // (signed_pending) it asks again when the server's retryAfter says, within
 // the server's budget of checks, then shows Signed, Waiting for the other
-// signer, or Processing with a Check again button. The URL carries no token.
+// signer, or Processing with a Check again button. A decline DocuSign has not
+// confirmed yet (declined_pending) says it is being recorded, with no way
+// back to signing. The URL carries no token.
 
 // Answers after which the token has nothing more to do in this tab. While
 // waiting for the other signer it is kept, so a reload shows the news.
-const FINAL = ['signed', 'declined', 'not_available'];
+const FINAL = ['signed', 'declined', 'declined_pending', 'not_available'];
 const MAX_WAIT_S = 60;
 
 function Checking() {
@@ -43,7 +45,8 @@ function NoToken({ event }) {
       </CenterCard>
     );
   }
-  if (event === 'decline') return <SignOutcome outcome={{ state: 'declined' }} />;
+  // Not confirmed by us yet: worded as being recorded.
+  if (event === 'decline') return <SignOutcome outcome={{ state: 'declined_pending' }} />;
   return <SignOutcome outcome={{ state: 'not_finished' }} event={event} />;
 }
 

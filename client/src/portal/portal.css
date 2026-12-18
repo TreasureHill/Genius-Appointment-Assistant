@@ -126,6 +126,13 @@
 :where(.pt-app, .pt-auth) [tabindex="-1"]:focus-visible {
   outline: none;
 }
+/* Checkboxes and radios: the app-wide input:focus rule (outline: none)
+   outranks the ring above, and their own rules drop its box-shadow, so they
+   showed no focus at all. Switches draw theirs on the track. */
+:is(.pt-app, .pt-auth) input:is([type="checkbox"], [type="radio"]):not([role="switch"]):focus-visible {
+  outline: 2px solid var(--pt-focus);
+  outline-offset: 2px;
+}
 :where(.pt-app, .pt-auth) ::selection {
   background: var(--pt-brand-soft);
 }
@@ -220,6 +227,12 @@
   min-height: 100vh;
   min-height: 100dvh;
 }
+/* Keyboard focus and in-page jumps never end under the sticky header (and,
+   on phones, the fixed tab bar below): WCAG 2.4.11. */
+html:has(.pt-app) {
+  scroll-padding-top: 72px; /* header 64px + 8px */
+}
+
 .pt-header {
   position: sticky;
   top: 0;
@@ -1739,20 +1752,47 @@ a.pt-link .pt-ext-icon {
   .pt-app {
     --pt-header-h: 56px;
   }
+  html:has(.pt-app) {
+    scroll-padding-top: 64px; /* header 56px + 8px */
+    scroll-padding-bottom: calc(64px + 12px + env(safe-area-inset-bottom, 0px)); /* tab bar */
+  }
   .pt-brand-divider,
-  .pt-brand-title,
-  .pt-user-name {
+  .pt-brand-title {
     display: none;
+  }
+  /* Only the initials show; the name stays in the link for screen readers. */
+  .pt-user-name {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
   }
   .pt-logo {
     max-width: 132px;
   }
   .pt-user-chip {
-    padding: 0 4px;
+    height: 44px;
+    padding: 0 6px;
   }
   .pt-signout {
-    min-width: 40px;
+    min-width: 44px;
+    min-height: 44px;
     padding: 8px !important;
+  }
+  /* Touch targets: 44px where there is room, never under 40px. */
+  .pt-btn {
+    min-height: 44px;
+  }
+  .pt-btn-sm {
+    min-height: 40px;
+    min-width: 44px;
+  }
+  .pt-icon-btn {
+    width: 44px;
+    height: 44px;
   }
   .pt-signout .pt-signout-label {
     position: absolute;

@@ -541,12 +541,13 @@ t('one signer → only signer 1 anchors; a purchaser who does not sign is still 
 t('one plan: a "Your plan" box with the amounts, no choice and no plan anchor', async () => {
   const d = pdf.agreementData(sentWith(ONE_ROW), { setting: SETTING });
   assert.deepStrictEqual(boxRows(d).slice(0, 2), [
-    ['Plan', 'Smart Monitoring, monitoring only'],
+    ['Plan', 'Smart Monitoring'],
     ['Monthly total', '$37.28 ($32.99 + HST $4.29), charged to your card each month'],
   ]);
   const { runs } = await render(d);
   const text = allText(runs);
   assert.ok(text.includes('YOUR PLAN Smart Monitoring'));
+  assert.ok(!text.includes('Smart Monitoring, monitoring only'), 'R6-12: the plan name once, without "monitoring only" after it');
   assert.ok(text.includes('Monthly fee $32.99 HST (13%) $4.29 Total each month $37.28'));
   assert.ok(text.includes('Your plan') && !text.includes('Your plan choice'));
   assert.ok(!text.includes('chooses one plan'));
@@ -778,6 +779,76 @@ t('a draft prints the version it will be sent with (R4-10): the published agreem
 });
 
 // ===========================================================================
+group('wording and layout fixes (R6-08, R6-11, R6-12, lead-ins)');
+
+// Every text of agreementData blocks, boxes and lists included, one per line.
+const blockText = (blocks) =>
+  blocks
+    .map((b) =>
+      [b.text || '', (b.items || []).map((i) => (typeof i === 'string' ? i : i.text || '')).join('\n'), b.blocks ? blockText(b.blocks) : '', (b.rows || []).map((r) => `${r.term} :: ${r.text}`).join('\n')]
+        .filter(Boolean)
+        .join('\n')
+    )
+    .join('\n');
+const withBrand = (brand) => ({ alarm: { brand: { ...BRAND, ...brand }, taxLabel: 'HST', taxBps: 1300 } });
+
+t('R6-11 / R4-07: office hours ending in "p.m." print one period; so does a website ending in one; no office hours, no label', () => {
+  const text = blockText(pdf.agreementData(contract(two), { setting: withBrand({ officeHours: 'Monday to Friday, 9 a.m. to 5 p.m.' }) }).blocks);
+  assert.ok(text.includes('Website: www.example.com. Office hours: Monday to Friday, 9 a.m. to 5 p.m.'), text.match(/How to reach us[^\n]*/)[0]);
+  assert.ok(!/\.\./.test(text.replace(/\.{3}|…/g, '')), 'no double period anywhere');
+  const dotted = blockText(pdf.agreementData(contract(two), { setting: withBrand({ website: 'www.example.com.', officeHours: 'weekdays 9 to 5' }) }).blocks);
+  assert.ok(dotted.includes('Website: www.example.com. Office hours: weekdays 9 to 5.'), 'a period is added only when missing');
+  const none = blockText(pdf.agreementData(contract(two), { setting: SETTING }).blocks);
+  assert.ok(none.includes('Website: www.example.com.') && !none.includes('Office hours'));
+});
+
+t('R6-08: the agreement says nothing about a certification unless the owner sets one; then the listing and the disclaimer, one period each', () => {
+  const body = DEFAULTS.agreement.body;
+  assert.ok(!body.includes('A monitoring centre certification'), 'the old unconditional sentence is gone');
+  const at = body.indexOf('This listing is a private certification');
+  const open = body.lastIndexOf('{{#if brand.monitoringCentreCertification}}', at);
+  assert.ok(at > 0 && open >= 0 && !body.slice(open, at).includes('{{/if}}'), 'the disclaimer only follows a listing the owner entered');
+  for (const c of [contract(two), contract(two, { signingMode: 'in_person' }), contract(two, { clientType: 'custom', lot: null })]) {
+    const none = blockText(pdf.agreementData(c, { setting: SETTING }).blocks);
+    assert.ok(!/certif|ULC/i.test(none), 'no certification wording without the setting');
+    const set = blockText(pdf.agreementData(c, { setting: withBrand({ monitoringCentreCertification: 'listed by ULC for residential intrusion alarm monitoring under CAN/ULC-S301.' }) }).blocks);
+    assert.ok(
+      set.includes(
+        'Your alarm signals are received and handled for us by Example Monitoring Centre. The monitoring centre is listed by ULC for residential intrusion alarm monitoring under CAN/ULC-S301. This listing is a private certification: it is not a government or police approval, and it does not guarantee that police or fire services will respond.'
+      ),
+      set.match(/Your alarm signals[^\n]*/)[0]
+    );
+  }
+});
+
+t('R6-12: the one-plan line of the locked page-1 box is the plan name alone', () => {
+  const box = templateDefaults.AGREEMENT_PARTIALS.planAtAGlance;
+  assert.ok(box.split('\n').includes('Plan :: {{plan.label}}'), 'the plan line');
+  assert.ok(!/plan\.label\}\}, monitoring only/.test(box));
+});
+
+t('a lead-in paragraph ending in ":" moves to the next page with the start of its list instead of ending a page', async () => {
+  const LEAD = 'Charges that may apply later, only if they happen:';
+  let moved = 0;
+  for (let n = 20; n <= 45; n += 1) {
+    const d = pdf.agreementData(contract(two), { setting: SETTING });
+    const fixed = d.blocks.filter((b) => b.type === 'box' || b.type === 'tag');
+    d.blocks = [
+      { type: 'pagebreak' },
+      ...Array.from({ length: n }, (_, i) => ({ type: 'para', text: `Filler line ${i + 1}.` })),
+      { type: 'para', text: LEAD },
+      { type: 'bullets', items: ['First charge', 'Second charge'] },
+      ...fixed,
+    ];
+    const { pages } = await render(d);
+    const at = pages.findIndex((runs) => runs.some((r) => r.text === LEAD));
+    assert.ok(at > 0, `${n}: lead-in printed`);
+    assert.ok(pages[at].some((r) => r.text.includes('First charge')), `${n} filler lines: the lead-in ends page ${at + 1} without its list`);
+    if (pages[at][0].text === LEAD) moved += 1;
+  }
+  assert.ok(moved >= 1, 'the sweep reaches the bottom of a page');
+});
+
 group('price table (frozen on the contract when the agreement is rendered)');
 
 const FROZEN_LOW = [

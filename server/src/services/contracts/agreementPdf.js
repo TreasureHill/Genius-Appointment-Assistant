@@ -44,7 +44,8 @@ const { ANCHORS, buildSigners, signerKey } = require('./signers');
 const { allQuotes, fmtCad, formatTaxRate, getCurrency } = require('./pricing');
 const { joinNames } = require('../templateRender');
 const { contractError } = require('./errors');
-const { makeTheme, mix, clean, fitLine } = require('./documentPdf');
+const { makeTheme, mix, clean, fitLine, logoPlacement } = require('./documentPdf');
+const { logoNeedsPlate, PLATE_COLOR } = require('./templateDefaults');
 
 // Lazy model / clock access so the renderer stays usable (and testable) with
 // no database; the DocuSign-track tests swap these.
@@ -699,7 +700,12 @@ function drawLogo(R, { x, y, w, h }) {
   if (!R.data.logo) return false;
   const { x: cx, y: cy } = doc;
   try {
-    doc.image(R.data.logo, x, y, { fit: [w, h], valign: 'center' });
+    // Left-aligned in its box; a dark logo gets a light plate on the band
+    // (R4-08: a dark wordmark would vanish on brand.darkColor).
+    const img = doc.openImage(R.data.logo);
+    const at = logoPlacement(img, { x, y, w, h }, { plate: logoNeedsPlate(R.data.logo, R.theme.dark), align: 'left' });
+    if (at.plate) doc.roundedRect(at.plate.x, at.plate.y, at.plate.w, at.plate.h, at.plate.r).fill(PLATE_COLOR);
+    doc.image(img, at.x, at.y, { width: at.w, height: at.h });
     return true;
   } catch (err) {
     if (!drawLogo.warned) {
@@ -1194,7 +1200,12 @@ function rootBlock(R, b, next, { numbered = true } = {}) {
       // Paragraphs flow across pages; never leave a lone first line at the bottom.
       const font = b.bold ? F.bold : F.regular;
       const lineH = BODY * 1.16 + LINE_GAP;
-      if (R.y + Math.min(heightOf(R, b.text, { font, width: R.w }), lineH * 2) > bottomOf(R)) newPage(R);
+      const own = heightOf(R, b.text, { font, width: R.w });
+      // A lead-in ("Charges that may apply later…:") stays on the page with
+      // the start of what it introduces, like a heading.
+      const lead = next && /:\s*$/.test(clean(b.text)) ? leadOf(R, next) : 0;
+      if (lead && own + 7 + lead <= pageBody() && R.y + own + 7 + lead > bottomOf(R)) newPage(R);
+      else if (R.y + Math.min(own, lineH * 2) > bottomOf(R)) newPage(R);
       doc.font(font).fontSize(BODY).fillColor(INK).text(clean(b.text), MARGIN, R.y, { width: R.w, lineGap: LINE_GAP });
       R.page = doc.bufferedPageRange().count - 1;
       R.y = doc.y + 7;

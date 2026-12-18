@@ -273,7 +273,7 @@ t('user-supplied names are escaped', () => {
 group('§6.3 kinds');
 const templatesMod = require('../contracts/templates');
 const sampleFor = (kind) => templatesMod.sampleData(kind, { contract });
-const NEW_KINDS = ['sign_request', 'sign_reminder', 'agreement_copy', 'setup_reminder', 'setup_received', 'request_received', 'cancel_requested', 'monitoring_started', 'payment_action', 'security_notice'];
+const NEW_KINDS = ['sign_request', 'sign_reminder', 'agreement_withdrawn', 'agreement_copy', 'setup_reminder', 'setup_received', 'request_received', 'cancel_requested', 'monitoring_started', 'payment_action', 'security_notice'];
 t('every kind (old and new) renders with https / mailto / tel links only, a plain text part, under 100 KB', () => {
   const saved = env.appUrl;
   env.appUrl = 'https://portal.example.com';
@@ -296,18 +296,18 @@ t('bookkeeping for the new kinds: builders, labels, personal (one recipient), to
     assert.ok(emails.KIND_LABEL[k], `${k} label`);
   }
   for (const k of ['sign_request', 'sign_reminder', 'agreement_copy', 'setup_reminder', 'security_notice']) assert.ok(emails.PERSONAL_LINK_KINDS.has(k), `${k} is personal`);
-  for (const k of ['setup_received', 'request_received', 'cancel_requested', 'monitoring_started', 'payment_action']) assert.ok(!emails.PERSONAL_LINK_KINDS.has(k), `${k} goes to the household`);
+  for (const k of ['agreement_withdrawn', 'setup_received', 'request_received', 'cancel_requested', 'monitoring_started', 'payment_action']) assert.ok(!emails.PERSONAL_LINK_KINDS.has(k), `${k} goes to the household`);
   const off = (k) => ({ alarm: { ...setting.alarm, [k]: false } });
   assert.strictEqual(emails.isKindEnabled('sign_reminder', off('signRemindersEnabled'), contract), false);
   assert.strictEqual(emails.isKindEnabled('setup_reminder', off('setupRemindersEnabled'), contract), false);
   assert.strictEqual(emails.isKindEnabled('payment_action', off('sendFailedPaymentEmails'), contract), false);
   const allOff = { alarm: { signRemindersEnabled: false, setupRemindersEnabled: false, sendFailedPaymentEmails: false, paymentRemindersEnabled: false, autoSendInvoices: false } };
-  for (const k of ['sign_request', 'agreement_copy', 'setup_received', 'request_received', 'cancel_requested', 'monitoring_started', 'security_notice']) {
+  for (const k of ['sign_request', 'agreement_withdrawn', 'agreement_copy', 'setup_received', 'request_received', 'cancel_requested', 'monitoring_started', 'security_notice']) {
     assert.strictEqual(emails.isKindEnabled(k, allOff, contract), true, `${k} always sends`);
   }
   assert.deepStrictEqual(
-    ['sign_request', 'sign_reminder', 'agreement_copy', 'security_notice', 'monitoring_started'].map((k) => emails.EVENT_TYPE_FOR_KIND[k]),
-    ['sign_request_sent', 'sign_request_sent', 'copy_sent', 'security_notice_sent', undefined]
+    ['sign_request', 'sign_reminder', 'agreement_copy', 'security_notice', 'monitoring_started', 'agreement_withdrawn'].map((k) => emails.EVENT_TYPE_FOR_KIND[k]),
+    ['sign_request_sent', 'sign_request_sent', 'copy_sent', 'security_notice_sent', undefined, undefined]
   );
   // a personal kind goes to one address, no CC, no internal BCC
   const r = emails.resolveRecipients({ contract, kind: 'security_notice', setting });
@@ -329,6 +329,55 @@ t('sign_request / sign_reminder: the signer by name, the personal sign link, the
   assert.ok(again.html.includes('#t=SIGNTOKEN'));
   // the stored copy never keeps the token
   assert.ok(!emails.redactTokens(r.html).includes('SIGNTOKEN') && !emails.redactTokens(again.html).includes('SIGNTOKEN'));
+});
+t('E4 agreement_withdrawn: the old link no longer works, nothing to do; dates from the envelope or the first signing email; "replaced" says a new one follows', () => {
+  const sent = { ...contract, status: 'draft', envelope: { status: 'voided', sentAt: new Date('2026-12-01T15:00:00Z'), voidedAt: new Date('2026-12-04T15:00:00Z') } };
+  const r = emails.agreementWithdrawnEmail({ contract: sent, setting, tz: TZ, data: {} });
+  const txt = textOf(r.html);
+  assert.strictEqual(r.subject, 'The Apex Surveillance agreement we sent you for signing has been withdrawn');
+  assert.ok(txt.includes('The Apex Surveillance alarm monitoring agreement we sent you on December 1, 2026 for 12 Main St, Anytown has been withdrawn. The signing link in our earlier email no longer works.'), txt);
+  assert.ok(txt.includes('You do not need to do anything.'));
+  assert.ok(txt.includes('If we send you a new agreement, it comes in a separate email with its own signing link.'));
+  assert.ok(!txt.includes('We are sending you a new agreement'));
+  assert.ok(!/\$\d|Blue Kettle|passcode|PIN/.test(txt + r.text), 'no prices, no codes');
+  assert.ok(r.text.includes('no longer works') && !/<[a-z]/i.test(r.text));
+  const replaced = textOf(emails.agreementWithdrawnEmail({ contract: sent, setting, tz: TZ, data: { replaced: true, sentAt: new Date('2026-11-28T15:00:00Z') } }).html);
+  assert.ok(replaced.includes('we sent you on November 28, 2026 for'), 'data.sentAt wins');
+  assert.ok(replaced.includes('We are sending you a new agreement in a separate email. Please use the link in that email instead.'));
+  assert.ok(!replaced.includes('If we send you a new agreement'));
+  // No envelope date: the first app signing email; none at all: no date.
+  const viaApp = { ...contract, purchasers: [{ ...contract.purchasers[0], signRequestSentAt: new Date('2026-12-03T15:00:00Z') }, { ...contract.purchasers[1], signRequestSentAt: new Date('2026-12-02T15:00:00Z') }] };
+  assert.ok(textOf(emails.agreementWithdrawnEmail({ contract: viaApp, setting, tz: TZ, data: {} }).html).includes('we sent you on December 2, 2026 for'));
+  const bare = textOf(emails.agreementWithdrawnEmail({ contract: { ...contract, property: {} }, setting, tz: TZ, data: {} }).html);
+  assert.ok(bare.includes('The Apex Surveillance alarm monitoring agreement we sent you has been withdrawn.'), bare);
+});
+t('R6-09: the upcoming payment, failed payment and expiring card emails point to the Billing page of this contract with the words the portal uses', () => {
+  const billing = `${env.appUrl}/portal/billing?contract=${contract._id}`;
+  const upcoming = emails.BUILDERS.upcoming_payment(ctx(sampleFor('upcoming_payment'), { status: 'active' }));
+  const txt = textOf(upcoming.html);
+  assert.ok(txt.includes('choose Update card on the Billing page') && txt.includes('turn off Payment reminders on the Billing page'), txt);
+  assert.ok(!/Manage card|account preferences/.test(txt + upcoming.text));
+  // Handlebars writes "=" in {{…}} as &#x3D;, which every mail client decodes.
+  const hrefs = (html) => [...html.matchAll(/href="([^"]*)"/g)].map((m) => m[1].replace(/&#x3D;/g, '='));
+  assert.strictEqual(hrefs(upcoming.html).filter((h) => h === billing).length, 2, 'both links');
+  assert.ok(upcoming.text.includes(`(${billing})`), 'the text part has the plain link');
+  for (const k of ['payment_failed', 'card_expiring']) {
+    const r = emails.BUILDERS[k](ctx(sampleFor(k), { status: k === 'payment_failed' ? 'past_due' : 'active' }));
+    assert.ok(hrefs(r.html).includes(billing), `${k}: the button goes to the Billing page`);
+  }
+  assert.strictEqual(templatesMod.buildContext({ contract, setting }).links.portalBilling, billing);
+  assert.strictEqual(templatesMod.buildContext({}).links.portalBilling, `${env.appUrl}/portal/billing`);
+});
+t('R6-03: the pay link and the payment nudge never say that paying starts monitoring; the pay link says we connect and test first', () => {
+  const pay = textOf(emails.BUILDERS.pay_link(ctx(sampleFor('pay_link'))).html);
+  assert.ok(!/is activated|monitoring is active|now monitored/i.test(pay), pay);
+  assert.ok(pay.includes('We connect your system to Apex Monitoring, test it and email you when monitoring starts. You get a receipt by email for each payment.'), pay);
+  const started = textOf(emails.BUILDERS.pay_link(ctx(sampleFor('pay_link'), { monitoringStartedAt: new Date('2026-12-13T15:00:00Z') })).html);
+  assert.ok(!started.includes('We connect your system') && started.includes('You get a receipt by email for each payment.'));
+  const nudge = textOf(emails.BUILDERS.payment_nudge(ctx(sampleFor('payment_nudge'))).html);
+  assert.ok(!/so monitoring has not started/.test(nudge), nudge);
+  const packet = textOf(emails.BUILDERS.welcome_packet(ctx(sampleFor('welcome_packet'), { status: 'active' })).html);
+  assert.ok(packet.includes('Welcome to Apex Surveillance. Your welcome packet is attached'), packet);
 });
 t('setup_reminder points to the portal setup page (never codes in the email); setup_received never lists what was sent', () => {
   const link = emails.setPasswordUrl('SETUPTOKEN', 'invite', { next: `/setup?contract=${contract._id}` });
@@ -835,6 +884,22 @@ t('a test send of an unsaved draft renders the draft in the shell and flags the 
   const real = await emails.sendContractEmail({ contract, kind: 'payment_nudge', force: true, draft: { subject: 'Draft', body: '<p>x</p>' } });
   assert.strictEqual(real.ok, true);
   assert.ok(!calls.sent[1].subject.startsWith('Draft'), 'the draft is ignored outside a test');
+});
+
+t('E4 sendContractEmail agreement_withdrawn: the household (To, CC, internal BCC), an email_sent event by the staff member, no data needed', async () => {
+  const calls = stub();
+  const sent = { ...contract, status: 'draft', envelope: { status: 'voided', sentAt: new Date('2026-12-01T15:00:00Z') } };
+  const r = await emails.sendContractEmail({ contract: sent, kind: 'agreement_withdrawn', actor: 'user', actorName: 'office.example' });
+  assert.deepStrictEqual(r, { ok: true, messageId: '<m1@x>' });
+  assert.deepStrictEqual([calls.sent[0].to, calls.sent[0].cc, calls.sent[0].bcc], ['jane@example.com', 'john@example.com', 'contracts@example.com']);
+  assert.match(calls.sent[0].subject, /has been withdrawn$/);
+  assert.strictEqual(calls.logs[0].sendGroup, `contract:${contract._id}:agreement_withdrawn`);
+  assert.deepStrictEqual([calls.events[0].type, calls.events[0].actor, calls.events[0].actorName], ['email_sent', 'user', 'office.example']);
+  assert.match(calls.events[0].message, /Agreement withdrawn email/);
+  // The toggles that silence reminders never silence it.
+  const quiet = stub({ setting: { ...setting, alarm: { ...setting.alarm, signRemindersEnabled: false, paymentRemindersEnabled: false } } });
+  assert.strictEqual((await emails.sendContractEmail({ contract: sent, kind: 'agreement_withdrawn', actor: 'user' })).ok, true);
+  assert.strictEqual(quiet.sent.length, 1);
 });
 
 module.exports = done();

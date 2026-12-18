@@ -687,6 +687,26 @@ t('password change: the current password first, then other sessions end and this
     assert.deepStrictEqual(w.emails.map((m) => [m.kind, m.to, m.data.what]), [['security_notice', 'jane@example.com', 'password']]);
   }));
 
+t('password change: the new password may not be the email address or the part before the @ (same rule as the set-password link)', () =>
+  inWorld(async (w) => {
+    const token = tokenFor(w.user());
+    const change = (newPassword) => call('POST', '/me/password', { token, body: { currentPassword: RIGHT, newPassword } });
+    for (const pw of ['jane@example.com', 'jane@example.com-2026', 'Jane-Example-Home', 'my house jane 4821']) {
+      const r = await change(pw);
+      assert.deepStrictEqual(
+        [r.status, r.json.error, r.json.field, r.json.message],
+        [400, 'weak_password', 'newPassword', 'Choose a password that does not contain your email address'],
+        pw
+      );
+    }
+    assert.strictEqual(w.user().passwordHash, hashOf(RIGHT), 'unchanged');
+    assert.strictEqual(w.user().tokenVersion, 3, 'no session ended');
+    assert.deepStrictEqual([w.userUpdates, w.emails], [[], []]);
+    // The rule is about this account only: another address in the password is fine.
+    const r = await change('sam@example.com is my neighbour');
+    assert.deepStrictEqual([r.status, r.json], [200, { ok: true }]);
+  }));
+
 t('password change: a sign-out-all that lands meanwhile wins (409, the old password stays)', () =>
   inWorld(async (w) => {
     const token = tokenFor(w.user());
@@ -767,6 +787,55 @@ t('the agreement view offers the on-demand documents, the cancel options and set
     assert.deepStrictEqual([s.status, s.contactsCount, s.codesSet, s.hasNotes, s.purged], ['submitted', 1, true, true, false]);
     const json = JSON.stringify(r.json);
     for (const secret of SECRETS) assert.ok(!json.includes(secret), `leaked ${secret}`);
+  }));
+
+t('Update card only when this household alone uses the Stripe customer; another household, or a failed check, hides it', () =>
+  inWorld(async (w) => {
+    const env = require('../../config/env');
+    const saved = env.stripe.configured;
+    env.stripe.configured = true;
+    try {
+      const token = tokenFor(w.user());
+      w.contracts[ID.mine].billing.customerId = 'cus_test_71';
+      const asked = [];
+      let answer = { others: [], inherited: false, otherBilling: false };
+      portalRouter._deps.billing = () => ({
+        customerShare: async (c) => {
+          asked.push(idOf(c));
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+      });
+      const manageCard = async () => {
+        const r = await call('GET', `/contracts/${ID.mine}`, { token });
+        assert.strictEqual(r.status, 200);
+        return r.json.actions.manageCard;
+      };
+      assert.strictEqual(await manageCard(), true, 'this household only');
+      answer = { others: [{ _id: ID.foreign }], inherited: true, otherBilling: false };
+      assert.strictEqual(await manageCard(), false, 'an older agreement of another household owns the customer');
+      answer = { others: [{ _id: ID.foreign }], inherited: false, otherBilling: true };
+      assert.strictEqual(await manageCard(), false, 'another household is billed on it');
+      answer = new Error('database timeout');
+      assert.strictEqual(await quietly(manageCard), false, 'a failed check hides the button, the page still loads');
+      assert.deepStrictEqual(asked, [ID.mine, ID.mine, ID.mine, ID.mine]);
+      // No customer, or no Stripe: no button and nothing to look up.
+      answer = { others: [], inherited: false, otherBilling: false };
+      env.stripe.configured = false;
+      assert.strictEqual(await manageCard(), false);
+      env.stripe.configured = true;
+      w.contracts[ID.mine].billing.customerId = '';
+      assert.strictEqual(await manageCard(), false);
+      assert.strictEqual(asked.length, 4);
+      // The pure view: cardShared turns the button off.
+      const c = { ...w.contracts[ID.mine], billing: { ...w.contracts[ID.mine].billing, customerId: 'cus_test_71' } };
+      assert.deepStrictEqual(
+        [h.publicContract(c, { setting: w.setting }).actions.manageCard, h.publicContract(c, { setting: w.setting, cardShared: true }).actions.manageCard],
+        [true, false]
+      );
+    } finally {
+      env.stripe.configured = saved;
+    }
   }));
 
 group('monitoring setup in the portal (§4.3)');

@@ -62,10 +62,12 @@
   align-items: center;
   gap: 8px 16px;
 }
-.pt-setup-remove {
+/* Two classes: .pt-btn-ghost (same weight, also !important) must not win
+   when portal.css loads after this file. */
+.pt-btn.pt-setup-remove {
   color: var(--pt-danger) !important;
 }
-.pt-setup-remove:hover {
+.pt-btn.pt-setup-remove:hover {
   background: var(--pt-danger-bg) !important;
   color: var(--pt-danger) !important;
 }
@@ -220,6 +222,10 @@
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+/* Remove sits apart from the Move buttons so a slip does not delete a contact. */
+.pt-contact-row-tools .pt-setup-remove {
+  margin-left: 8px;
 }
 .pt-contact-grid {
   display: grid;
@@ -636,7 +642,7 @@
   margin-top: 2px;
 }
 
-/* "Set up after your first payment" */
+/* "Next: your monthly payment" (setup before the first payment) */
 .pt-setup-intro-icon {
   display: grid;
   place-items: center;
@@ -717,6 +723,11 @@
     width: 40px;
     min-height: 40px;
     padding: 0 !important;
+  }
+  /* The row's Move buttons stay 40px so the name keeps its room. */
+  .pt-contact-row-tools .pt-icon-btn {
+    width: 40px;
+    height: 40px;
   }
   /* "Has a key" goes under the phone and email, so they keep the width. */
   .pt-contact-item {

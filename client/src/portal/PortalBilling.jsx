@@ -4,7 +4,7 @@ import Icon from './icons.jsx';
 import { papi } from './portalApi.js';
 import { errText, useBrand, usePortalAuth, usePortalTitle } from './portalAuth.jsx';
 import { useContract } from './PortalData.jsx';
-import { cardBrand, cardExpiry, dateLong, dateShort, isOverdue, isoOf, money, sentence, taxRate } from './format.js';
+import { cardBrand, cardExpiry, dateLong, dateShort, isOverdue, isoOf, money, sentence, taxRate, telHref } from './format.js';
 import { Card, EmptyState, ExternalLink, LiveMessage, Notice, PageHeader, Pill, Spinner, Switch } from './ui.jsx';
 import { CallUsLink, ContractGate, useBillingPortal } from './parts.jsx';
 
@@ -96,11 +96,16 @@ function BillingNotices({ c }) {
           {retry ? `We will try your card again on ${dateLong(retry, tz)}. ` : ''}
           Please pay as soon as you can so your monitoring is not interrupted.
         </p>
-        {!c.payNow && (
-          <p>
-            Update your card and we will try the payment again{brand.phone && <>, or call us at <span className="pt-nowrap">{brand.phone}</span></>}.
-          </p>
-        )}
+        {!c.payNow &&
+          (c.actions && c.actions.manageCard ? (
+            <p>
+              Update your card and we will try the payment again{brand.phone && <>, or call us at <span className="pt-nowrap">{brand.phone}</span></>}.
+            </p>
+          ) : (
+            <p>
+              Call us{brand.phone && <> at <span className="pt-nowrap">{brand.phone}</span></>} to update your card, and we will try the payment again.
+            </p>
+          ))}
         {portal.error && (
           <p className="pt-inline-error" role="alert">
             <Icon name="alert" size={16} />
@@ -254,7 +259,6 @@ function CardOnFile({ c }) {
   const canManage = Boolean(c.actions && c.actions.manageCard);
   const running = ['active', 'past_due', 'unpaid'].includes(c.status);
   const state = cardState(card);
-  const whyId = `pt-card-why-${c.id}`;
   return (
     <Card title="Payment method" icon="card">
       {card ? (
@@ -293,15 +297,11 @@ function CardOnFile({ c }) {
               <p className="pt-hint">Opens our secure payment page from Stripe. You come back here when you are done.</p>
             </>
           ) : (
-            <>
-              <button type="button" className="pt-btn pt-btn-secondary" disabled aria-describedby={whyId}>
-                <Icon name="refresh" size={18} />
-                <span>Update card</span>
-              </button>
-              <p className="pt-hint" id={whyId}>
-                Card changes are not available online right now. {brand.phone ? <>Call us at <span className="pt-nowrap">{brand.phone}</span> to update your card.</> : 'Call us to update your card.'}
-              </p>
-            </>
+            // Not online for this agreement (or not right now): how to reach us
+            // instead, and the new card is taken by phone, never by email.
+            <p className="pt-card-help">
+              <CardHelp brand={brand} />
+            </p>
           )}
           {portal.error && (
             <p className="pt-inline-error" role="alert">
@@ -312,6 +312,22 @@ function CardOnFile({ c }) {
         </div>
       )}
     </Card>
+  );
+}
+
+/** "To update your card, call us at … or email …" (B3: no Update card button). */
+function CardHelp({ brand }) {
+  const phone = brand.phone ? (
+    <a href={telHref(brand.phoneDigits || brand.phone)} className="pt-nowrap">
+      {brand.phone}
+    </a>
+  ) : null;
+  const email = brand.email ? <a href={`mailto:${brand.email}`}>{brand.email}</a> : null;
+  return (
+    <>
+      To update your card, {phone ? <>call us at {phone}</> : 'call us'}
+      {email ? <> or email {email}</> : null}. We take the new card by phone. Never email your card number.
+    </>
   );
 }
 

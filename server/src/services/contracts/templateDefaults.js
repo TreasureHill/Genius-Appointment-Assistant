@@ -106,6 +106,212 @@ function textOn(hex) {
   return luminance(hex) > 0.4 ? '#111111' : '#FFFFFF';
 }
 
+// ---------------------------------------------------------------------------
+// The logo on the dark band (R4-08, R6-10)
+// ---------------------------------------------------------------------------
+// Every PDF header and email header puts the logo on brand.darkColor. A
+// see-through logo with dark lettering would lose its name there, so it
+// gets a light plate behind it; a light logo (the bundled one) stays on the
+// band. Decided from the pixels, so the owner does not have to know.
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const LOGO_DECODE_MAX = 64 * 1024 * 1024; // decoded bytes we are willing to look at
+const INK_BUCKETS = 64;
+const PLATE_COLOR = '#FFFFFF';
+
+// A non-interlaced PNG's scanlines, unfiltered (pure). null when it is not a
+// PNG we can read.
+function decodePng(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) return null;
+  let pos = 8;
+  let ihdr = null;
+  let palette = null;
+  let trns = null;
+  const idat = [];
+  while (pos + 12 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString('latin1', pos + 4, pos + 8);
+    const end = pos + 8 + len;
+    if (end + 4 > buf.length) return null;
+    const data = buf.subarray(pos + 8, end);
+    if (type === 'IHDR' && len >= 13) {
+      ihdr = { width: data.readUInt32BE(0), height: data.readUInt32BE(4), depth: data[8], colorType: data[9], interlace: data[12] };
+    } else if (type === 'PLTE') palette = data;
+    else if (type === 'tRNS') trns = data;
+    else if (type === 'IDAT') idat.push(data);
+    else if (type === 'IEND') break;
+    pos = end + 4;
+  }
+  if (!ihdr || !idat.length || ihdr.interlace !== 0) return null;
+  const { width, height, depth, colorType } = ihdr;
+  const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[colorType];
+  if (!channels || ![1, 2, 4, 8, 16].includes(depth) || !width || !height || (colorType === 3 && !palette)) return null;
+  if ((colorType === 2 || colorType === 4 || colorType === 6) && depth < 8) return null;
+  const bits = channels * depth;
+  const stride = Math.ceil((width * bits) / 8);
+  const bpp = Math.max(1, bits >> 3);
+  const expected = (stride + 1) * height;
+  if (expected > LOGO_DECODE_MAX) return null;
+  let raw;
+  try {
+    raw = require('zlib').inflateSync(Buffer.concat(idat), { maxOutputLength: expected + 65536 });
+  } catch {
+    return null;
+  }
+  if (raw.length < expected) return null;
+  const pixels = Buffer.alloc(stride * height);
+  let prev = Buffer.alloc(stride);
+  for (let y = 0; y < height; y += 1) {
+    const at = y * (stride + 1);
+    const filter = raw[at];
+    if (filter > 4) return null;
+    const out = pixels.subarray(y * stride, (y + 1) * stride);
+    for (let i = 0; i < stride; i += 1) {
+      const a = i >= bpp ? out[i - bpp] : 0;
+      const b = prev[i];
+      let v = raw[at + 1 + i];
+      if (filter === 1) v += a;
+      else if (filter === 2) v += b;
+      else if (filter === 3) v += (a + b) >> 1;
+      else if (filter === 4) {
+        const c = i >= bpp ? prev[i - bpp] : 0;
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      out[i] = v & 0xff;
+    }
+    prev = out;
+  }
+  return { width, height, depth, colorType, channels, stride, pixels, palette, trns };
+}
+
+// [r, g, b, a] (0-255) of one pixel of a decoded PNG.
+function pngPixel(img, x, y) {
+  const { depth, colorType, channels, stride, pixels, palette, trns } = img;
+  const row = y * stride;
+  const sample = (i) => {
+    if (depth === 8) return pixels[row + i];
+    if (depth === 16) return pixels[row + i * 2];
+    const bit = i * depth;
+    return (pixels[row + (bit >> 3)] >> (8 - depth - (bit & 7))) & ((1 << depth) - 1);
+  };
+  const base = x * channels;
+  if (colorType === 3) {
+    const idx = sample(base);
+    const alpha = trns && idx < trns.length ? trns[idx] : 255;
+    return [palette[idx * 3] || 0, palette[idx * 3 + 1] || 0, palette[idx * 3 + 2] || 0, alpha];
+  }
+  if (colorType === 0) {
+    const v = sample(base);
+    const key = trns && trns.length >= 2 ? (depth === 16 ? trns[0] : trns.readUInt16BE(0)) : -1;
+    const g = depth >= 8 ? v : Math.round((v * 255) / ((1 << depth) - 1));
+    return [g, g, g, v === key ? 0 : 255];
+  }
+  if (colorType === 4) return [sample(base), sample(base), sample(base), sample(base + 1)];
+  const r = sample(base);
+  const g = sample(base + 1);
+  const b = sample(base + 2);
+  if (colorType === 6) return [r, g, b, sample(base + 3)];
+  const keyed = trns && trns.length >= 6 && (depth === 16 ? [trns[0], trns[2], trns[4]] : [trns.readUInt16BE(0), trns.readUInt16BE(2), trns.readUInt16BE(4)]);
+  return [r, g, b, keyed && keyed[0] === r && keyed[1] === g && keyed[2] === b ? 0 : 255];
+}
+
+const inkCache = new Map(); // sha1 of the image → profile (a few entries)
+// sRGB channel (0-255) → linear light, for the WCAG luminance of a pixel.
+const LINEAR = Array.from({ length: 256 }, (_, v) => {
+  const s = v / 255;
+  return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+});
+
+/**
+ * What a logo is drawn with (pure): { clear, ink } where clear is the share
+ * of see-through pixels and ink the luminance histogram (INK_BUCKETS
+ * buckets, shares adding up to 1) of the visible ones; null for a JPEG
+ * (it brings its own background) and for a PNG we cannot read. Samples at
+ * most about 200 × 200 pixels.
+ * @param {Buffer} buffer
+ */
+function logoInk(buffer) {
+  if (!Buffer.isBuffer(buffer) || !buffer.length) return null;
+  const key = crypto.createHash('sha1').update(buffer).digest('hex');
+  if (inkCache.has(key)) return inkCache.get(key);
+  let profile = null;
+  const img = decodePng(buffer);
+  if (img) {
+    const stepX = Math.max(1, Math.floor(img.width / 200));
+    const stepY = Math.max(1, Math.floor(img.height / 200));
+    const ink = new Array(INK_BUCKETS).fill(0);
+    let seen = 0;
+    let visible = 0;
+    for (let y = 0; y < img.height; y += stepY) {
+      for (let x = 0; x < img.width; x += stepX) {
+        const [r, g, b, a] = pngPixel(img, x, y);
+        seen += 1;
+        if (a < 128) continue;
+        visible += 1;
+        const l = 0.2126 * LINEAR[r] + 0.7152 * LINEAR[g] + 0.0722 * LINEAR[b];
+        ink[Math.min(INK_BUCKETS - 1, Math.floor(l * INK_BUCKETS))] += 1;
+      }
+    }
+    if (visible) profile = { clear: (seen - visible) / seen, ink: ink.map((n) => n / visible) };
+  }
+  if (inkCache.size >= 8) inkCache.delete(inkCache.keys().next().value);
+  inkCache.set(key, profile);
+  return profile;
+}
+
+// Share of the ink with less than 2:1 contrast on a colour.
+function faintShare(profile, hex) {
+  const bg = luminance(hex);
+  let share = 0;
+  profile.ink.forEach((n, i) => {
+    const l = (i + 0.5) / INK_BUCKETS;
+    if ((Math.max(l, bg) + 0.05) / (Math.min(l, bg) + 0.05) < 2) share += n;
+  });
+  return share;
+}
+
+/**
+ * Does the logo need a light plate on the band colour? (pure) Yes for a
+ * see-through logo when a quarter or more of its ink almost disappears on
+ * the band (under 2:1, e.g. dark lettering on a dark header) and less of it
+ * would on the plate. An opaque logo brings its own background; a JPEG or
+ * an unreadable image stays as it is.
+ * @param {Buffer|{clear:number, ink:number[]}|null} logo the image or its logoInk profile
+ * @param {string} bandColor e.g. brand.darkColor
+ */
+function logoNeedsPlate(logo, bandColor) {
+  const profile = Buffer.isBuffer(logo) ? logoInk(logo) : logo;
+  if (!profile || !Array.isArray(profile.ink) || profile.ink.length !== INK_BUCKETS || !(profile.clear > 0.02)) return false;
+  const band = normalizeColor(bandColor, BRAND_DEFAULTS.darkColor);
+  const onBand = faintShare(profile, band);
+  return onBand >= 0.25 && faintShare(profile, PLATE_COLOR) < onBand;
+}
+
+/**
+ * A brand colour for text on a background (pure): the colour itself when it
+ * reads there (contrast >= min), else mixed toward black or white (whichever
+ * reads on the background) until it does. Amber on near-black stays amber;
+ * a mid blue on navy becomes a lighter blue.
+ * @param {string} color hex
+ * @param {string} bg hex
+ * @param {number} [min] 4.5 for small text
+ */
+function accentOn(color, bg, min = 4.5) {
+  const c = normalizeColor(color, BRAND_DEFAULTS.primaryColor);
+  const back = normalizeColor(bg, BRAND_DEFAULTS.darkColor);
+  if (contrastRatio(c, back) >= min) return c;
+  const toward = textOn(back) === '#FFFFFF' ? '#FFFFFF' : '#000000';
+  for (let t = 0.05; t <= 1.0001; t += 0.05) {
+    const m = mix(c, toward, t);
+    if (contrastRatio(m, back) >= min) return m;
+  }
+  return toward;
+}
+
 /**
  * Link colour for white email cards (§6.1): the brand's dark colour when it
  * reads on white (≥ 4.5:1), else the primary darkened until it does. Amber
@@ -143,8 +349,26 @@ function resolveBrand(setting) {
   out.centrePhone = out.monitoringCentrePhone || out.phone;
   out.centrePhoneHref = out.monitoringCentrePhone ? out.monitoringCentrePhoneHref || '' : out.phoneHref;
   out.operatingAs = out.companyName && out.companyName !== out.legalName ? out.companyName : '';
+  // Optional, and printed only when the owner fills it in (Settings →
+  // Branding): what the agreement says about the centre's listing. Blank =
+  // the agreement says nothing about certification.
+  out.monitoringCentreCertification = cleanCertification(raw.monitoringCentreCertification);
   for (const k of Object.keys(out)) if (out[k] == null) out[k] = '';
   return out;
+}
+
+// The monitoring centre's listing as the agreement prints it after "The
+// monitoring centre is": one line, at most 200 characters, without the
+// final period (the template adds it). '' for anything that is not text.
+const CERTIFICATION_MAX = 200;
+function cleanCertification(v) {
+  if (typeof v !== 'string') return '';
+  return v
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, CERTIFICATION_MAX)
+    .replace(/[\s.]+$/, '');
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +437,7 @@ const AGREEMENT_PARTIALS = Object.freeze({
     '[[box]]',
     '### Your plan at a glance',
     '{{#if plan.isFixed}}',
-    'Plan :: {{plan.label}}, monitoring only',
+    'Plan :: {{plan.label}}',
     'Monthly total :: {{plan.total}} ({{plan.unit}} + {{pricing.taxLabel}} {{plan.tax}}), charged to your card each month',
     '{{else}}',
     'Plans offered :: {{plan.count}} plans. You choose one when you sign (see "Your plan choice").',
@@ -358,7 +582,7 @@ const AGREEMENT_BODY = [
   '## Who this agreement is between',
   'This agreement is between you{{#if homeowner.allNames}}, {{homeowner.allNames}}{{/if}}{{#if client.address}}, for the property at {{client.address}}{{/if}} ("you"), and {{brand.legalName}}{{#if brand.operatingAs}}, operating as {{brand.operatingAs}}{{/if}} ("we" or "us").',
   '',
-  'How to reach us: phone {{brand.phone}}, email {{brand.email}}{{#if brand.address}}, or by mail or in person at {{brand.address}}{{/if}}. Website: {{brand.website}}.{{#if brand.officeHours}} Office hours: {{brand.officeHours}}.{{/if}}',
+  'How to reach us: phone {{brand.phone}}, email {{brand.email}}{{#if brand.address}}, or by mail or in person at {{brand.address}}{{/if}}. Website: {{sentence brand.website}}{{#if brand.officeHours}} Office hours: {{sentence brand.officeHours}}{{/if}}',
   '',
   'How we reach you: we use the email address, phone number and mailing address you give us for anything to do with this agreement. Please keep them up to date in your homeowner portal.',
   '## What we provide',
@@ -368,7 +592,10 @@ const AGREEMENT_BODY = [
   '',
   'What your system needs for monitoring to work: a working control panel that is compatible with our monitoring centre and programmed to report to it; a working cellular or internet communicator; household power; and a charged backup battery. If your system cannot send signals, we cannot monitor it.',
   '## Who answers your alarms',
-  'Your alarm signals are received and handled for us by {{brand.monitoringCentreName}}{{#if brand.monitoringCentrePhone}}, which you can reach at {{brand.monitoringCentrePhone}}{{/if}}. A monitoring centre certification is a private certification: it is not a government or police approval, and it does not guarantee that police or fire services will respond.',
+  // The listing sentence and its disclaimer only when Settings → Branding
+  // records a listing (docs/legal/ontario-monitoring-clauses.md §4: every
+  // statement about a certification must be true).
+  'Your alarm signals are received and handled for us by {{brand.monitoringCentreName}}{{#if brand.monitoringCentrePhone}}, which you can reach at {{brand.monitoringCentrePhone}}{{/if}}.{{#if brand.monitoringCentreCertification}} The monitoring centre is {{sentence brand.monitoringCentreCertification}} This listing is a private certification: it is not a government or police approval, and it does not guarantee that police or fire services will respond.{{/if}}',
   '## When monitoring starts',
   '{{#if monitoring.started}}Monitoring started on {{monitoring.startedAt}}.{{else}}Monitoring starts on the day we confirm by email that your system is communicating with the monitoring centre.{{/if}} We start monitoring even if you have not finished entering your emergency contacts and codes; until you do, we call the phone numbers on your account.',
   '',
@@ -537,13 +764,21 @@ const DEFAULTS = Object.freeze({
       '## [icon:key] Spoken words for the monitoring centre',
       '[[codewords]]',
       '{{/if}}',
+      // Monitoring-only (custom) clients keep their own keypad codes: no
+      // PIN section and no PIN advice unless we program their panel.
+      '{{#if codes.pinsRequired}}',
       '## [icon:lock] Keypad codes',
       '[[usercodes]]',
+      '{{/if}}',
       '## [icon:people] Emergency contacts, in call order',
       '[[calllist]]',
       '## [icon:info] How to use this sheet',
       '- When the monitoring centre calls about an alarm, give your disarm phrase. The operator never says it first.',
+      '{{#if codes.pinsRequired}}',
       '- Say your duress word, or disarm with the duress PIN, only if someone is forcing you. Help is sent quietly.',
+      '{{else}}',
+      '- Say your duress word only if someone is forcing you. Help is sent quietly.',
+      '{{/if}}',
       '- If you think someone else knows a code, change it in your homeowner portal or call us.',
       '- We never ask for your codes by email or text.',
       '[[emergencybar]]',
@@ -564,7 +799,9 @@ const DEFAULTS = Object.freeze({
       '[[cover]]',
       'Dear {{homeowner.name}},',
       '',
-      '{{#if client.isCustom}}Thank you for choosing {{brand.companyName}}. Once your system is connected and tested, it is monitored 24 hours a day by {{brand.monitoringCentreName}}.{{else}}Thank you for choosing {{brand.companyName}}. Your alarm system is monitored 24 hours a day by {{brand.monitoringCentreName}}.{{/if}}',
+      // The packet goes out with the first payment, usually before the system
+      // is connected and tested: say "monitored" only once it is.
+      'Thank you for choosing {{sentence brand.companyName}} {{#if monitoring.started}}Your alarm system has been monitored 24 hours a day by {{brand.monitoringCentreName}} since {{monitoring.startedAt}}.{{else}}Once your system is connected and tested, it is monitored 24 hours a day by {{sentence brand.monitoringCentreName}} We email you when monitoring starts.{{/if}}',
       '',
       'This guide explains what to do next, what happens when an alarm goes off, how to avoid false alarms and how to reach us. Keep it with your home documents.',
       '',
@@ -596,7 +833,7 @@ const DEFAULTS = Object.freeze({
       '',
       '# [icon:shield] Panic and duress',
       'Panic button :: Use it for police, fire or medical help when you cannot call. It goes to the monitoring centre right away.',
-      'Duress :: If someone forces you to disarm, use your duress PIN, or give your duress word when the monitoring centre calls. Everything looks normal and the operator quietly sends police. A duress alarm cannot be cancelled.',
+      'Duress :: If someone forces you to disarm, {{#if client.pinsRequired}}use your duress PIN, or {{/if}}give your duress word when the monitoring centre calls. Everything looks normal and the operator quietly sends police. A duress alarm cannot be cancelled.',
       '',
       '# [icon:calendar] Test your system every month',
       'Call us first so we can put your system on test. Arm it, open a door and let the alarm sound for about a minute, then disarm. Call back to confirm the alarm was received and to take the system off test.',
@@ -718,7 +955,9 @@ const DEFAULTS = Object.freeze({
       strongLine('What happens next'),
       list([
         'Your first payment of {{pricing.total}} (including {{pricing.taxLabel}}) is charged when you complete the page, then automatically on the same day each month.',
-        'Monitoring by {{brand.monitoringCentreName}} is activated and you receive a receipt by email.',
+        // Payment does not start monitoring: staff confirm it by email once
+        // the system is connected and tested (agreement, "When monitoring starts").
+        '{{#if monitoring.started}}You get a receipt by email for each payment.{{else}}We connect your system to {{brand.monitoringCentreName}}, test it and email you when monitoring starts. You get a receipt by email for each payment.{{/if}}',
         'You set up your emergency contacts, passcode and duress word in your homeowner account. Codes are never sent by email.',
       ]),
       small('This link is personal to you{{#if settings.payLinkTtlDays}} and expires in {{settings.payLinkTtlDays}} days{{/if}}. If it has expired, reply to this email and we will send a new one.'),
@@ -728,12 +967,13 @@ const DEFAULTS = Object.freeze({
   email_welcome_packet: {
     kind: 'email',
     name: 'Welcome packet',
-    description: 'Sent when monitoring is activated (first payment received), with the welcome packet PDF attached.',
+    description:
+      'Sent when the first monthly payment is received (Settings → Reminders & email hours, "Email the welcome packet when the first payment lands"), and whenever staff send the packet again. The welcome packet PDF is attached.',
     subject: 'Your {{brand.companyName}} welcome packet',
     body: [
       GREETING,
       p(
-        'Welcome to {{brand.companyName}}. Your welcome packet is attached to this email: it explains how to use your system, what happens when an alarm goes off, how to avoid false alarms and who to call.'
+        'Welcome to {{sentence brand.companyName}} Your welcome packet is attached to this email: it explains how to use your system, what happens when an alarm goes off, how to avoid false alarms and who to call.'
       ),
       '{{#if account.number}}',
       p('Your monitoring account number is <strong>{{account.number}}</strong>. Have it ready when you call us.'),
@@ -751,7 +991,7 @@ const DEFAULTS = Object.freeze({
     subject: 'One last step: set up your {{brand.companyName}} monitoring payment',
     body: [
       GREETING,
-      p("Your {{brand.companyName}} alarm monitoring agreement is signed, but your monthly payment hasn't been set up yet, so monitoring has not started."),
+      p("Your {{brand.companyName}} alarm monitoring agreement is signed, but your monthly payment hasn't been set up yet."),
       AMOUNTS,
       p('It only takes a minute. Your first payment is charged when you finish, then monthly on the same day.'),
       '{{#if links.payNow}}{{{button links.payNow "Set up your payment"}}}{{else}}{{{button links.pay "Set up your payment"}}}{{/if}}',
@@ -779,8 +1019,10 @@ const DEFAULTS = Object.freeze({
       '{{{fact "Charge date" billing.nextChargeDate}}}',
       '{{#if billing.cardLast4}}{{{fact "Card" billing.cardText}}}{{/if}}',
       '{{/facts}}',
-      p('Nothing to do if your card is up to date. To change it, <a href="{{links.portal}}">log in to your account</a> and choose Manage card.'),
-      small('You can turn these reminders off in your <a href="{{links.portal}}">account preferences</a>.'),
+      // The portal's Billing page has the "Update card" button and the
+      // "Payment reminders" switch (client/src/portal/PortalBilling.jsx).
+      p('Nothing to do if your card is up to date. To change it, <a href="{{links.portalBilling}}">log in to your account</a> and choose Update card on the Billing page.'),
+      small('To stop these reminders, turn off Payment reminders on the <a href="{{links.portalBilling}}">Billing page</a> of your homeowner account.'),
     ].join('\n'),
   },
 
@@ -830,7 +1072,7 @@ const DEFAULTS = Object.freeze({
       '{{else}}',
       p('Please update your card so we can collect the payment and keep your monitoring active.'),
       '{{/if}}',
-      '{{{button links.portal "Update your card"}}}',
+      '{{{button links.portalBilling "Update your card"}}}',
       '{{#if payment.invoiceUrl}}',
       small('You can also <a href="{{payment.invoiceUrl}}">pay this invoice online</a>. We never charge late fees.'),
       '{{/if}}',
@@ -848,7 +1090,7 @@ const DEFAULTS = Object.freeze({
         'The {{#if billing.cardLast4}}card ending in {{billing.cardLast4}}{{else}}card on file{{/if}} for your {{brand.companyName}} alarm monitoring expires {{billing.cardExpiry}}{{#if billing.nextChargeDate}}, before your next payment on <strong>{{billing.nextChargeDate}}</strong>{{/if}}.'
       ),
       p("Please add your new card so your monitoring isn't interrupted."),
-      '{{{button links.portal "Update your card"}}}',
+      '{{{button links.portalBilling "Update your card"}}}',
     ].join('\n'),
   },
 
@@ -964,6 +1206,30 @@ const DEFAULTS = Object.freeze({
       '{{{button links.sign "Review and sign"}}}',
       p(`If you have a question about the agreement, or you do not want to go ahead, reply to this email or call us at ${PHONE}.`),
       small('This link is personal to you{{#if sign.expiresAt}} and works until {{sign.expiresAt}}{{/if}}. Please do not forward this email.'),
+    ].join('\n'),
+  },
+
+  // Staff voided an agreement that was out for signing in the app ("Void the
+  // agreement", or "Withdraw and start again"). No prices and no codes: it
+  // only says the old link is dead and that a new agreement, if any, comes
+  // in its own email.
+  email_agreement_withdrawn: {
+    kind: 'email',
+    name: 'Agreement withdrawn',
+    description:
+      'Sent to the signers when staff void an agreement that was sent for signing, or withdraw it to start again. Says the signing link no longer works and that nothing is needed from them.',
+    subject: 'The {{brand.companyName}} agreement we sent you for signing has been withdrawn',
+    body: [
+      GREETING,
+      p(
+        'The {{brand.companyName}} alarm monitoring agreement we sent you{{#if withdrawn.sentAt}} on {{withdrawn.sentAt}}{{/if}}{{#if property.address}} for {{property.address}}{{/if}} has been withdrawn. The signing link in our earlier email no longer works.'
+      ),
+      p('You do not need to do anything.'),
+      '{{#if withdrawn.replaced}}',
+      p('We are sending you a new agreement in a separate email. Please use the link in that email instead.'),
+      '{{else}}',
+      p('If we send you a new agreement, it comes in a separate email with its own signing link.'),
+      '{{/if}}',
     ].join('\n'),
   },
 
@@ -1169,18 +1435,48 @@ function templateFingerprint(t) {
 // available" banner. The agreement is listed for the banner but never
 // replaced automatically.
 const LEGACY_FINGERPRINTS = Object.freeze({
-  // design v2 (December 2026)
-  agreement: Object.freeze(['860919157a15d653c8f1b906c2777ce6f9a6d44befcdbc4235375bb85959b252']),
-  code_sheet: Object.freeze(['e373554bf5edcd6ccfae9b948083bcc373fd0aaedfe7b72f4638137de45e8218']),
-  welcome_packet: Object.freeze(['7fc4bc2dc5e7950b36e8905ba24eb26ec5a606f215ecc9b4e131a557d69ff279']),
+  // design v2 (December 2026); then the v3 texts from before the
+  // emails-and-documents fixes (monitoring starts only when we confirm it,
+  // Billing page links, office hours, the plan line, PIN-free custom code
+  // sheets), which reached test databases only
+  agreement: Object.freeze([
+    '860919157a15d653c8f1b906c2777ce6f9a6d44befcdbc4235375bb85959b252',
+    'a5756c048b31c551adc98a9662b3145217e40f3ac4551a0ecea0389397278244',
+  ]),
+  code_sheet: Object.freeze([
+    'e373554bf5edcd6ccfae9b948083bcc373fd0aaedfe7b72f4638137de45e8218',
+    '89347bb56b7838133538d40a9eb511bfa9c23811829a8dca5ec2a15c92c30d02',
+  ]),
+  welcome_packet: Object.freeze([
+    '7fc4bc2dc5e7950b36e8905ba24eb26ec5a606f215ecc9b4e131a557d69ff279',
+    'c7e6cf8848a11540656d36bd03085f362400ecf33c66c52d7187100f0338c873',
+  ]),
   email_welcome: Object.freeze(['c9c71c82ea9e9ec68fdc1f87b0d1936782782a47f4b0d21ca9bcac63cae3ec5f']),
-  email_pay_link: Object.freeze(['2ab8e8a746fcc2571679c111993d79d2bd4bbcdb0fd9aea4d01b8b0da8b11f55']),
-  email_welcome_packet: Object.freeze(['30b59c37d5b65924632a65b20baad71c6f879afe87dae40fb7bbcf28900f5fa0']),
-  email_payment_nudge: Object.freeze(['bf5891c1c095dddfcee3caa44e0f294b9d1abc6f114146fba10a024d8362f5e4']),
-  email_upcoming_payment: Object.freeze(['fd46e1f1448f09f9b0cfa1fe951e4e651fac4216f07e6f8aff056e6576aa4e1a']),
+  email_pay_link: Object.freeze([
+    '2ab8e8a746fcc2571679c111993d79d2bd4bbcdb0fd9aea4d01b8b0da8b11f55',
+    'd441832a54235ab48f5274a0ffe2712d912b24c24b5be715c2c9f9d27429a47b',
+  ]),
+  email_welcome_packet: Object.freeze([
+    '30b59c37d5b65924632a65b20baad71c6f879afe87dae40fb7bbcf28900f5fa0',
+    'f9da6f36ea20e0c37435a903e2eb6afb30a1d02478fe42fe550aecae60ed5274',
+  ]),
+  email_payment_nudge: Object.freeze([
+    'bf5891c1c095dddfcee3caa44e0f294b9d1abc6f114146fba10a024d8362f5e4',
+    'bfa1d8693eb0cf2b59833660407d58b20b1070b19a2bb42684b482a6fd192fcf',
+  ]),
+  email_upcoming_payment: Object.freeze([
+    'fd46e1f1448f09f9b0cfa1fe951e4e651fac4216f07e6f8aff056e6576aa4e1a',
+    '32dd61cec17f1a2fd7eaa2b55942fb7c6a9689ca0d289f048ddaa3587908e564',
+  ]),
   email_receipt: Object.freeze(['2e6cf44aad2ef73f02ff9e65f68b3fa4aa1e8ed7142a7c7cbd40a4d29fe22979']),
-  email_payment_failed: Object.freeze(['f4586b56818eac49053a35f3acd611f639439d20a251c0474d37fa82e92c5fad']),
-  email_card_expiring: Object.freeze(['8450b7951b4023bb64130a7fa66f7b932e13e9faba22735acd57ca40a07f8939']),
+  email_payment_failed: Object.freeze([
+    'f4586b56818eac49053a35f3acd611f639439d20a251c0474d37fa82e92c5fad',
+    'e70d22b09c10fd940add178af89418998f0b0921e4de2e615f76bffda06e8be2',
+  ]),
+  email_card_expiring: Object.freeze([
+    '8450b7951b4023bb64130a7fa66f7b932e13e9faba22735acd57ca40a07f8939',
+    '2ef480f875f1cd23240240ef80ee6b2d7cf0666981472653924bd3d1138ce2e8',
+  ]),
   email_password_reset: Object.freeze(['e40f8e5036b8f7ece9db439167d29fa52c6555c4f213e81b5943686f99531d2f']),
   email_canceled: Object.freeze([
     '9b885c8b6221e5ba954659a83ee15d8b3a67cad39676fc6a1b01772d453f1763',
@@ -1215,8 +1511,13 @@ module.exports = {
   mix,
   luminance,
   contrastRatio,
+  accentOn,
   textOn,
   linkColorFor,
+  logoInk,
+  logoNeedsPlate,
+  PLATE_COLOR,
+  cleanCertification,
   resolveBrand,
   isTemplateKey,
   emailKindOf,

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Icon from '../icons.jsx';
-import { Notice, PasswordInput, Pill, Spinner, describedBy } from '../ui.jsx';
+import { Notice, PasswordInput, Pill, Spinner, describedBy, updateThenFocus } from '../ui.jsx';
 import { LIMITS, MAX_PIN_USERS, validateCodes } from '../../lib/setupRules.js';
-import { FieldError, LabelRow, SecretInput, SetupIcon, readSaveError } from './parts.jsx';
+import { CHECK_FIELDS, FieldError, LabelRow, SecretInput, SetupIcon, readSaveError } from './parts.jsx';
 import { suggestPhrase, suggestPin } from './suggest.js';
 
 // Choosing the codes (§4.2): the spoken disarm phrase and duress word, a
@@ -168,12 +168,10 @@ export default function CodesEditor({ view, onSave, onCancel, saveLabel = 'Save 
     const errs = { ...clientErrors };
     if (needsPassword && !currentPassword) errs.currentPassword = 'Enter your password.';
     if (Object.keys(errs).length) {
-      setServerErrors(needsPassword && !currentPassword ? { currentPassword: 'Enter your password.' } : {});
-      setFormError('Check the highlighted fields.');
-      const id = firstProblemId(errs);
-      const el = id && document.getElementById(id);
-      if (el) el.focus();
-      else if (formErrorRef.current) formErrorRef.current.focus();
+      updateThenFocus(() => {
+        setServerErrors(needsPassword && !currentPassword ? { currentPassword: 'Enter your password.' } : {});
+        setFormError(CHECK_FIELDS);
+      }, () => problemField(errs));
       return;
     }
     setBusy(true);
@@ -197,16 +195,27 @@ export default function CodesEditor({ view, onSave, onCancel, saveLabel = 'Save 
         else if (path === 'password') mapped.currentPassword = msg;
         else mapped[path] = msg;
       }
-      if (mapped.currentPassword) setCurrentPassword('');
-      setServerErrors(mapped);
-      setFormError(r.form);
-      setBusy(false);
-      const id = firstProblemId(mapped);
-      const el = id && document.getElementById(id);
-      if (el) el.focus();
-      else if (formErrorRef.current) formErrorRef.current.focus();
+      // Fields are enabled again before focus moves (they were disabled
+      // while saving).
+      updateThenFocus(() => {
+        if (mapped.currentPassword) setCurrentPassword('');
+        setServerErrors(mapped);
+        setFormError(r.form);
+        setBusy(false);
+      }, () => problemField(mapped));
     }
   }
+
+  // The first field with a problem, else the form message.
+  function problemField(errs) {
+    const id = firstProblemId(errs);
+    return (id && document.getElementById(id)) || formErrorRef.current;
+  }
+
+  // "Check the highlighted fields" only while a field still shows a problem
+  // (R5-07); any other message stays until the next save.
+  const fieldsInError = Object.values(serverErrors).some(Boolean) || (showAll && Object.keys(clientErrors).length > 0);
+  const shownFormError = formError === CHECK_FIELDS && !fieldsInError ? '' : formError;
 
   const phraseField = (field, label, help, suggestLabel) => {
     const id = `${idPrefix}-${field}`;
@@ -438,10 +447,10 @@ export default function CodesEditor({ view, onSave, onCancel, saveLabel = 'Save 
         <span>Only you and the monitoring centre can see your codes. We never send them by email.</span>
       </p>
 
-      {formError && (
+      {shownFormError && (
         <p className="pt-inline-error" role="alert" tabIndex={-1} ref={formErrorRef}>
           <Icon name="alert" size={16} />
-          <span>{formError}</span>
+          <span>{shownFormError}</span>
         </p>
       )}
 

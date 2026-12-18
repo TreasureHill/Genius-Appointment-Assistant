@@ -5,7 +5,7 @@ import { papi } from './portalApi.js';
 import { PortalAuthFrame } from './PortalShell.jsx';
 import { errText, useBrand, usePortalTitle } from './portalAuth.jsx';
 import { sentence } from './format.js';
-import { Spinner } from './ui.jsx';
+import { Spinner, updateThenFocus } from './ui.jsx';
 
 // /portal/forgot — reset a password, or create one (someone who never set a
 // password gets a fresh "create your password" link). The server answers the
@@ -42,8 +42,12 @@ export default function PortalForgot() {
       setSent(sentence(r && r.message) || `If ${brand.companyName} has an account for that email, a link is on its way.`);
     } catch (err) {
       if (err.status === 429 || err.status === 0 || !err.status) {
-        setError(errText(err, 'Too many requests. Please wait a few minutes and try again.'));
-        if (inputRef.current) inputRef.current.focus();
+        // The field is enabled again before focus goes back to it.
+        updateThenFocus(() => {
+          setError(errText(err, 'Too many requests. Please wait a few minutes and try again.'));
+          setBusy(false);
+        }, inputRef);
+        return;
       } else {
         // Same answer whatever happened, so the page cannot be used to check for accounts.
         setSent(`If ${brand.companyName} has an account for that email, a link is on its way.`);

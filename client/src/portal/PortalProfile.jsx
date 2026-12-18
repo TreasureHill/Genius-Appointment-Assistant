@@ -5,7 +5,7 @@ import { papi } from './portalApi.js';
 import { errField, errText, useBrand, usePortalAuth, usePortalTitle } from './portalAuth.jsx';
 import { useContract } from './PortalData.jsx';
 import { initials, sentence } from './format.js';
-import { Card, Dialog, Field, LiveMessage, PageHeader, PasswordInput, PasswordRule, Spinner, describedBy } from './ui.jsx';
+import { Card, Dialog, Field, LiveMessage, NEW_PASSWORD_HINT, PageHeader, PasswordInput, PasswordRule, Spinner, describedBy, updateThenFocus } from './ui.jsx';
 import { validateContacts } from '../lib/setupRules.js';
 
 // /portal/profile (§5.1): name (shown, changed by asking us), phone (editable;
@@ -44,6 +44,7 @@ function DetailsCard() {
   const [error, setError] = useState('');
   const [msg, setMsg] = useState('');
   const inputRef = useRef(null);
+  const saveRef = useRef(null);
   const changed = phone.trim() !== saved.trim();
 
   async function save(e) {
@@ -71,10 +72,14 @@ function DetailsCard() {
       setMsg(r && Array.isArray(r.changed) && r.changed.length === 0 ? 'No change: that is already your number.' : 'Saved. Your agreement and the monitoring centre will use this number.');
       reload();
     } catch (err) {
-      setError(errText(err, 'Your phone number could not be saved. Please try again.'));
-      if (inputRef.current) inputRef.current.focus();
+      updateThenFocus(() => {
+        setError(errText(err, 'Your phone number could not be saved. Please try again.'));
+        setBusy(false);
+      }, inputRef);
+      return;
     }
-    setBusy(false);
+    // Focus stays on the button that was pressed (it was disabled meanwhile).
+    updateThenFocus(() => setBusy(false), saveRef);
   }
 
   const name = (me && me.name) || '';
@@ -106,7 +111,13 @@ function DetailsCard() {
           <dt>Email</dt>
           <dd>
             {(me && me.email) || ''}
-            <span className="pt-dd-hint">You sign in with this email. To change it, send us a message.</span>
+            <span className="pt-dd-hint">
+              You sign in with this email. To change it,{' '}
+              <Link to={link('/portal/help?about=update_details')} className="pt-link">
+                send us a{'\u00a0'}message
+              </Link>
+              .
+            </span>
           </dd>
         </div>
       </dl>
@@ -131,7 +142,7 @@ function DetailsCard() {
               disabled={busy}
               maxLength={40}
             />
-            <button type="submit" className="pt-btn pt-btn-secondary" disabled={busy}>
+            <button type="submit" className="pt-btn pt-btn-secondary" disabled={busy} ref={saveRef}>
               {busy ? <Spinner /> : null}
               <span>{busy ? 'Saving…' : 'Save phone'}</span>
             </button>
@@ -155,6 +166,7 @@ function PasswordCard() {
   const [errors, setErrors] = useState({ current: '', next: '', again: '', form: '' });
   const [msg, setMsg] = useState('');
   const refs = { current: useRef(null), next: useRef(null), again: useRef(null) };
+  const submitRef = useRef(null);
 
   async function submit(e) {
     e.preventDefault();
@@ -184,17 +196,26 @@ function PasswordCard() {
       const text = errText(err);
       const code = err.message;
       if (code === 'wrong_password' || field === 'currentPassword') {
-        setErrors({ ...errs, current: text });
-        setCurrent('');
-        if (refs.current.current) refs.current.current.focus();
+        updateThenFocus(() => {
+          setErrors({ ...errs, current: text });
+          setCurrent('');
+          setBusy(false);
+        }, refs.current);
       } else if (code === 'weak_password' || field === 'newPassword' || field === 'password') {
-        setErrors({ ...errs, next: text });
-        if (refs.next.current) refs.next.current.focus();
+        // The server's own words: too common, your email address, and so on.
+        updateThenFocus(() => {
+          setErrors({ ...errs, next: text });
+          setBusy(false);
+        }, refs.next);
       } else {
-        setErrors({ ...errs, form: text });
+        updateThenFocus(() => {
+          setErrors({ ...errs, form: text });
+          setBusy(false);
+        }, submitRef);
       }
+      return;
     }
-    setBusy(false);
+    updateThenFocus(() => setBusy(false), submitRef);
   }
 
   return (
@@ -225,7 +246,7 @@ function PasswordCard() {
           />
           <PasswordRule id="pt-pw-new-rule" value={next} min={PASSWORD_MIN} />
           <p className="pt-hint" id="pt-pw-new-hint">
-            A short sentence is easy to remember and hard to guess.
+            {NEW_PASSWORD_HINT}
           </p>
         </Field>
         <Field id="pt-pw-again" label="New password again" error={errors.again}>
@@ -247,7 +268,7 @@ function PasswordCard() {
           </p>
         )}
         <div className="pt-form-actions">
-          <button type="submit" className="pt-btn pt-btn-primary" disabled={busy}>
+          <button type="submit" className="pt-btn pt-btn-primary" disabled={busy} ref={submitRef}>
             {busy ? <Spinner /> : null}
             <span>{busy ? 'Changing…' : 'Change password'}</span>
           </button>

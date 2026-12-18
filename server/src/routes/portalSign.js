@@ -34,8 +34,9 @@ const { resolveBrand } = require('../services/contracts/templateDefaults');
 //                the review (envelope.reviews) and logs sign_link_opened
 //   /return      after the ceremony: {state: 'signed' | 'waiting_for_others'
 //                | 'declined' | 'not_finished' | 'not_available' |
-//                'signed_pending'}; the page re-reads our copy (Connect
-//                normally lands within seconds) at most 3 times per return;
+//                'signed_pending' | 'declined_pending'}; the page re-reads
+//                our copy (Connect normally lands within seconds) at most 3
+//                times per return;
 //                DocuSign itself is asked at most once per envelope per 15
 //                minutes, shared with Connect, the poller and staff refresh
 //   /correction  "Something is wrong": a portal request + staff alert
@@ -491,7 +492,10 @@ router.post('/return', returnLimits, async (req, res) => {
       answer = fresh ? await answerFor(fresh) : null;
       if (answer) return res.json(answer);
     }
-    if (event === 'decline') return res.json({ state: 'not_finished' });
+    // Declined in DocuSign, not in our copy yet: the signer chose not to
+    // sign, so the page says so (and offers no "Return to signing"); Connect
+    // or the poller records it.
+    if (event === 'decline') return res.json({ state: 'declined_pending' });
     const out = { state: 'signed_pending', checksLeft: take.checksLeft };
     if (take.retryAfter) out.retryAfter = take.retryAfter;
     return res.json(out);
