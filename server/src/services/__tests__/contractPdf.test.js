@@ -637,6 +637,23 @@ t('R6-02: the person who completes it for us carries the job title; empty "compl
   assert.strictEqual(pdf.printedSigning(sg, {}), sg);
 });
 
+t('R6-02: a paper copy printed with the people named but no job title yet gets a line for the title, never just the name', () => {
+  const sd = { place: 'The client’s home', solicitedBy: '', negotiatedBy: 'Morgan Example', concludedBy: 'Morgan Example', representativeTitle: '', negotiatedInPerson: false };
+  const paper = contract(two, { status: 'draft', signingMode: 'paper', signingDetails: sd });
+  let rows = detailRows(pdf.agreementData(paper, { setting: SETTING }));
+  assert.strictEqual(pdf.TITLE_FILL_IN, '______________ (job title)');
+  assert.strictEqual(rows['Explained this agreement to you'], `Morgan Example, ${pdf.TITLE_FILL_IN}`);
+  assert.strictEqual(rows['Completed this agreement with you for us'], `Morgan Example, ${pdf.TITLE_FILL_IN}`);
+  assert.strictEqual(rows['First contacted you about this service'], pdf.FILL_IN);
+  // Someone else explained it: the title stays with the person who completes it.
+  rows = detailRows(pdf.agreementData({ ...paper, signingDetails: { ...sd, negotiatedBy: 'Lee Example' } }, { setting: SETTING }));
+  assert.strictEqual(rows['Explained this agreement to you'], 'Lee Example');
+  assert.strictEqual(rows['Completed this agreement with you for us'], `Morgan Example, ${pdf.TITLE_FILL_IN}`);
+  // The countersigner's title fills it once known.
+  rows = detailRows(pdf.agreementData({ ...paper, companySigner: { name: 'Morgan Example', title: 'Sales representative' } }, { setting: SETTING }));
+  assert.strictEqual(rows['Completed this agreement with you for us'], 'Morgan Example, Sales representative');
+});
+
 // The statement must start page 2 and be printed whole there (§8.3), at 10pt
 // or more, with page 1 holding the details and the plan box.
 async function assertStatementOnPage2(rows) {

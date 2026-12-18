@@ -1060,6 +1060,66 @@ async function packagesInUse(keepKeys) {
   }
 }
 
+// The agreements a new tax rate `toBps` would break, by number: a sent
+// agreement prints each plan with the tax at the rate of its send and its
+// client signs that price, and a signed one waiting for payment is charged
+// exactly the price it shows (the checkout refuses any other rate,
+// billing.checkoutPriceMode, and alerts the admin). Live subscriptions keep
+// the Stripe tax rate they started with, and a draft is priced again when it
+// is sent, so neither blocks the change. Legacy rows without a price
+// (unitCents null) are charged at today's rate and never count. Fails open
+// (logged), like packagesInUse.
+// → { sent: string[], awaitingPayment: string[] }
+async function agreementsShowingOtherTax(toBps) {
+  try {
+    const AlarmContract = require('../models/AlarmContract');
+    const other = { $ne: toBps };
+    const [sent, awaitingPayment] = await Promise.all([
+      AlarmContract.distinct('number', { status: 'sent', priceTable: { $elemMatch: { unitCents: { $gt: 0 }, taxBps: other } } }),
+      AlarmContract.distinct('number', {
+        status: 'awaiting_payment',
+        'pricing.unitCents': { $gt: 0 },
+        'pricing.taxBps': other,
+        'billing.subscriptionId': { $in: [null, ''] },
+      }),
+    ]);
+    const clean = (list) => [...new Set((list || []).map((n) => String(n == null ? '' : n)).filter(Boolean))].sort();
+    return { sent: clean(sent), awaitingPayment: clean(awaitingPayment) };
+  } catch (err) {
+    console.warn('[settings] could not check which agreements show the tax rate:', err.message);
+    return { sent: [], awaitingPayment: [] };
+  }
+}
+
+// "NW-2026-00011, NW-2026-00013 and 4 more" (at most five numbers).
+function agreementList(numbers) {
+  const shown = numbers.slice(0, 5);
+  const more = numbers.length - shown.length;
+  if (more > 0) return `${shown.join(', ')} and ${more} more`;
+  return shown.length > 1 ? `${shown.slice(0, -1).join(', ')} and ${shown[shown.length - 1]}` : shown[0] || '';
+}
+
+// The refusal when a tax change would break open agreements (pure).
+function taxChangeRefusal(fromBps, toBps, held) {
+  const from = pricing.formatTaxRate(fromBps);
+  const to = pricing.formatTaxRate(toBps);
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const parts = [];
+  if (held.sent.length) parts.push(count(held.sent.length, 'sent agreement waiting for signature', 'sent agreements waiting for signature'));
+  if (held.awaitingPayment.length) parts.push(count(held.awaitingPayment.length, 'signed agreement waiting for payment', 'signed agreements waiting for payment'));
+  const numbers = [...held.sent, ...held.awaitingPayment];
+  const one = numbers.length === 1;
+  return {
+    error: 'invalid_state',
+    field: 'taxBps',
+    message:
+      `The tax rate cannot change from ${from} to ${to} yet: ${parts.join(' and ')} ${one ? 'shows' : 'show'} ${from} (${agreementList(numbers)}), ` +
+      `and ${one ? 'that client' : 'their clients'} could not pay at ${to}. Change the rate after ${one ? 'it is' : 'they are'} paid, or cancel ${one ? 'it' : 'them'} first.`,
+    agreements: numbers,
+    taxBps: { from: fromBps, to: toBps },
+  };
+}
+
 // Has any contract got a monitoring account number yet? Fails closed (true)
 // when the check itself fails, so numbering is never changed blindly.
 async function accountNumbersAssigned() {
@@ -1355,10 +1415,19 @@ router.patch('/alarm/packages', handle(async (req, res) => {
       inUseLabels: inUse.map((k) => labels.get(k) || k),
     });
   }
+  // A new tax rate must not strand agreements that show the current one
+  // (agreementsShowingOtherTax). Only a real change of the rate is checked:
+  // the form always sends it, and the label may change at any time.
+  const taxGiven = b.taxBps != null && b.taxBps !== '';
+  const fromBps = pricing.getTax().taxBps;
+  if (taxGiven && v.taxBps !== fromBps) {
+    const held = await agreementsShowingOtherTax(v.taxBps);
+    if (held.sent.length || held.awaitingPayment.length) return res.status(409).json(taxChangeRefusal(fromBps, v.taxBps, held));
+  }
   const s = await Setting.getSingleton();
   s.alarm = s.alarm || {};
   s.alarm.packages = v.packages;
-  if (b.taxBps != null && b.taxBps !== '') s.alarm.taxBps = v.taxBps;
+  if (taxGiven) s.alarm.taxBps = v.taxBps;
   if (b.taxLabel != null) s.alarm.taxLabel = v.taxLabel;
   s.alarm.pricingUpdatedAt = new Date();
   s.alarm.pricingUpdatedBy = who(req);

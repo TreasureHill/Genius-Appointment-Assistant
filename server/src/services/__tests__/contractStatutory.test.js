@@ -117,7 +117,7 @@ t('late start (R1-07): a recorded start after day 30 opens it from day 30 until 
   const r = statutory.checkCancelChoice(unknown, { when: 'period_end', refund: 'none' }, { now: day(200), paidCents: 22368 });
   assert.strictEqual(r.statutoryRule, '');
   assert.deepStrictEqual(r.warnings, [
-    'No monitoring start date is recorded. If monitoring did not start by 2026-12-31, the client may cancel with a full refund (CPA s. 23): record the start date, or refund every payment.',
+    'No monitoring start date is recorded. If monitoring did not start by December 31, 2026, the client may cancel with a full refund (CPA s. 23): record the start date, or refund every payment.',
   ]);
   // A full refund needs no warning.
   assert.deepStrictEqual(statutory.checkCancelChoice(unknown, { when: 'now', refund: 'all_payments' }, { now: day(200), paidCents: 22368 }).warnings, []);
@@ -263,7 +263,7 @@ t('an enforced open window refuses less than a full refund now (409 statutory_re
       assert.strictEqual(e.statutory.enforced, true);
       assert.ok(!('windows' in e.statutory), 'public part only');
       assert.deepStrictEqual(e.required, { when: 'now', refund: 'all_payments' });
-      assert.match(e.message, /until 2026-12-12/);
+      assert.match(e.message, /until December 12, 2026/);
     }
   );
   rejectsWith(() => statutory.checkCancelChoice(coolingOff(), { when: 'period_end', refund: 'none' }, { now: day(4), amounts }), 'statutory_refund_required');
@@ -315,6 +315,8 @@ t('end-of-month policy: the client stopping today without a refund is allowed an
   const r = statutory.checkCancelChoice(c, { when: 'now', refund: 'none' }, { now: day(60), amounts });
   assert.strictEqual(r.override.kind, 'customer_ended_early');
   assert.strictEqual(statutory.checkCancelChoice(c, { when: 'period_end', refund: 'none' }, { now: day(60), amounts }).override, null);
+  // The paid period is over (no paid days left): nothing was given up, nothing recorded.
+  assert.strictEqual(statutory.checkCancelChoice(c, { when: 'now', refund: 'none' }, { now: day(60), amounts: { ...amounts, unused_days: 0 } }).override, null);
 });
 t('s. 83: the client asked to start during the cooling-off period → keep at most the days monitored', () => {
   const c = coolingOff(); // monitoring from day 1; cooling-off until day 11

@@ -1971,8 +1971,10 @@ async function cancelContract(contractOrId, input = {}, { user = '', now = new D
  * @param {object|string} contract
  * @param {{effective?: 'today'|'period_end', requestedAt?: Date, by?: string}} [opts] by = the portal user's email
  * @returns {Promise<{contract: object, effective: string, effectiveAt: Date|null, refundRule: string, refundCents: number,
- *   openCents: number, monitored: boolean, policy: string, alreadyRequested: boolean}>}
- *   refundRule: statutory | review | nothing_paid | unused_days | end_of_month | period_end | none
+ *   openCents: number, monitored: boolean, policy: string, statutory: object, alreadyRequested: boolean}>}
+ *   refundRule: statutory | review | nothing_paid | unused_days | end_of_month | period_end | none;
+ *   statutory: the windows at the notice ({open, enforced, rule, label, endsAt}): with 'review',
+ *   open = a window the app does not enforce, closed = a late start nobody confirmed
  * @throws invalid_state (not a signed, running agreement) | validation_failed (that end date is not offered) | not_configured
  */
 async function scheduleCustomerCancel(contract, { effective = 'period_end', requestedAt = null, by = '' } = {}) {
@@ -1993,6 +1995,7 @@ async function scheduleCustomerCancel(contract, { effective = 'period_end', requ
       openCents: terms.openCents,
       monitored: terms.monitored,
       policy: terms.policy,
+      statutory: terms.statutory,
       alreadyRequested: true,
     };
   };
@@ -2112,6 +2115,7 @@ async function scheduleCustomerCancel(contract, { effective = 'period_end', requ
     openCents: terms.openCents,
     monitored: terms.monitored,
     policy: terms.policy,
+    statutory: terms.statutory,
     alreadyRequested: false,
   };
 }

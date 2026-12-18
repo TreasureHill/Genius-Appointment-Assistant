@@ -1318,6 +1318,25 @@ t('a failed-payment email is held and released the same way; a staff resend of a
   );
 });
 
+t('R1-06: an invoice found only by its customer goes to the agreement that bills, never to a draft that carries the customer id', async () => {
+  const { findContract } = billing._internal;
+  const old = makeContract({ number: 'GA-2026-00610', isCurrent: false, billing: { status: 'canceled', subscriptionId: 'sub_r106_old', customerId: 'cus_r106' } });
+  // The restart draft (and a sent or voided one) carry the household's
+  // customer id for checkout, but nothing is billed on them yet.
+  const draft = makeContract({ number: 'GA-2026-00611', envelope: {}, regeneratedFrom: old._id, billing: { status: 'none', customerId: 'cus_r106' } });
+  const sentOne = makeContract({ number: 'GA-2026-00612', envelope: { status: 'sent' }, billing: { status: 'none', customerId: 'cus_r106' } });
+  assert.deepStrictEqual([contractNow(draft).status, contractNow(sentOne).status], ['draft', 'sent']);
+  // A one-off invoice (a false-alarm fee): no subscription, no contract id.
+  assert.strictEqual(String((await findContract({ customerId: 'cus_r106' }))._id), String(old._id));
+  // Only drafts with the customer: nothing is billed there, so nothing is found.
+  const lone = makeContract({ number: 'GA-2026-00613', envelope: {}, billing: { status: 'none', customerId: 'cus_r106_lone' } });
+  assert.strictEqual(contractNow(lone).status, 'draft');
+  assert.strictEqual(await findContract({ customerId: 'cus_r106_lone' }), null);
+  // Once the new agreement bills (signed, its own subscription), it is the owner.
+  const signed = makeContract({ number: 'GA-2026-00614', billing: { status: 'active', subscriptionId: 'sub_r106_new', customerId: 'cus_r106' } });
+  assert.strictEqual(String((await findContract({ customerId: 'cus_r106' }))._id), String(signed._id));
+});
+
 t('teardown', () => {
   restorers.forEach((r) => r());
   Object.assign(env.stripe, savedEnv);

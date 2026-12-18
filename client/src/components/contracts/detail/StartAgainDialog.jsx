@@ -79,10 +79,10 @@ export default function StartAgainDialog({ d, mode = 'regenerate', onClose, onDo
           <legend>Who is the new agreement for?</legend>
           <div className="cd-choices">
             <Choice name={`${base}-house`} value="same" checked={same} onChange={() => setSame(true)} title="The same household" disabled={busy}>
-              The same people, for example with a different plan or corrected details.
+              The same people, for example with a different plan or corrected details. Their PIN holders and saved card carry over.
             </Choice>
             <Choice name={`${base}-house`} value="new" checked={!same} onChange={() => setSame(false)} title="A new household" disabled={busy}>
-              New owners at the same address. Enter their names and emails in the draft.
+              New owners at the same address. Enter their names and emails in the draft. Nothing of the previous household is copied: no contacts, codes, PIN holders or saved card.
             </Choice>
           </div>
         </fieldset>
@@ -106,7 +106,7 @@ export default function StartAgainDialog({ d, mode = 'regenerate', onClose, onDo
                   ? 'There are no contacts or codes to copy.'
                   : !same
                     ? 'Only for the same household: new owners choose their own contacts and codes.'
-                    : 'The client only has to confirm them after signing. If the signers’ emails change in the draft, nothing is copied.'}
+                    : 'The client only has to confirm them after signing. If you change the signers’ emails in the draft, everything copied from this household is removed, the saved card included.'}
             </span>
           </span>
         </label>

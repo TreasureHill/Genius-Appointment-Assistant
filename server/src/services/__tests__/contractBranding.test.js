@@ -1314,6 +1314,84 @@ t('PATCH /alarm/packages: custom plans on contracts never block a save (R4-01); 
     pricing.resetToDefaults();
   }
 });
+t('PATCH /alarm/packages: a new tax rate waits while sent or signed unpaid agreements show the current one (R4-01); the label and an unchanged rate always save', async () => {
+  const savedSignable = settingsRouter._deps.signableKeys;
+  try {
+    settingsRouter._deps.signableKeys = () => null;
+    const catalog = [{ key: 'basic', label: 'Basic monitoring', unitCents: 2499 }, { key: 'smart', label: 'Smart home monitoring', unitCents: 3299 }];
+    const calls = [];
+    let held = { sent: ['NW-2026-00013'], unpaid: ['NW-2026-00021', 'NW-2026-00017'] };
+    routeState.inUse = (field, filter) => {
+      calls.push({ field, filter });
+      if (field === 'package') return ['c_abc123']; // a custom plan never blocks
+      if (field !== 'number') return [];
+      if (filter.status === 'sent') return held.sent;
+      if (filter.status === 'awaiting_payment') return held.unpaid;
+      return [];
+    };
+    // The same rate with a new label: saved, and no agreement is looked up.
+    const label = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1300, taxLabel: 'Sales tax' } }));
+    assert.strictEqual(label.status, 200, JSON.stringify(label.body));
+    assert.strictEqual(routeState.doc.alarm.taxLabel, 'Sales tax');
+    assert.ok(!calls.some((c) => c.field === 'number'), 'an unchanged rate checks nothing');
+    // A new rate: refused with the agreements that show the current one, nothing saved.
+    const r = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(r.status, 409, JSON.stringify(r.body));
+    assert.strictEqual(r.body.error, 'invalid_state');
+    assert.strictEqual(r.body.field, 'taxBps');
+    assert.strictEqual(r.body.inUse, undefined, 'not a plan refusal: the form shows this message as it is');
+    assert.deepStrictEqual(r.body.agreements, ['NW-2026-00013', 'NW-2026-00017', 'NW-2026-00021']);
+    assert.deepStrictEqual(r.body.taxBps, { from: 1300, to: 1500 });
+    assert.strictEqual(
+      r.body.message,
+      'The tax rate cannot change from 13% to 15% yet: 1 sent agreement waiting for signature and 2 signed agreements waiting for payment show 13% (NW-2026-00013, NW-2026-00017 and NW-2026-00021), and their clients could not pay at 15%. Change the rate after they are paid, or cancel them first.'
+    );
+    assert.ok(!/[!—]/.test(r.body.message), r.body.message);
+    assert.strictEqual(routeState.doc.alarm.taxBps, 1300, 'nothing was saved');
+    assert.strictEqual(routeState.doc.alarm.taxLabel, 'Sales tax');
+    assert.strictEqual(pricing.getTax().taxBps, 1300);
+    // Sent agreements count by their printed rows, signed ones by the price
+    // they will be charged; live subscriptions and legacy rows without a price never count.
+    const sentCall = calls.find((c) => c.field === 'number' && c.filter.status === 'sent');
+    assert.deepStrictEqual(sentCall.filter.priceTable, { $elemMatch: { unitCents: { $gt: 0 }, taxBps: { $ne: 1500 } } });
+    const unpaidCall = calls.find((c) => c.field === 'number' && c.filter.status === 'awaiting_payment');
+    assert.deepStrictEqual(unpaidCall.filter['pricing.taxBps'], { $ne: 1500 });
+    assert.deepStrictEqual(unpaidCall.filter['pricing.unitCents'], { $gt: 0 });
+    assert.deepStrictEqual(unpaidCall.filter['billing.subscriptionId'], { $in: [null, ''] });
+    assert.ok(!calls.some((c) => c.field === 'number' && /active|past_due|unpaid/.test(JSON.stringify(c.filter.status))), 'live subscriptions are not checked');
+    // One agreement: the words follow.
+    held = { sent: [], unpaid: ['NW-2026-00021'] };
+    const one = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1350, taxLabel: 'HST' } }));
+    assert.strictEqual(one.status, 409);
+    assert.strictEqual(
+      one.body.message,
+      'The tax rate cannot change from 13% to 13.5% yet: 1 signed agreement waiting for payment shows 13% (NW-2026-00021), and that client could not pay at 13.5%. Change the rate after it is paid, or cancel it first.'
+    );
+    // Many: five numbers and a count.
+    held = { sent: ['NW-2026-00001', 'NW-2026-00002', 'NW-2026-00003', 'NW-2026-00004'], unpaid: ['NW-2026-00005', 'NW-2026-00006', 'NW-2026-00007'] };
+    const many = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(many.status, 409);
+    assert.ok(/show 13% \(NW-2026-00001, NW-2026-00002, NW-2026-00003, NW-2026-00004, NW-2026-00005 and 2 more\)/.test(many.body.message), many.body.message);
+    assert.strictEqual(many.body.agreements.length, 7);
+    // Once they are paid or cancelled, the new rate is saved and goes live.
+    held = { sent: [], unpaid: [] };
+    const saved = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(saved.status, 200, JSON.stringify(saved.body));
+    assert.strictEqual(routeState.doc.alarm.taxBps, 1500);
+    assert.strictEqual(pricing.getTax().taxBps, 1500);
+    // A form without the rate keeps it and checks nothing.
+    calls.length = 0;
+    held = { sent: ['NW-2026-00013'], unpaid: [] };
+    const noRate = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxLabel: 'HST' } }));
+    assert.strictEqual(noRate.status, 200, JSON.stringify(noRate.body));
+    assert.strictEqual(routeState.doc.alarm.taxBps, 1500);
+    assert.ok(!calls.some((c) => c.field === 'number'));
+  } finally {
+    routeState.inUse = [];
+    settingsRouter._deps.signableKeys = savedSignable;
+    pricing.resetToDefaults();
+  }
+});
 t('POST /alarm/packages/sync-stripe: 503 not_configured without Stripe', async () => {
   const saved = env.stripe.configured;
   try {

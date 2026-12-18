@@ -4,7 +4,7 @@ import Icon from './icons.jsx';
 import { papi } from './portalApi.js';
 import { errField, errText, useBrand, usePortalAuth, usePortalTitle } from './portalAuth.jsx';
 import { useContract } from './PortalData.jsx';
-import { dateLong, telHref } from './format.js';
+import { dateLong, money, sentence, telHref } from './format.js';
 import { Card, Field, KeepTogether, Notice, PageHeader, PasswordInput, Spinner, describedBy } from './ui.jsx';
 import { CallUsLink, ContractGate } from './parts.jsx';
 
@@ -13,9 +13,16 @@ import { CallUsLink, ContractGate } from './parts.jsx';
 // next, confirm with the password, then a confirmation. POST
 // …/contracts/:id/cancel {effective, password}; the server schedules Stripe
 // at once, emails everyone on the agreement and tells our team.
+// What each date does with the money is the server's (cancelService.terms:
+// refundText and chargeText, the same words as the cancel_requested email):
+// a refund of every payment inside a legal cancellation period (then only
+// today), an overdue payment that stays due, nothing paid yet. The page
+// never words a refund from the policy alone.
 
 const RETENTION_DAYS = 30; // SECRET_RETENTION_DAYS (§4.7), the number the agreement prints
 const REFUND_DAYS = 15;
+// The refund rules that mean money goes back once our team finishes.
+const REFUND_RULES = ['statutory', 'unused_days'];
 
 export default function PortalCancel() {
   usePortalTitle('Cancel my service');
@@ -37,14 +44,18 @@ export default function PortalCancel() {
   );
 }
 
-/** The sentence about money for an end date (pure). */
-export function refundSentence(effective, policy, c) {
-  const paidOnce = Boolean(c && c.billing && c.billing.paidCount > 0);
-  if (!paidOnce && c && c.status === 'awaiting_payment') return 'You have not paid anything yet, so nothing is charged.';
-  if (effective === 'period_end') return 'You are not charged again.';
-  if (policy === 'unused_days') return `Unused days you paid for are refunded to your card within ${REFUND_DAYS} days. You are not charged again.`;
-  return 'The month you already paid for is not refunded, and you are not charged again.';
+/**
+ * The money sentences for one end date, as the server words them (pure):
+ * the refund, then what is still charged. Nothing paid: one sentence.
+ * @param {{refundRule?: string, refundText?: string, chargeText?: string}} term
+ */
+export function moneyText(term) {
+  const t = term || {};
+  if (t.refundRule === 'nothing_paid') return sentence(t.chargeText || 'You have not paid anything, so nothing is charged or refunded');
+  return [sentence(t.refundText), sentence(t.chargeText)].filter(Boolean).join(' ');
 }
+
+const refundComing = (term) => Boolean(term && REFUND_RULES.includes(term.refundRule) && Number(term.refundCents) > 0);
 
 function CancelFlow({ c }) {
   const { me } = usePortalAuth();
@@ -53,6 +64,8 @@ function CancelFlow({ c }) {
   const tz = me && me.timezone;
   const cs = c.cancelService || {};
   const options = Array.isArray(cs.options) ? cs.options : [];
+  const terms = cs.terms || {};
+  const termOf = (eff) => terms[eff] || {};
   const [step, setStep] = useState('choose');
   const [effective, setEffective] = useState(options.length === 1 ? options[0] : '');
   const [password, setPassword] = useState('');
@@ -113,20 +126,34 @@ function CancelFlow({ c }) {
     );
   }
 
-  const policy = cs.policy || 'end_of_month';
   const periodEnd = cs.periodEndAt ? dateLong(cs.periodEndAt, tz) : '';
   const choices = [
     options.includes('period_end') && {
       value: 'period_end',
       title: periodEnd ? `At the end of the month you paid for: ${periodEnd}` : 'At the end of the month you paid for',
-      text: `${c.monitoringStartedAt ? 'Your home stays monitored until then. ' : ''}${refundSentence('period_end', policy, c)}`,
+      text: `${c.monitoringStartedAt ? 'Your home stays monitored until then. ' : ''}${moneyText(termOf('period_end'))}`,
     },
     options.includes('today') && {
       value: 'today',
       title: 'Today',
-      text: `${c.monitoringStartedAt ? 'Monitoring stops today.' : 'Your agreement ends today.'} ${refundSentence('today', policy, c)}`,
+      text: `${c.monitoringStartedAt ? 'Monitoring stops today.' : 'Your agreement ends today.'} ${moneyText(termOf('today'))}`,
     },
   ].filter(Boolean);
+  const onlyToday = options.length === 1 && options[0] === 'today';
+  const onlyTodayWhy = !onlyToday || cs.statutory
+    ? ''
+    : Number(cs.openCents) > 0
+      ? 'A payment is overdue, so your service can only end today.'
+      : c.status !== 'awaiting_payment'
+        ? 'Your agreement has no monthly payment running, so it can only end today.'
+        : '';
+  const picked = effective ? termOf(effective) : null;
+  const phoneLink = brand.phone ? (
+    <>
+      {' '}
+      at <a href={telHref(brand.phoneDigits || brand.phone)}>{brand.phone}</a>
+    </>
+  ) : null;
 
   async function confirm(ev) {
     ev.preventDefault();
@@ -141,7 +168,8 @@ function CancelFlow({ c }) {
       const r = await papi.post(`/api/portal/contracts/${encodeURIComponent(c.id)}/cancel`, { effective, password });
       setPassword('');
       // Keep the agreement as it was before: the reload below shows it cancelled,
-      // and the confirmation is worded from what it was (paid? monitored?).
+      // and the confirmation is worded from what it was (monitored?) and the
+      // terms the server recorded.
       setResult({ ...r, effective: (r && r.cancelRequest && r.cancelRequest.effective) || effective, before: c });
       reload();
     } catch (err) {
@@ -161,6 +189,7 @@ function CancelFlow({ c }) {
 
   if (step === 'confirm') {
     const chosen = choices.find((x) => x.value === effective) || choices[0];
+    const term = termOf(chosen ? chosen.value : effective);
     const pwError = error.field === 'password' ? error.text : '';
     return (
       <form className="pt-stack" onSubmit={confirm} noValidate>
@@ -178,9 +207,15 @@ function CancelFlow({ c }) {
               <dt>Your service ends</dt>
               <dd>{effective === 'today' ? 'Today' : periodEnd || 'At the end of the month you paid for'}</dd>
             </div>
+            {term.refundRule !== 'nothing_paid' && term.refundText && (
+              <div>
+                <dt>Refund</dt>
+                <dd>{sentence(term.refundText)}</dd>
+              </div>
+            )}
             <div>
               <dt>Payments</dt>
-              <dd>{refundSentence(effective, policy, c)}</dd>
+              <dd>{sentence(term.chargeText) || 'You are not charged again.'}</dd>
             </div>
           </dl>
           <p className="pt-muted">
@@ -234,6 +269,15 @@ function CancelFlow({ c }) {
 
   return (
     <div className="pt-stack">
+      {cs.statutory && (
+        <Notice tone="info" title="You can cancel with a full refund">
+          <p>
+            You are cancelling within a period the Consumer Protection Act, 2002 gives you, so everything you paid
+            {Number(termOf('today').refundCents) > 0 ? ` (${money(termOf('today').refundCents)})` : ''} is refunded within {REFUND_DAYS} days. Cancelling this way ends
+            your agreement today.
+          </p>
+        </Notice>
+      )}
       <Card>
         <p className="pt-steps-count">Step 1 of 2</p>
         <h2 className="pt-h2" tabIndex={-1} ref={headRef} id="pt-cancel-when">
@@ -250,27 +294,30 @@ function CancelFlow({ c }) {
             </label>
           ))}
         </div>
-        {options.length === 1 && options[0] === 'today' && c.status !== 'awaiting_payment' && <p className="pt-hint">Your agreement has no monthly payment running, so it can only end today.</p>}
+        {onlyTodayWhy && <p className="pt-hint">{onlyTodayWhy}</p>}
       </Card>
 
       <Card title="What happens next" icon="info">
         <ol className="pt-next-list">
           <li>We email you and everyone on the agreement to confirm your request.</li>
-          <li>Our team finishes the cancellation and emails you when it is done{policy === 'unused_days' ? ', with any refund' : ''}.</li>
+          <li>
+            {effective === 'today'
+              ? refundComing(picked)
+                ? 'Your agreement ends when you confirm. Our team sends your refund and emails you when it is done.'
+                : 'Your agreement ends when you confirm. Our team finishes the paperwork and emails you when it is done.'
+              : 'Our team finishes the cancellation and emails you when it is done.'}
+          </li>
           <li>
             {c.monitoringStartedAt
-              ? 'Monitoring stops on the date you choose. Until then, the monitoring centre keeps watching your home.'
+              ? effective === 'today'
+                ? 'Monitoring stops today, as soon as you confirm.'
+                : 'Monitoring stops on the date you choose. Until then, the monitoring centre keeps watching your home.'
               : 'Your agreement ends on the date you choose. Your monitoring has not started yet.'}
           </li>
           <li>Any emergency contacts and codes you saved are deleted {RETENTION_DAYS} days after your service ends. Your agreement, receipts and documents stay in this portal.</li>
           <li>
-            Changed your mind before the end date? Call us{brand.phone ? (
-              <>
-                {' '}
-                at <a href={telHref(brand.phoneDigits || brand.phone)}>{brand.phone}</a>
-              </>
-            ) : null}
-            . You can also start again later with a new agreement.
+            {effective === 'today' ? 'Changed your mind? Call us right away' : 'Changed your mind before the end date? Call us'}
+            {phoneLink}. You can also start again later with a new agreement.
           </li>
         </ol>
       </Card>
@@ -314,7 +361,17 @@ function Done({ c, result }) {
   const was = (result && result.before) || c;
   const req = (result && result.cancelRequest) || {};
   const today = result.effective === 'today';
-  const policy = (result && result.refundRule) || (was.cancelService && was.cancelService.policy) || 'end_of_month';
+  // Ended now (today, or nothing paid ran on): the agreement is cancelled
+  // already; only a refund (or the final email) is left for our team.
+  const ended = result.status === 'canceled';
+  const term = { refundRule: result.refundRule, refundCents: result.refundCents, refundText: result.refundText, chargeText: result.chargeText };
+  const moneyLine = moneyText(term);
+  const title = result.alreadyRequested ? 'Your cancellation was already requested' : ended ? 'Your agreement is cancelled' : 'Your cancellation request is in';
+  const next = !ended
+    ? 'We emailed you a confirmation. Our team finishes the cancellation and emails you when it is done.'
+    : refundComing(term)
+      ? 'We emailed you a confirmation. Our team sends your refund and emails you when it is done.'
+      : 'We emailed you a confirmation. Our team finishes the paperwork and emails you when it is done.';
   return (
     <Card>
       <div className="pt-success" role="status">
@@ -323,11 +380,11 @@ function Done({ c, result }) {
         </span>
         <div>
           <h2 className="pt-success-title" tabIndex={-1} ref={ref}>
-            {result.alreadyRequested ? 'Your cancellation was already requested' : 'Your cancellation request is in'}
+            {title}
           </h2>
           <p>{today ? (was.monitoringStartedAt ? 'Monitoring stops today.' : 'Your agreement ends today.') : `Your service ends on ${dateLong(req.effectiveAt, tz) || 'the last day of the month you paid for'}.${was.monitoringStartedAt ? ' Your home stays monitored until then.' : ''}`}</p>
-          <p>{refundSentence(result.effective, policy, was)}</p>
-          <p>We emailed you a confirmation. Our team finishes the cancellation and emails you when it is done.</p>
+          {moneyLine && <p>{moneyLine}</p>}
+          <p>{next}</p>
         </div>
       </div>
       <div className="pt-form-actions">

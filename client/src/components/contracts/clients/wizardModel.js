@@ -115,11 +115,20 @@ export function planProblems(form, catalog) {
   return offerProblems((form && form.offer) || [], catalog);
 }
 
+/** Must the details be complete in this wizard? Signed or explained in person: it is sent from here. */
+export function detailsRequired(form) {
+  return isDirect(form) && form.signingMode !== 'paper';
+}
+
 /**
  * Signing step checks → [{field, message}]: remote and in-person signing
  * need an email for every person who signs (DocuSign and the signed copy use
- * it); a paper agreement does not. A direct agreement needs every detail it
- * prints (fields signingDetails.<key>, the server's own words).
+ * it); a paper agreement does not. An agreement signed or explained in
+ * person needs every detail it prints (fields signingDetails.<key>, the
+ * server's own words). A paper agreement may leave some empty: the printed
+ * copy shows a line to fill in by hand, and the contract page asks for each
+ * one when the signed copy is recorded (the server refuses the record
+ * without them).
  */
 export function signingProblems(form) {
   const f = form || {};
@@ -135,7 +144,7 @@ export function signingProblems(form) {
       });
     }
   }
-  if (SIGNING_MODES.includes(f.signingMode) && isDirect(f)) out.push(...detailProblems(f.details));
+  if (SIGNING_MODES.includes(f.signingMode) && detailsRequired(f)) out.push(...detailProblems(f.details));
   return out;
 }
 

@@ -307,12 +307,17 @@ export function heroFor(c, { tz, brand, replacement = null }) {
 
   if (c.status === 'canceled') {
     const ended = b.endedAt || b.canceledAt;
+    // A home never monitored (cancelled before the start) has an agreement
+    // that ended, not monitoring (R5-04). An overdue payment left due by the
+    // cancellation is still owed (it is never written off silently).
+    const monitored = Boolean(c.monitoringStartedAt);
+    const owed = Number((c.cancelService && c.cancelService.openCents) || 0);
     return {
       tone: 'neutral',
       icon: 'minus',
       kicker: '',
-      title: 'Your monitoring has ended',
-      body: `${ended ? `Your service ended on ${dateLong(ended, tz)}. ` : ''}${
+      title: monitored ? 'Your monitoring has ended' : 'Your agreement has ended',
+      body: `${ended ? `${monitored ? 'Your service' : 'Your agreement'} ended on ${dateLong(ended, tz)}. ` : ''}${owed > 0 ? `Your overdue payment of ${money(owed)} is still due. ` : ''}${
         replacement
           ? replacement.status === 'sent'
             ? 'Your new agreement is ready for you to review and sign.'
@@ -373,7 +378,10 @@ export function heroFor(c, { tz, brand, replacement = null }) {
       icon: 'calendar',
       kicker: 'Cancellation requested',
       title: endsAt ? `Your service ends on ${dateLong(endsAt, tz)}` : 'Your cancellation is being processed',
-      body: `${request && request.requestedAt ? `You asked to cancel on ${dateLong(request.requestedAt, tz)}. ` : ''}${c.monitoringStartedAt ? 'Your home stays monitored until then, and you' : 'You'} will not be charged again. Changed your mind? Call us${phone}.`,
+      // What is still charged, as the server words it (an overdue payment stays due).
+      body: `${request && request.requestedAt ? `You asked to cancel on ${dateLong(request.requestedAt, tz)}. ` : ''}${c.monitoringStartedAt ? 'Your home stays monitored until then. ' : ''}${sentence(
+        (cs.terms && cs.terms.period_end && cs.terms.period_end.chargeText) || 'You will not be charged again'
+      )} Changed your mind? Call us${phone}.`,
       action: 'call',
     };
   }

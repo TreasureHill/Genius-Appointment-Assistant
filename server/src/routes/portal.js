@@ -1565,6 +1565,28 @@ router.post('/contracts/:id/requests', requireFullPortalScope, ...requestLimits,
   res.status(201).json({ ok: true, request: { id: idStr(ev), type, label, at: (ev && ev.createdAt) || now } });
 }));
 
+/**
+ * The staff alert for a portal cancellation (pure): where to finish it, and
+ * what the terms recorded mean for the refund. With 'review', why staff must
+ * decide: a window the app does not enforce (a legacy agreement), or a late
+ * start nobody can confirm (no monitoring start date recorded).
+ * @param {{refundRule?: string, openCents?: number, statutory?: {open?: boolean}}} r scheduleCustomerCancel's answer
+ * @returns {string[]}
+ */
+function cancelAlertLines(r = {}) {
+  const lines = ["Finish it in the Cancel dialog (pre-filled with the client's request)."];
+  if (r.refundRule === 'statutory') lines.push('A statutory cancellation window was open when the client gave notice: the law requires a refund of every payment.');
+  if (r.refundRule === 'review') {
+    lines.push(
+      r.statutory && r.statutory.open === false
+        ? 'No monitoring start date is recorded: if monitoring did not start within 30 days of signing, the client may cancel with a full refund (CPA s. 23). Record the start date, or refund every payment.'
+        : 'A statutory window may apply that the app does not enforce for this agreement: check the dates before choosing the refund.'
+    );
+  }
+  if (Number(r.openCents) > 0) lines.push(`An overdue payment of $${(Number(r.openCents) / 100).toFixed(2)} for service before the notice stays due; it was not voided.`);
+  return lines;
+}
+
 // "Cancel my service" (§3.5): the password, then billing schedules Stripe at
 // once (end of the paid period, or today) with the terms the page showed
 // (billing.customerCancelTerms: a statutory refund, an overdue payment that
@@ -1612,14 +1634,10 @@ router.post('/contracts/:id/cancel', requireFullPortalScope, ...passwordLimits, 
     const when = eff === 'today'
       ? 'effective today'
       : `effective at the end of the paid period${r.effectiveAt ? ` (${new Date(r.effectiveAt).toISOString().slice(0, 10)})` : ''}`;
-    const lines = ['Finish it in the Cancel dialog (pre-filled with the client\'s request).'];
-    if (r.refundRule === 'statutory') lines.push('A statutory cancellation window was open when the client gave notice: the law requires a refund of every payment.');
-    if (r.refundRule === 'review') lines.push('A statutory window may apply that the app does not enforce for this agreement: check the dates before choosing the refund.');
-    if (Number(r.openCents) > 0) lines.push(`An overdue payment of $${(Number(r.openCents) / 100).toFixed(2)} for service before the notice stays due; it was not voided.`);
     await adminAlert(fresh, {
       alertKind: 'cancel_requested',
       title: `${S(c.number)}: the client cancelled from the portal, ${when}`,
-      lines,
+      lines: cancelAlertLines(r),
     });
   }
   const words = cancelWords();
@@ -1809,6 +1827,7 @@ router.helpers = {
   nextStepsFor,
   setupSummary,
   cancelServiceFor,
+  cancelAlertLines,
   payNowFor,
   proofAvailable,
   activityItem,

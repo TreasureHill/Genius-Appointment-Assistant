@@ -74,6 +74,9 @@ function toDate(v) {
 const nowOf = (opts) => toDate(opts && opts.now) || new Date();
 const addDays = (d, n) => new Date(d.getTime() + n * DAY_MS);
 const ymd = (d) => (d ? d.toISOString().slice(0, 10) : '');
+// "December 11, 2026": a day in staff-facing messages, in Toronto time.
+const DAY_TEXT = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Toronto', year: 'numeric', month: 'long', day: 'numeric' });
+const dayText = (d) => (d ? DAY_TEXT.format(d) : '');
 const money = (cents) => `$${(Math.round(Number(cents) || 0) / 100).toFixed(2)}`;
 const noteOf = (o) => (o && typeof o.note === 'string' ? o.note.trim().slice(0, NOTE_MAX) : '');
 
@@ -332,7 +335,7 @@ function publicStatutory(s) {
 function unconfirmedLateStartWarning(c, s) {
   if (!s || !(s.unconfirmed || []).includes('late_start')) return '';
   const signedAt = toDate(c && c.signedAt);
-  const by = signedAt ? ymd(addDays(signedAt, LIMITS.lateStartDays)) : '';
+  const by = signedAt ? dayText(addDays(signedAt, LIMITS.lateStartDays)) : '';
   return `No monitoring start date is recorded. If monitoring did not start${by ? ` by ${by}` : ' within 30 days of signing'}, the client may cancel with a full refund (CPA s. 23): record the start date, or refund every payment.`;
 }
 
@@ -394,7 +397,7 @@ function checkCancelChoice(c, choice = {}, opts = {}) {
     } else {
       throw contractError(
         'statutory_refund_required',
-        `${statutory.label}${statutory.endsAt ? ` (until ${ymd(statutory.endsAt)})` : ''}: cancel now with a refund of every payment, or record why not`,
+        `${statutory.label}${statutory.endsAt ? ` (until ${dayText(statutory.endsAt)})` : ''}: cancel now with a refund of every payment, or record why not`,
         { statutory: publicStatutory(statutory), required: { when: 'now', refund: 'all_payments' } }
       );
     }
@@ -420,9 +423,17 @@ function checkCancelChoice(c, choice = {}, opts = {}) {
       );
     }
     overrides.push({ kind: 'customer_agreed_to_less', note });
-  } else if (when === 'now' && initiatedBy === 'customer' && effectivePolicy(c) === 'end_of_month' && refund === 'none' && !nothingPaid) {
+  } else if (
+    when === 'now' &&
+    initiatedBy === 'customer' &&
+    effectivePolicy(c) === 'end_of_month' &&
+    refund === 'none' &&
+    !nothingPaid &&
+    (!amounts || amountOf('unused_days') > 0)
+  ) {
     // Allowed, but the record shows the client chose to stop before the end
-    // of the month they paid for.
+    // of the month they paid for (only while paid days are left: the Cancel
+    // dialog shows the same note under the same condition).
     overrides.push({ kind: 'customer_ended_early', note: noteOf(choice.customerAgreedToLess) });
   }
 

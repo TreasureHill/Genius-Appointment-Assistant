@@ -487,6 +487,8 @@ function paperSigners(purchasers) {
 // is known (a draft preview, a paper copy to fill in by hand) never says
 // "Not recorded".
 const FILL_IN = '______________________________';
+// The same for the job title of a person who is already named.
+const TITLE_FILL_IN = '______________ (job title)';
 
 /**
  * The agreement details a direct agreement prints (§7.4; CPA s. 42, O. Reg.
@@ -495,7 +497,8 @@ const FILL_IN = '______________________________';
  * render at send, or who signed a paper copy for us) completes the agreement
  * when "completed by" is empty, and the job title goes with the person who
  * completes it (also with the person who explained it when that is the same
- * person). A detail still unknown prints a line to fill in.
+ * person). A detail still unknown prints a line to fill in, the job title of
+ * a person already named included.
  * @param {object} signing ctx.signing (templates.buildContext)
  * @param {object} contract
  * @returns {object} signing with placeText, solicitedByText, negotiatedByText, concludedByText
@@ -507,7 +510,7 @@ function printedSigning(signing, contract) {
   const text = (v) => S(v).replace(/\s+/g, ' ').trim();
   const withTitle = (name, title) => [text(name), text(title)].filter(Boolean).join(', ');
   const concluder = text(sg.concludedBy) || text(cs.name);
-  const title = text(sg.representativeTitle) || text(cs.title);
+  const title = text(sg.representativeTitle) || text(cs.title) || TITLE_FILL_IN;
   const negotiator = text(sg.negotiatedBy);
   const same = negotiator && concluder && negotiator.toLowerCase() === concluder.toLowerCase();
   return {
@@ -1443,5 +1446,6 @@ module.exports = {
   // direct agreements: the details as printed (pure)
   printedSigning,
   FILL_IN,
+  TITLE_FILL_IN,
   _deps: deps,
 };

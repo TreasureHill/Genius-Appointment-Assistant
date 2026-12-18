@@ -116,7 +116,7 @@ t('cancelServiceFor: the dates offered and the money sentences come from the rec
   let cs = h.cancelServiceFor(base, { payments: [dec], now: NOW });
   assert.deepStrictEqual([cs.available, cs.options, cs.statutory, cs.openCents], [true, ['period_end', 'today'], null, 0]);
   assert.deepStrictEqual(cs.terms.today, { refundRule: 'end_of_month', refundCents: 0, refundText: 'The rest of the month you already paid for is not refunded', chargeText: 'You are not charged again.' });
-  assert.strictEqual(cs.terms.period_end.refundText, 'Nothing is refunded: monitoring continues until the end of the period you paid for');
+  assert.strictEqual(cs.terms.period_end.refundText, 'Nothing is refunded: your service continues until the end of the period you paid for');
   // An enforced cooling-off window open now: today only, every payment back (R1-04).
   const cooling = { ...base, signingMode: 'paper', signedAt: D('2026-12-01T15:00:00Z'), monitoringStartedAt: D('2026-12-02T15:00:00Z'), documents: { copyReceivedAt: D('2026-12-12T15:00:00Z') } };
   cs = h.cancelServiceFor(cooling, { payments: [dec], now: NOW });
@@ -143,6 +143,24 @@ t('cancelServiceFor: the dates offered and the money sentences come from the rec
   // An open request: not offered again; the terms judged at the request.
   cs = h.cancelServiceFor({ ...cooling, cancelRequest: { requestedAt: D('2026-12-14T12:00:00Z'), effective: 'today', effectiveAt: D('2026-12-14T12:00:00Z') } }, { payments: [dec], now: D('2026-12-30T12:00:00Z') });
   assert.deepStrictEqual([cs.available, cs.options, cs.request.effective, cs.terms.today.refundRule], [false, [], 'today', 'statutory']);
+});
+t('cancelAlertLines: the staff alert says why a portal cancellation needs staff (R1-04, R1-07, EXTRA-A1, EXTRA-B2)', () => {
+  const FINISH = "Finish it in the Cancel dialog (pre-filled with the client's request).";
+  assert.deepStrictEqual(h.cancelAlertLines({ refundRule: 'end_of_month', openCents: 0 }), [FINISH]);
+  assert.deepStrictEqual(h.cancelAlertLines({ refundRule: 'statutory', openCents: 3728 }), [
+    FINISH,
+    'A statutory cancellation window was open when the client gave notice: the law requires a refund of every payment.',
+    'An overdue payment of $37.28 for service before the notice stays due; it was not voided.',
+  ]);
+  // A window the app does not enforce (an older agreement) …
+  assert.deepStrictEqual(h.cancelAlertLines({ refundRule: 'review', statutory: { open: true, enforced: false } })[1], 'A statutory window may apply that the app does not enforce for this agreement: check the dates before choosing the refund.');
+  // … or a late start nobody can confirm: no window is open, the start date is missing.
+  assert.deepStrictEqual(
+    h.cancelAlertLines({ refundRule: 'review', statutory: { open: false, enforced: true } })[1],
+    'No monitoring start date is recorded: if monitoring did not start within 30 days of signing, the client may cancel with a full refund (CPA s. 23). Record the start date, or refund every payment.'
+  );
+  // An answer without the windows (an older caller) keeps the general line.
+  assert.ok(h.cancelAlertLines({ refundRule: 'review' })[1].startsWith('A statutory window may apply'));
 });
 t('session scope helpers: anything but pay is full; tokens carry the claim only for pay', () => {
   assert.strictEqual(normalizeScope('pay'), 'pay');

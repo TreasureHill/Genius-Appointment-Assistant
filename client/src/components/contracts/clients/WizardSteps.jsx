@@ -3,7 +3,7 @@ import { useAuth } from '../../../auth.jsx';
 import { MonIcon } from '../MonitoringNav.jsx';
 import OfferBuilder, { OfferSummary } from '../OfferBuilder.jsx';
 import { DETAIL_FIELDS, NOT_SOLICITED, contactedUsFirst, rememberTitle, rememberedTitle, withDetailDefaults } from '../directDetails.js';
-import { DETAIL_LIMITS, LIMITS, MAX_PEOPLE, PROVINCES, STEPS, addressLine, emptyPerson, filledPeople, isDirect, signs } from './wizardModel.js';
+import { DETAIL_LIMITS, LIMITS, MAX_PEOPLE, PROVINCES, STEPS, addressLine, detailsRequired, emptyPerson, filledPeople, isDirect, signs } from './wizardModel.js';
 
 // The four steps of the New client wizard (NewClientWizard.jsx holds the
 // state, the checks and the requests; these only draw the form). Every
@@ -305,6 +305,9 @@ export function SigningStep({ form, update, settings, errorFor }) {
   const { user } = useAuth();
   const mode = form.signingMode;
   const direct = isDirect(form);
+  // Signed or explained in person: sent from this wizard, so every detail
+  // is needed now. Paper: an empty one prints as a line to fill in by hand.
+  const needed = detailsRequired(form);
   const setDetails = (patch) => update((f) => ({ ...f, details: { ...f.details, ...patch } }));
   const modeErr = errorFor('signingMode');
   const firstContact = contactedUsFirst(form.details);
@@ -359,7 +362,11 @@ export function SigningStep({ form, update, settings, errorFor }) {
       {direct && (
         <fieldset className="ct-wz-group">
           <legend>Agreement details</legend>
-          <p className="ct-wz-intro">The law asks for these on agreements made in person. They are printed on the agreement, so each one is needed before it is sent or recorded.</p>
+          <p className="ct-wz-intro">
+            {needed
+              ? 'The law asks for these on agreements made in person. They are printed on the agreement, so each one is needed before it is sent.'
+              : 'The law asks for these on agreements made in person. They are printed on the agreement. A detail left empty prints as a line to fill in by hand, and each one is needed when you record the signed copy.'}
+          </p>
           <div className="ct-wz-details">
             {DETAIL_FIELDS.map((d) => {
               const field = `signingDetails.${d.key}`;
@@ -376,6 +383,7 @@ export function SigningStep({ form, update, settings, errorFor }) {
                       error={errorFor(field)}
                       maxLength={DETAIL_LIMITS[d.key]}
                       autoComplete="off"
+                      required={needed}
                     />
                   </div>
                 );
@@ -392,6 +400,7 @@ export function SigningStep({ form, update, settings, errorFor }) {
                       error={errorFor(field)}
                       maxLength={DETAIL_LIMITS[d.key]}
                       autoComplete="off"
+                      required={needed}
                     />
                   )}
                   <label className="ct-wz-check">

@@ -1247,8 +1247,12 @@ t('R1-04 / R5-01 / R5-04: what the portal promises follows what will happen (a s
   // The same window on an older agreement (not enforced): staff review, nothing promised either way.
   const legacy = billing.customerCancelTerms({ ...cooling, legalRules: 1 }, decOnly, { now: NOW });
   assert.deepStrictEqual([legacy.options, legacy.terms.today.refundRule, legacy.terms.period_end.refundRule], [['period_end', 'today'], 'review', 'review']);
-  // A late start nobody recorded: a review too, never a promise.
-  assert.strictEqual(billing.customerCancelTerms({ ...base, monitoringStartedAt: null }, paidRowsT, { now: NOW }).terms.today.refundRule, 'review');
+  // A late start nobody recorded: a review too, never a promise. No window is
+  // open (statutory.open false), which is how the staff alert tells the two
+  // reviews apart (R1-07).
+  const noStart = billing.customerCancelTerms({ ...base, monitoringStartedAt: null }, paidRowsT, { now: NOW });
+  assert.deepStrictEqual([noStart.terms.today.refundRule, noStart.statutory.open], ['review', false]);
+  assert.deepStrictEqual([legacy.statutory.open, legacy.statutory.enforced], [true, false]);
   // Nothing paid (awaiting the first payment): nothing to refund; never monitored.
   const unpaid = billing.customerCancelTerms({ ...base, status: 'awaiting_payment', monitoringStartedAt: null, billing: { status: 'checkout_open' } }, [], { now: NOW });
   assert.deepStrictEqual([unpaid.options, unpaid.terms.today, unpaid.paid, unpaid.monitored], [['today'], { refundRule: 'nothing_paid', refundCents: 0 }, false, false]);
@@ -1379,7 +1383,7 @@ t('R6-04 / R6-05 / R6-06 / R5-04: the cancel emails say what actually happens', 
   assert.ok(today.includes('If this was a mistake, call us right away') && !today.includes('before that date'), today);
   const later = requested({ requestedAt: NOW, effectiveAt: DEC.periodEnd, effective: 'period_end', refundRule: 'period_end', refundCents: 0, openCents: 0, monitored: true });
   assert.ok(later.includes('If you change your mind') && later.includes('before that date'), later);
-  assert.ok(later.includes('Nothing is refunded: monitoring continues until the end of the period you paid for'), later);
+  assert.ok(later.includes('Nothing is refunded: your service continues until the end of the period you paid for'), later);
   const overdue = requested({ requestedAt: NOW, effectiveAt: NOW, effective: 'today', refundRule: 'none', refundCents: 0, openCents: 3728, monitored: true });
   assert.ok(overdue.includes('Your overdue payment of $37.28 is still due. Apart from it, you are not charged again.'), overdue);
   assert.ok(!overdue.includes('You are not charged again.'), overdue);

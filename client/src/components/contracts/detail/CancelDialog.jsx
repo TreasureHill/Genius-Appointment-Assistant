@@ -1,20 +1,27 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../../api';
-import { dayText, dollars, plural, sentence } from '../fmt.js';
+import { OFFICE_TZ, dayText, dollars, plural, sentence } from '../fmt.js';
 import { staffErr } from './errors.js';
 import { Choice, Dialog, FieldError, Icon, Notice } from './parts.jsx';
 
-// Cancel a signed agreement (docs/clients-portal-design.md §3.1–3.4).
-// GET /:id/cancel-preview first (what each refund pays, the legal windows,
-// the least the server accepts), then the choices: who asked, when it ends,
-// the refund. The legal minimums are checked here exactly as the server
-// does (statutory.js checkCancelChoice), so the note that lets staff go
-// below one appears before the request; a 409 from the server
+// Cancel a signed agreement (docs/clients-portal-design.md §3.1–3.5).
+// GET /:id/cancel-preview first: what each refund pays, the legal windows
+// judged on the client's notice, the least the server accepts and the
+// suggested choice, plus what the choice cannot change: charges raised after
+// the notice (always refunded in full), unpaid invoices (overdue ones stay
+// due unless staff void them), one-off charges (refunded only when ticked)
+// and what an interrupted run of this cancellation already refunded (never
+// refunded twice). Then the choices: the day the client gave notice (a phone
+// or email notice: ?noticeOn=YYYY-MM-DD reloads the numbers), who asked, when
+// it ends, the refund. The legal minimums are checked here exactly as the
+// server does (statutory.js checkCancelChoice), so the note that lets staff
+// go below one appears before the request; a 409 from the server
 // (refund_below_agreement / statutory_refund_required) opens the same note.
-// Type CANCEL to confirm. The result says what happened to the refund and
-// the email. "Prepare a new agreement right after" sends restart: true and
-// links to the new draft.
+// Type CANCEL to confirm. The result says what happened to the refund, the
+// unpaid invoices and the email, with "Send it again" when the email did not
+// go out (POST /:id/cancel-email). "Prepare a new agreement right after"
+// sends restart: true and links to the new draft.
 //
 // Props: d (detail), preset ({initiatedBy, when, restart} | null),
 // onClose(), onDone(response) — the page applies the detail.
@@ -51,21 +58,114 @@ export function legalCheck(preview, { when, refund, initiatedBy }) {
   const enforced = st.enforced !== false;
   const min = agreementMinimum(preview.policy, when, initiatedBy);
   const belowMinimum = !nothingPaid && !meets(min.refund);
-  const endedEarly = !belowMinimum && when === 'now' && initiatedBy === 'customer' && preview.policy === 'end_of_month' && refund === 'none' && !nothingPaid;
+  // The server records it (customer_ended_early) under the same condition:
+  // only while paid days are left. Not shown beside an open statutory window
+  // (the server records that override too; its own note covers it here).
+  const endedEarly =
+    !belowMinimum &&
+    !statutoryOpen &&
+    when === 'now' &&
+    initiatedBy === 'customer' &&
+    preview.policy === 'end_of_month' &&
+    refund === 'none' &&
+    !nothingPaid &&
+    amounts.unused_days > 0;
   return { amounts, nothingPaid, statutoryOpen, statutoryNeedsNote: statutoryOpen && enforced, statutoryWarnOnly: statutoryOpen && !enforced, min, belowMinimum, endedEarly };
 }
 
-function refundSentence(kind, cents, card) {
-  if (kind === 'none' || !cents) return 'Nothing is refunded.';
-  return `${dollars(cents)} is refunded${card ? ` to the ${card}` : ''} (${REFUND_LABELS[kind]}).`;
+// "YYYY-MM-DD" of a moment in the office time zone (a date field's value).
+function dayInput(d) {
+  const date = d ? new Date(d) : null;
+  if (!date || Number.isNaN(date.getTime())) return '';
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: OFFICE_TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
 }
 
-function ResultView({ result, d, onClose }) {
+// "invoice NWHS-0019" / "invoices NWHS-0019 and NWHS-0020"; '' without numbers.
+function invoiceNames(list) {
+  const nums = (Array.isArray(list) ? list : []).map((x) => x && x.number).filter(Boolean);
+  if (!nums.length) return '';
+  const joined = nums.length === 1 ? nums[0] : `${nums.slice(0, -1).join(', ')} and ${nums[nums.length - 1]}`;
+  return `${nums.length === 1 ? 'invoice' : 'invoices'} ${joined}`;
+}
+
+// The money line of the summary: the total this cancellation refunds, what
+// it is made of, and what an earlier run already refunded.
+function refundSummary({ kind, kindCents, afterCents, otherCents, alreadyCents, card }) {
+  const total = kindCents + afterCents + otherCents;
+  if (!total) return 'Nothing is refunded.';
+  const parts = [];
+  if (kindCents > 0 && kind !== 'none') parts.push(REFUND_LABELS[kind]);
+  if (afterCents > 0) parts.push(`${dollars(afterCents)} charged after the notice`);
+  if (otherCents > 0) parts.push(`${dollars(otherCents)} in one-off charges`);
+  let s = `${dollars(total)} is refunded${card ? ` to the ${card}` : ''}${parts.length ? ` (${parts.join(', plus ')})` : ''}.`;
+  const already = Math.min(alreadyCents, total);
+  if (already > 0) {
+    s += already >= total ? ' All of it was refunded already, so nothing more is refunded now.' : ` ${dollars(already)} of it was refunded already; ${dollars(total - already)} is refunded now.`;
+  }
+  return s;
+}
+
+// What became of the confirmation email, and whether "Send it again" helps.
+function emailState(email) {
+  if (!email) return null;
+  if (email.ok) return { tone: 'is-ok', text: 'The client was emailed the confirmation.', resend: false };
+  const why = email.skipped || email.error || '';
+  if (why === 'no_recipient') return { tone: 'is-warn', text: 'No email address is on file, so no confirmation email was sent.', resend: false };
+  if (why === 'in_progress') return { tone: 'is-ok', text: 'The confirmation email is being sent.', resend: false };
+  if (why === 'already_sent') return { tone: 'is-ok', text: 'The confirmation email went out before.', resend: false };
+  if (why === 'disabled') return { tone: 'is-warn', text: 'Cancellation emails are turned off in Alarm Monitoring settings, so none was sent.', resend: true, label: 'Send it anyway' };
+  if (why === 'resend_not_configured') return { tone: 'is-warn', text: 'Email sending is not set up yet, so the confirmation email was not sent.', resend: true };
+  return { tone: 'is-warn', text: `The confirmation email was not sent${why ? ` (${String(why).replace(/_/g, ' ')})` : ''}.`, resend: true };
+}
+
+// A refund choice: the amount sits in one right-hand column for every row.
+function RefundChoice({ name, value, checked, onChange, title, amount, tag, tagTone = 'info', disabled = false, children }) {
+  return (
+    <label className={`cd-choice${checked ? ' is-checked' : ''}${disabled ? ' is-disabled' : ''}`}>
+      <input type="radio" name={name} value={value} checked={checked} onChange={() => onChange(value)} disabled={disabled} />
+      <span className="cd-choice-body" style={{ flex: 1 }}>
+        <span className="cd-choice-title">
+          <span>{title}</span>
+          {tag && <span className={`cd-mini-tag is-${tagTone}`}>{tag}</span>}
+        </span>
+        {children && <span className="cd-choice-text">{children}</span>}
+      </span>
+      <span className="cd-amount" style={{ fontWeight: 600, paddingLeft: 8 }}>
+        {amount}
+      </span>
+    </label>
+  );
+}
+
+function ResultView({ result, outcome, d, onClose, onDone }) {
   const refund = result.refund;
-  const email = result.email;
   const restart = result.restart;
   const warnings = (result.warnings || []).filter(Boolean);
-  const inPerson = d.contract.signingMode === 'in_person';
+  const voided = Array.isArray(result.voidedInvoices) ? result.voidedInvoices.length : 0;
+  const [email, setEmail] = useState(result.email || null);
+  const [sending, setSending] = useState(false);
+  const [sendErr, setSendErr] = useState('');
+  const mail = emailState(email);
+  const scheduled = Boolean(result.contract && result.contract.status !== 'canceled' && result.contract.billing && result.contract.billing.cancelAtPeriodEnd);
+
+  async function resend() {
+    setSending(true);
+    setSendErr('');
+    try {
+      const r = await api.post(`/api/contracts/${d.contract._id}/cancel-email`, {});
+      setEmail((r && r.email) || { ok: false, error: 'send_failed' });
+      onDone(r);
+    } catch (e) {
+      setSendErr(sentence(staffErr(e)));
+    } finally {
+      setSending(false);
+    }
+  }
+
   return (
     <>
       <div className="cd-dialog-body">
@@ -74,9 +174,13 @@ function ResultView({ result, d, onClose }) {
             <Icon name="check" />
             <div>
               {result.contract && result.contract.status === 'canceled'
-                ? 'The service is cancelled.'
-                : result.contract && result.contract.billing && result.contract.billing.cancelAtPeriodEnd
-                  ? `The service ends on ${dayText(result.contract.billing.currentPeriodEnd)}. Nothing more is charged.`
+                ? d.contract.status === 'awaiting_payment'
+                  ? 'The agreement is closed out. Its payment page no longer works.'
+                  : 'The service is cancelled.'
+                : scheduled
+                  ? `The service ends on ${dayText(result.contract.billing.currentPeriodEnd)}. ${
+                      outcome.keptCents > 0 ? `${dollars(outcome.keptCents)} is still unpaid; Stripe keeps retrying it until then.` : 'Nothing more is charged.'
+                    }`
                   : 'The cancellation is recorded.'}
             </div>
           </div>
@@ -92,10 +196,27 @@ function ResultView({ result, d, onClose }) {
               </div>
             </div>
           )}
-          {email && !inPerson && (
-            <div className={`cd-result-row ${email.ok ? 'is-ok' : 'is-warn'}`}>
+          {voided > 0 && (
+            <div className="cd-result-row is-ok">
+              <Icon name="file" />
+              <div>{plural(voided, 'unpaid invoice')} voided.</div>
+            </div>
+          )}
+          {mail && (
+            <div className={`cd-result-row ${mail.tone}`}>
               <Icon name="mail" />
-              <div>{email.ok ? 'The client was emailed the confirmation.' : `The confirmation email was not sent${email.error ? ` (${String(email.error).replace(/_/g, ' ')})` : ''}.`}</div>
+              <div>
+                {mail.text}
+                {mail.resend && (
+                  <>
+                    {' '}
+                    <button type="button" className="secondary small" onClick={resend} disabled={sending}>
+                      {sending ? 'Sending…' : mail.label || 'Send it again'}
+                    </button>
+                  </>
+                )}
+                {sendErr && <div className="cd-field-error">{sendErr}</div>}
+              </div>
             </div>
           )}
           {restart && restart.ok && (
@@ -118,7 +239,7 @@ function ResultView({ result, d, onClose }) {
         </div>
       </div>
       <div className="cd-dialog-foot">
-        <button type="button" onClick={onClose}>
+        <button type="button" onClick={onClose} disabled={sending}>
           Done
         </button>
       </div>
@@ -133,9 +254,18 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
   const base = useId();
   const [preview, setPreview] = useState(null);
   const [loadErr, setLoadErr] = useState('');
+  const [reloading, setReloading] = useState(false);
   const [initiatedBy, setInitiatedBy] = useState((preset && preset.initiatedBy) || 'customer');
   const [when, setWhen] = useState('now');
   const [refund, setRefund] = useState('none');
+  // The client's notice: the default is the portal request, the recorded
+  // cancellation, else today (baseNotice); noticeOn is a day staff entered
+  // for a phone or email notice ('' = the default), noticeDraft the field.
+  const [baseNotice, setBaseNotice] = useState(null);
+  const [noticeOn, setNoticeOn] = useState('');
+  const [noticeDraft, setNoticeDraft] = useState('');
+  const [voidArrears, setVoidArrears] = useState(false);
+  const [includeOther, setIncludeOther] = useState(false);
   const [reason, setReason] = useState('');
   const [lessNote, setLessNote] = useState('');
   const [statNote, setStatNote] = useState('');
@@ -146,48 +276,101 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
   const [fields, setFields] = useState({});
   const [forced, setForced] = useState({ less: false, statutory: false });
   const [result, setResult] = useState(null);
+  const [outcome, setOutcome] = useState({ keptCents: 0 });
   const [tried, setTried] = useState(false);
+  const seq = useRef(0);
 
-  async function load(who) {
+  async function load(who, day) {
+    const n = ++seq.current;
     setLoadErr('');
     try {
-      const p = await api.get(`/api/contracts/${id}/cancel-preview?initiatedBy=${who}`);
+      const p = await api.get(`/api/contracts/${id}/cancel-preview?initiatedBy=${who}${day ? `&noticeOn=${encodeURIComponent(day)}` : ''}`);
+      if (n !== seq.current) return null;
       setPreview(p);
       return p;
     } catch (e) {
-      setLoadErr(staffErr(e));
+      if (n !== seq.current) return null;
+      const data = (e && e.data) || {};
+      if (day && data.field === 'noticeOn') setFields((f) => ({ ...f, noticeOn: sentence(data.message || staffErr(e)) }));
+      else setLoadErr(staffErr(e));
       return null;
     }
   }
+
+  // The suggested choice (or the preset) for who asked.
+  function apply(p, who, chosen = null) {
+    const own = (p.byInitiator && p.byInitiator[who] && p.byInitiator[who].recommended) || p.recommended || {};
+    const rec = chosen || own;
+    const w = restart || !p.canSchedule ? 'now' : rec.when === 'period_end' ? 'period_end' : 'now';
+    setWhen(w);
+    setRefund(w === 'period_end' ? 'none' : rec.refund && RANK[rec.refund] != null ? rec.refund : own.refund || 'none');
+  }
+
+  async function start() {
+    const p = await load(initiatedBy, '');
+    if (!p) return;
+    setBaseNotice(p.notice || null);
+    setNoticeDraft(p.notice ? dayInput(p.notice.at) : '');
+    apply(p, initiatedBy, preset && preset.when ? { when: preset.when, refund: preset.refund || null } : null);
+  }
   useEffect(() => {
-    load(initiatedBy).then((p) => {
-      if (!p) return;
-      const rec = (preset && preset.when ? { when: preset.when, refund: preset.refund || null } : null) || p.recommended || {};
-      const canSchedule = p.canSchedule;
-      const w = restart || !canSchedule ? 'now' : rec.when === 'period_end' ? 'period_end' : 'now';
-      setWhen(w);
-      setRefund(w === 'period_end' ? 'none' : rec.refund && RANK[rec.refund] != null ? rec.refund : (p.recommended && p.recommended.refund) || 'none');
-    });
+    start();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // A phone or email notice: the windows and the after-notice charges are
+  // judged on that day, so the numbers and the suggestion are read again.
+  async function changeNotice(day) {
+    setNoticeDraft(day);
+    setFields((f) => {
+      const next = { ...f };
+      delete next.noticeOn;
+      return next;
+    });
+    if (!day) return;
+    const entered = baseNotice && day === dayInput(baseNotice.at) ? '' : day;
+    setReloading(true);
+    const p = await load(initiatedBy, entered);
+    setReloading(false);
+    if (!p) return;
+    setNoticeOn(entered);
+    setForced({ less: false, statutory: false });
+    apply(p, initiatedBy);
+  }
+
   const check = useMemo(() => (preview ? legalCheck(preview, { when, refund, initiatedBy }) : null), [preview, when, refund, initiatedBy]);
+  const st = (preview && preview.statutory) || {};
+  const enforcedOpen = Boolean(check && st.open && st.enforced !== false && !check.nothingPaid);
+  const showStat = Boolean(check && check.statutoryNeedsNote) || forced.statutory;
   const showLess = Boolean(check && (check.belowMinimum || check.endedEarly)) || forced.less;
-  const showStat = Boolean(check && check.statutoryOpen) || forced.statutory;
   const unpaidYet = c.status === 'awaiting_payment';
   const finishing = c.status === 'canceled';
   const card = preview && preview.billing && preview.billing.cardLast4 ? `${(preview.billing.cardBrand || 'card').replace(/^\w/, (m) => m.toUpperCase())} ending ${preview.billing.cardLast4}` : '';
   const periodEnd = preview && preview.billing && preview.billing.currentPeriodEnd ? dayText(preview.billing.currentPeriodEnd) : '';
+  const notice = (preview && preview.notice) || null;
+  const noticeDay = notice ? dayText(notice.at) : '';
+  const noticePast = Boolean(notice && notice.source !== 'now');
+  const open = (preview && preview.openInvoices) || { cents: 0, count: 0, arrearsCents: 0, nextAttemptAt: null, invoices: [] };
+  const after = (preview && preview.afterNotice) || { cents: 0, more: 0, payments: [] };
+  const late = (preview && preview.paidLate) || { cents: 0, payments: [] };
+  const other = (preview && preview.otherPayments) || { cents: 0, more: 0, count: 0, payments: [] };
+  const already = (preview && preview.alreadyRefunded) || { cents: 0, kind: '' };
+  const floorKind = already.cents > 0 && RANK[already.kind] != null ? already.kind : '';
+  // Nothing paid and nothing refunded yet: the refund choices would all read $0.00.
+  const noRefundRows = Boolean(check && check.nothingPaid) && after.cents === 0 && already.cents === 0;
+  // Unpaid invoices: those for service after the notice are voided when the
+  // service ends now (or the notice is in the past); arrears only when ticked.
+  const laterCents = Math.max(0, open.cents - open.arrearsCents);
+  const voidedCents = (when === 'now' || noticePast ? laterCents : 0) + (voidArrears ? open.arrearsCents : 0);
+  const keptCents = Math.max(0, open.cents - voidedCents);
+  const lateStartUnconfirmed = Boolean(!st.open && Array.isArray(st.unconfirmed) && st.unconfirmed.includes('late_start'));
+  const signedDay = c.signedAt ? dayInput(c.signedAt) : '';
+  const maxNoticeDay = baseNotice && baseNotice.source !== 'now' ? dayInput(baseNotice.at) : dayInput(new Date());
 
   function chooseInitiator(who) {
     setInitiatedBy(who);
-    setFields({});
+    setFields((f) => (f.noticeOn ? { noticeOn: f.noticeOn } : {}));
     setForced({ less: false, statutory: false });
-    const rec = preview && preview.byInitiator && preview.byInitiator[who] && preview.byInitiator[who].recommended;
-    if (rec) {
-      const w = restart || !preview.canSchedule ? 'now' : rec.when;
-      setWhen(w);
-      setRefund(w === 'period_end' ? 'none' : rec.refund);
-    }
+    if (preview) apply(preview, who);
   }
   function chooseWhen(w) {
     setWhen(w);
@@ -198,6 +381,7 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
   }
 
   const problems = {};
+  if (preview && !unpaidYet && !noticeDraft) problems.noticeOn = 'Enter the day the client gave notice.';
   if (!reason.trim()) problems.reason = 'Enter the reason for cancelling. Staff only, never sent to the client.';
   if (check && check.belowMinimum && !lessNote.trim()) problems['customerAgreedToLess.note'] = 'Write how the client agreed to less than the agreement gives.';
   if (check && check.statutoryNeedsNote && !statNote.trim()) problems['statutoryOverride.note'] = 'Write why the full refund the law requires does not apply.';
@@ -207,9 +391,9 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
   async function submit(e) {
     e.preventDefault();
     setTried(true);
-    if (!preview || busy) return;
-    if (Object.keys(problems).length) {
-      const first = Object.keys(problems)[0];
+    if (!preview || busy || reloading) return;
+    if (Object.keys(problems).length || fields.noticeOn) {
+      const first = fields.noticeOn ? 'noticeOn' : Object.keys(problems)[0];
       const el = document.getElementById(`${base}-${first.replace(/\W/g, '-')}`);
       if (el) el.focus();
       return;
@@ -217,12 +401,17 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
     setBusy(true);
     setError('');
     setFields({});
-    const body = { confirm: 'CANCEL', when: restart || unpaidYet ? 'now' : when, refund: when === 'period_end' || unpaidYet ? 'none' : refund, initiatedBy, reason: reason.trim() };
+    const finalWhen = restart || unpaidYet ? 'now' : when;
+    const body = { confirm: 'CANCEL', when: finalWhen, refund: when === 'period_end' || unpaidYet ? 'none' : refund, initiatedBy, reason: reason.trim() };
+    if (noticeOn) body.noticeOn = noticeOn;
+    if (voidArrears && open.arrearsCents > 0) body.voidArrears = true;
+    if (includeOther && other.count > 0) body.includeOtherPayments = true;
     if (lessNote.trim() && showLess) body.customerAgreedToLess = { note: lessNote.trim() };
     if (statNote.trim() && showStat) body.statutoryOverride = { note: statNote.trim() };
     if (restart) body.restart = true;
     try {
       const r = await api.post(`/api/contracts/${id}/cancel`, body);
+      setOutcome({ keptCents: finalWhen === 'period_end' ? keptCents : 0 });
       setResult(r);
       onDone(r);
     } catch (err) {
@@ -247,7 +436,7 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
   if (result) {
     return (
       <Dialog title="Cancellation done" titleId={titleId} onClose={onClose} wide>
-        <ResultView result={result} d={d} onClose={onClose} />
+        <ResultView result={result} outcome={outcome} d={d} onClose={onClose} onDone={onDone} />
       </Dialog>
     );
   }
@@ -256,11 +445,15 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
   const ud = (preview && preview.unusedDays) || {};
   const refundRows = preview
     ? [
-        { key: 'none', title: 'No refund', text: 'The client keeps nothing back.', cents: 0 },
+        { key: 'none', title: 'No refund', text: 'Nothing is refunded.', cents: 0 },
         {
           key: 'unused_days',
           title: 'Unused days',
-          text: ud.totalDays ? `${plural(ud.daysLeft || 0, 'day')} of ${ud.totalDays} left in the paid period.` : 'The part of the last payment not used yet.',
+          text: !ud.totalDays
+            ? 'The part of the last payment not used yet.'
+            : ud.daysLeft > 0
+              ? `About ${plural(ud.daysLeft, 'day')} of ${ud.totalDays} left in the paid period.`
+              : 'The paid period is over: no paid days are left.',
           cents: check.amounts.unused_days,
         },
         { key: 'last_payment', title: 'Last payment', text: preview.lastPayment && preview.lastPayment.number ? `Invoice ${preview.lastPayment.number}, in full.` : 'The latest payment, in full.', cents: check.amounts.last_payment },
@@ -274,6 +467,20 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
     : [];
   const minRefund = check ? check.min.refund : 'none';
   const recRefund = preview && preview.byInitiator && preview.byInitiator[initiatedBy] ? preview.byInitiator[initiatedBy].recommended.refund : '';
+  const source = (baseNotice && baseNotice.source) || 'now';
+  const noticeHint = `${
+    noticeOn
+      ? 'The day the client told us, by phone or email.'
+      : source === 'portal'
+      ? `The client cancelled in the portal on ${dayText(baseNotice.at)}. Change it only if they told us earlier, by phone or email.`
+      : source === 'recorded'
+        ? `The cancellation was recorded on ${dayText(baseNotice.at)}. Change it only if the client told us earlier, by phone or email.`
+        : source === 'staff'
+          ? `The day recorded for the client’s notice. Change it only if they told us earlier.`
+          : 'Today, unless the client told us earlier by phone or email.'
+  } The legal cancellation windows are judged on this day, and anything charged after it is refunded.`;
+  const kindCents = when === 'now' && check ? check.amounts[refund] : 0;
+  const emailLine = c.signingMode !== 'in_person' || (c.purchasers || []).some((p) => p.email);
 
   return (
     <Dialog title={title} titleId={titleId} describedBy={`${base}-intro`} onClose={onClose} busy={busy} wide as="form" onSubmit={submit}>
@@ -289,7 +496,7 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
           loadErr ? (
             <Notice tone="err">
               The refund amounts could not be loaded: {loadErr}{' '}
-              <button type="button" className="secondary small" onClick={() => load(initiatedBy)}>
+              <button type="button" className="secondary small" onClick={() => start()}>
                 Try again
               </button>
             </Notice>
@@ -306,6 +513,72 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
                 {preview.cancelRequest.effective === 'today' ? ', effective that day.' : ', at the end of the paid period.'} The choices below start from that request.
               </Notice>
             )}
+
+            {!unpaidYet && (
+              <div style={{ marginTop: 16, marginBottom: 16 }}>
+                <label htmlFor={fieldId('noticeOn')}>The client gave notice on</label>
+                <input
+                  id={fieldId('noticeOn')}
+                  type="date"
+                  value={noticeDraft}
+                  min={signedDay || undefined}
+                  max={maxNoticeDay || undefined}
+                  onChange={(ev) => changeNotice(ev.target.value)}
+                  style={{ maxWidth: 200 }}
+                  aria-invalid={shown.noticeOn ? 'true' : undefined}
+                  aria-describedby={`${fieldId('noticeOn')}-hint${shown.noticeOn ? ` ${fieldId('noticeOn')}-err` : ''}`}
+                  disabled={busy}
+                />
+                <div id={`${fieldId('noticeOn')}-hint`} className="cd-hint">
+                  {noticeHint}
+                </div>
+                <FieldError id={`${fieldId('noticeOn')}-err`}>{shown.noticeOn}</FieldError>
+                {reloading && (
+                  <p className="cd-quiet" role="status" style={{ margin: '4px 0 0' }}>
+                    Updating the amounts…
+                  </p>
+                )}
+              </div>
+            )}
+
+            {(enforcedOpen || forced.statutory) && (
+              <div style={{ marginBottom: 16 }}>
+                <Notice tone={showStat ? 'err' : 'info'}>
+                  <strong>{st.label || 'A legal cancellation window'}</strong>
+                  {`: the client’s notice on ${noticeDay} fell inside it`}
+                  {st.endsAt ? ` (the window ${new Date(st.endsAt).getTime() > Date.now() ? 'is open until' : 'closed on'} ${dayText(st.endsAt)})` : ''}. The law gives the client a refund of every payment when the service ends now.
+                  {showStat ? ' To do anything else, record why.' : ''}
+                </Notice>
+                {showStat && (
+                  <>
+                    <label htmlFor={fieldId('statutoryOverride.note')}>Why the full refund does not apply (kept on the record)</label>
+                    <textarea
+                      id={fieldId('statutoryOverride.note')}
+                      rows={2}
+                      maxLength={NOTE_MAX}
+                      value={statNote}
+                      onChange={(ev) => setStatNote(ev.target.value)}
+                      aria-invalid={shown['statutoryOverride.note'] ? 'true' : undefined}
+                      aria-describedby={shown['statutoryOverride.note'] ? `${fieldId('statutoryOverride.note')}-err` : undefined}
+                      disabled={busy}
+                    />
+                    <FieldError id={`${fieldId('statutoryOverride.note')}-err`}>{shown['statutoryOverride.note']}</FieldError>
+                  </>
+                )}
+              </div>
+            )}
+
+            {(preview.warnings || []).filter(Boolean).map((w) => (
+              <div key={w} style={{ marginBottom: 12 }}>
+                <Notice tone="warn">{sentence(w)}</Notice>
+              </div>
+            ))}
+            {lateStartUnconfirmed && d.actions && d.actions.monitoring_live && (
+              <p className="cd-quiet" style={{ marginTop: 0 }}>
+                To record the start date, close this dialog and choose Mark monitoring live.
+              </p>
+            )}
+
             <fieldset className="cd-fieldset" style={{ marginTop: 16 }}>
               <legend>Who asked to cancel?</legend>
               <div className="cd-choices is-row">
@@ -323,14 +596,16 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
                 <legend>When does it end?</legend>
                 <div className="cd-choices is-row">
                   <Choice name={`${base}-when`} value="now" checked={when === 'now'} onChange={chooseWhen} title="Today" disabled={busy}>
-                    Monitoring stops now. Open invoices are voided.
+                    {finishing ? 'The service has already ended.' : 'Monitoring stops now.'}
+                    {laterCents > 0 ? ' Unpaid invoices for service after the notice are voided.' : ''}
+                    {open.arrearsCents > 0 ? ` The overdue ${dollars(open.arrearsCents)} stays due unless you void it below.` : ''}
                   </Choice>
                   <Choice
                     name={`${base}-when`}
                     value="period_end"
                     checked={when === 'period_end'}
                     onChange={chooseWhen}
-                    title={periodEnd ? `At the end of the paid period, ${periodEnd}` : 'At the end of the paid period'}
+                    title={`${open.cents > 0 ? 'At the end of the current period (unpaid)' : 'At the end of the paid period'}${periodEnd ? `, ${periodEnd}` : ''}`}
                     disabled={busy || !preview.canSchedule || restart}
                   >
                     {!preview.canSchedule
@@ -339,70 +614,118 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
                         : 'Not possible: there is no paid period to run out.'
                       : restart
                         ? 'Not with a new agreement: starting again ends this one today.'
-                        : 'Monitoring continues until then. Nothing more is charged.'}
+                        : open.arrearsCents > 0
+                          ? `Monitoring continues until then. ${dollars(open.arrearsCents)} is unpaid, and Stripe keeps retrying it until then${open.nextAttemptAt ? ` (next try ${dayText(open.nextAttemptAt)})` : ''}.`
+                          : 'Monitoring continues until then. Nothing more is charged.'}
                   </Choice>
                 </div>
+              </fieldset>
+            )}
+
+            {!unpaidYet && open.count > 0 && (
+              <fieldset className="cd-fieldset">
+                <legend>Unpaid invoices</legend>
+                <ul className="cd-lines" style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
+                  {open.invoices.map((x) => (
+                    <li key={x.invoiceId}>
+                      <span className="cd-amount">{dollars(x.cents)}</span>
+                      {x.number ? `, invoice ${x.number}` : ''}
+                      {x.periodStart ? `, for service from ${dayText(x.periodStart)}${x.periodEnd ? ` to ${dayText(x.periodEnd)}` : ''}` : ''}.{' '}
+                      {x.arrears
+                        ? 'Its period began before the notice, so it is owed: it stays due unless you void it.'
+                        : 'Its period begins after the notice, so it is voided.'}
+                    </li>
+                  ))}
+                </ul>
+                {open.arrearsCents > 0 && (
+                  <label className="cd-check">
+                    <input type="checkbox" checked={voidArrears} onChange={(ev) => setVoidArrears(ev.target.checked)} disabled={busy} />
+                    <span className="cd-check-text">
+                      Also void the overdue {dollars(open.arrearsCents)}
+                      <span className="cd-hint">
+                        Voiding writes it off, and it is logged.{' '}
+                        {when === 'period_end'
+                          ? `Left unticked, it stays due and Stripe keeps retrying it until ${periodEnd || 'the end of the period'}.`
+                          : 'Left unticked, it stays due: Stripe stops retrying once the service ends, so collect it another way.'}
+                      </span>
+                    </span>
+                  </label>
+                )}
               </fieldset>
             )}
 
             {!unpaidYet && (
               <fieldset className="cd-fieldset">
                 <legend>Refund</legend>
-                {check.nothingPaid && <p className="cd-quiet" style={{ marginTop: 0 }}>Nothing was paid, so there is nothing to refund.</p>}
+                {noRefundRows && (
+                  <p className="cd-quiet" style={{ marginTop: 0 }}>
+                    {other.count > 0 ? 'No monthly payment was made, so only the one-off charges below can be refunded.' : 'Nothing was paid, so there is nothing to refund.'}
+                  </p>
+                )}
+                {already.cents > 0 && (
+                  <div style={{ marginBottom: 8 }}>
+                    <Notice tone="info">
+                      This cancellation already refunded {dollars(already.cents)}
+                      {floorKind ? ` (${REFUND_LABELS[floorKind]})` : ''}. Nothing is refunded twice: each amount below is the total, and only what is left is refunded now.
+                    </Notice>
+                  </div>
+                )}
+                {after.cents > 0 && (
+                  <div style={{ marginBottom: 8 }}>
+                    <Notice tone="info">
+                      {dollars(after.cents)} was charged after the client’s notice on {noticeDay}
+                      {invoiceNames(after.payments) ? ` (${invoiceNames(after.payments)})` : ''}. It is refunded in full whatever you choose.
+                    </Notice>
+                  </div>
+                )}
+                {!noRefundRows && (
                 <div className="cd-choices">
                   {refundRows.map((row) => {
-                    const off = busy || (when === 'period_end' && row.key !== 'none') || (row.key !== 'none' && !row.cents);
+                    const belowAlready = Boolean(floorKind) && RANK[row.key] < RANK[floorKind];
+                    const off = busy || (when === 'period_end' && row.key !== 'none') || (row.key !== 'none' && !row.cents) || belowAlready;
                     return (
-                      <Choice
+                      <RefundChoice
                         key={row.key}
                         name={`${base}-refund`}
                         value={row.key}
                         checked={refund === row.key}
                         onChange={setRefund}
                         disabled={off}
-                        title={
-                          <>
-                            <span>{row.title}</span>
-                            <span className="cd-amount" style={{ marginLeft: 'auto' }}>
-                              {dollars(row.cents)}
-                            </span>
-                          </>
-                        }
+                        title={row.title}
+                        amount={dollars(row.cents)}
                         tag={row.key === minRefund && minRefund !== 'none' ? 'Least the agreement allows' : row.key === recRefund ? 'Suggested' : ''}
                         tagTone={row.key === minRefund && minRefund !== 'none' ? 'warn' : 'info'}
                       >
-                        {when === 'period_end' && row.key !== 'none' ? 'Nothing is refunded when the service runs to the end of the paid period.' : row.text}
-                      </Choice>
+                        {when === 'period_end' && row.key !== 'none'
+                          ? 'Nothing is refunded when the service runs to the end of the current period.'
+                          : belowAlready
+                            ? 'Less than this cancellation already refunded.'
+                            : row.text}
+                      </RefundChoice>
                     );
                   })}
                 </div>
-              </fieldset>
-            )}
-
-            {showStat && (
-              <div style={{ marginBottom: 16 }}>
-                <Notice tone={check.statutoryWarnOnly ? 'warn' : 'err'}>
-                  <strong>{preview.statutory.label || 'A legal cancellation window is open'}</strong>
-                  {preview.statutory.endsAt ? ` (until ${dayText(preview.statutory.endsAt)})` : ''}. The law gives the client a refund of every payment when the service ends today.
-                  {check.statutoryWarnOnly ? ' This agreement was sent before the new rules, so the app does not enforce it. Check before going ahead.' : ' To do anything else, record why.'}
-                </Notice>
-                {!check.statutoryWarnOnly && (
-                  <>
-                    <label htmlFor={fieldId('statutoryOverride.note')}>Why the full refund does not apply (kept on the record)</label>
-                    <textarea
-                      id={fieldId('statutoryOverride.note')}
-                      rows={2}
-                      maxLength={NOTE_MAX}
-                      value={statNote}
-                      onChange={(ev) => setStatNote(ev.target.value)}
-                      aria-invalid={shown['statutoryOverride.note'] ? 'true' : undefined}
-                      aria-describedby={shown['statutoryOverride.note'] ? `${fieldId('statutoryOverride.note')}-err` : undefined}
-                      disabled={busy}
-                    />
-                    <FieldError id={`${fieldId('statutoryOverride.note')}-err`}>{shown['statutoryOverride.note']}</FieldError>
-                  </>
                 )}
-              </div>
+                {late.cents > 0 && (
+                  <p className="cd-quiet" style={{ marginBottom: 0 }}>
+                    {dollars(late.cents)} for service before the notice was paid after it{invoiceNames(late.payments) ? ` (${invoiceNames(late.payments)})` : ''}. It was owed, so it is not refunded
+                    automatically.
+                  </p>
+                )}
+                {other.count > 0 && (
+                  <label className="cd-check" style={{ marginTop: 12 }}>
+                    <input type="checkbox" checked={includeOther} onChange={(ev) => setIncludeOther(ev.target.checked)} disabled={busy} />
+                    <span className="cd-check-text">
+                      Also refund the one-off {other.count === 1 ? 'charge' : 'charges'} ({dollars(other.cents)})
+                      <span className="cd-hint">
+                        {invoiceNames(other.payments) ? `${sentence(invoiceNames(other.payments)).replace(/^\w/, (m) => m.toUpperCase())} ` : ''}
+                        {other.count === 1 ? 'It is not a monthly monitoring payment' : 'They are not monthly monitoring payments'} (for example a false-alarm fee), so the refunds above leave{' '}
+                        {other.count === 1 ? 'it' : 'them'} out.
+                      </span>
+                    </span>
+                  </label>
+                )}
+              </fieldset>
             )}
 
             {showLess && (
@@ -460,7 +783,10 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
                 />
                 <span className="cd-check-text">
                   Prepare a new agreement right after
-                  <span className="cd-hint">For a change of plan or details. A new draft is made for the same household, with the same account number and setup.</span>
+                  <span className="cd-hint">
+                    For a change of plan or details. A new draft is made for the same household, with the same account number and setup. If you change the signers in
+                    it, the copied contacts, codes and saved card are not kept.
+                  </span>
                 </span>
               </label>
             )}
@@ -471,12 +797,31 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
                 {unpaidYet ? (
                   <li>The agreement closes now. The payment page stops working and nothing is charged.</li>
                 ) : when === 'period_end' ? (
-                  <li>Monitoring continues until {periodEnd || 'the end of the paid period'}, then stops. Nothing more is charged.</li>
+                  <li>
+                    Monitoring continues until {periodEnd || 'the end of the paid period'}, then stops.
+                    {voidedCents > 0 ? ` Unpaid invoices for ${dollars(voidedCents)} are voided now.` : ''}
+                    {keptCents > 0 ? ` ${dollars(keptCents)} is still unpaid; Stripe keeps retrying it until then.` : ' Nothing more is charged.'}
+                  </li>
                 ) : (
-                  <li>Monitoring stops today{finishing ? '' : ' and open invoices are voided'}.</li>
+                  <li>
+                    {finishing ? 'The service has already ended.' : 'Monitoring stops today.'}
+                    {voidedCents > 0 ? ` Unpaid invoices for ${dollars(voidedCents)} are voided.` : ''}
+                    {keptCents > 0 ? ` The overdue ${dollars(keptCents)} stays due.` : ''}
+                  </li>
                 )}
-                {!unpaidYet && <li>{refundSentence(when === 'period_end' ? 'none' : refund, when === 'period_end' ? 0 : check.amounts[refund], card)}</li>}
-                {c.signingMode !== 'in_person' || (c.purchasers || []).some((p) => p.email) ? <li>The client gets one email confirming the cancellation.</li> : null}
+                {!unpaidYet && (
+                  <li>
+                    {refundSummary({
+                      kind: when === 'period_end' ? 'none' : refund,
+                      kindCents,
+                      afterCents: after.cents,
+                      otherCents: includeOther ? other.cents : 0,
+                      alreadyCents: already.cents,
+                      card,
+                    })}
+                  </li>
+                )}
+                {emailLine ? <li>The client gets one email confirming the cancellation.</li> : null}
                 {restart && <li>A new draft agreement opens for the same household. Send it from there.</li>}
               </ul>
             </div>
@@ -506,9 +851,9 @@ export default function CancelDialog({ d, preset, onClose, onDone }) {
       </div>
       <div className="cd-dialog-foot">
         <button type="button" className="secondary" onClick={onClose} disabled={busy}>
-          Keep the service
+          {unpaidYet ? 'Keep the agreement' : 'Keep the service'}
         </button>
-        <button type="submit" className="danger" disabled={busy || !preview}>
+        <button type="submit" className="danger" disabled={busy || !preview || reloading}>
           {busy ? 'Working…' : unpaidYet ? 'Close out' : finishing ? 'Finish cancellation' : restart ? 'Cancel and start again' : 'Cancel the service'}
         </button>
       </div>

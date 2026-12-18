@@ -362,7 +362,7 @@ function refundRuleText(rule, policy, { cents = 0 } = {}) {
   if (r === 'statutory') return `Everything you paid${amount} is refunded within ${AGREEMENT_LIMITS.refundDays} days`;
   if (r === 'review') return 'Our team checks your payments and confirms any refund by email';
   if (r === 'nothing_paid') return 'You have not paid anything, so there is nothing to refund';
-  if (r === 'period_end') return 'Nothing is refunded: monitoring continues until the end of the period you paid for';
+  if (r === 'period_end') return 'Nothing is refunded: your service continues until the end of the period you paid for';
   if (r === 'unused_days') return `Unused days you paid for${amount} are refunded within ${AGREEMENT_LIMITS.refundDays} days`;
   if (r === 'end_of_month') return 'The rest of the month you already paid for is not refunded';
   if (r === 'none') return 'Nothing is refunded';

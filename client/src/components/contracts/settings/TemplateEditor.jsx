@@ -66,6 +66,13 @@ const HELPERS = [
 ];
 const EMAIL_HELPERS = [{ ins: '{{{button links.pay "Set up your payment"}}}', desc: 'a branded button (triple braces, email only)' }];
 
+// A note under a placeholder group of an email when the server sends none. The personal
+// links carry the client's own key: the copy kept in Activity has it removed
+// (services/contracts/emails.js redactTokens), so a link there no longer opens.
+const GROUP_HINTS = {
+  links: 'The sign, pay and password links are personal: each one opens that client’s own page. The copy of the email kept in Activity has them removed, so no one else can use them.',
+};
+
 // Snippet buttons above an email body (server helper usage when listed).
 const SNIPPETS = [
   { name: 'button', label: 'Button', fallback: '{{{button links.portal "Open your portal"}}}' },
@@ -679,6 +686,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
       .filter((g) => !isEmail || (g.emailAllowed !== false && !hidden.includes(g.key)))
       .map((g) => ({
         ...g,
+        description: g.description || (isEmail && GROUP_HINTS[g.key]) || '',
         items: (g.items || []).filter((it) => {
           const path = String(it.path || '');
           if (isEmail && path.startsWith('codes.')) return false; // never in emails
