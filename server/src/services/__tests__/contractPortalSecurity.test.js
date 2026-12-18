@@ -996,16 +996,22 @@ t('cancel: when, then the password, then billing schedules it; every portal user
     assert.deepStrictEqual(w.cancels, []);
     r = await call('POST', path, { token, body: { effective: 'period_end', password: RIGHT } });
     assert.strictEqual(r.status, 200);
+    // The answer and the email carry the terms billing recorded (R1-04, R6-06).
     assert.deepStrictEqual(r.json, {
       ok: true,
       alreadyRequested: false,
       cancelRequest: { requestedAt: NOW.toISOString(), effectiveAt: PERIOD_END.toISOString(), effective: 'period_end' },
       refundRule: 'none',
+      refundCents: 0,
+      refundText: 'Nothing is refunded',
+      openCents: 0,
+      chargeText: 'You are not charged again.',
+      monitored: true,
       status: 'active',
     });
     assert.deepStrictEqual(w.cancels, [{ id: ID.mine, effective: 'period_end', requestedAt: NOW, by: 'jane@example.com' }]);
     assert.deepStrictEqual(w.emails.map((m) => [m.kind, m.to, m.data]), [
-      ['cancel_requested', 'jane@example.com,sam@example.com', { requestedAt: NOW, effectiveAt: PERIOD_END, refundRule: 'none' }],
+      ['cancel_requested', 'jane@example.com,sam@example.com', { requestedAt: NOW, effectiveAt: PERIOD_END, effective: 'period_end', refundRule: 'none', refundCents: 0, openCents: 0 }],
     ]);
     assert.deepStrictEqual(w.alerts.map((a) => [a.alertKind, a.minimal, a.title]), [
       ['cancel_requested', true, 'GA-2026-00071: the client cancelled from the portal, effective at the end of the paid period (2026-07-01)'],
@@ -1192,5 +1198,49 @@ t('safeNext keeps only plain portal paths', () => {
 });
 
 t('stop test server', () => new Promise((r) => server.close(r)));
+
+group('staff Activity: stored contract emails (R2-02)');
+t('a contract email stored with a token in any form is scrubbed on the way out; other messages are served as stored', async () => {
+  const MessageLog = require('../../models/MessageLog');
+  const LotEvent = require('../../models/LotEvent');
+  const jwtTok = 'eyJhbGciOiJIUzI1NiJ9.eyJjaWQiOiI2NGMwIiwicmlkIjoiMSJ9.c2lnbmF0dXJlLWFjdGl2aXR5';
+  const rows = [
+    { _id: 'm1', type: 'email', direction: 'out', to: 'jane@example.com', subject: `Sign ${jwtTok}`, body: `<a href="https://x/portal/sign#t&#x3D;${jwtTok}">Sign</a>`, sendGroup: 'contract:64c0:sign_request', createdAt: NOW },
+    { _id: 'm2', type: 'email', direction: 'out', to: 'pat@example.com', subject: 'Visit', body: 'https://x/book?t=keep-this-value', sendGroup: '', createdAt: NOW },
+  ];
+  const q = (v) => {
+    const p = Promise.resolve(v);
+    const c = { populate: () => c, sort: () => c, limit: () => c, lean: () => p, then: (a, b) => p.then(a, b) };
+    return c;
+  };
+  const saved = { mf: MessageLog.find, mc: MessageLog.countDocuments, ef: LotEvent.find, ec: LotEvent.countDocuments };
+  MessageLog.find = () => q(structuredClone(rows));
+  MessageLog.countDocuments = async () => rows.length;
+  LotEvent.find = () => q([]);
+  LotEvent.countDocuments = async () => 0;
+  let srv = null;
+  try {
+    const app = express();
+    app.use((req, res, next) => {
+      req.user = { id: 'u-1', username: 'sam', role: 'admin', modules: { appointments: 'manager', monitoring: 'manager' } };
+      next();
+    });
+    app.use('/api/activity', require('../../routes/activity'));
+    srv = http.createServer(app);
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const res = await fetch(`http://127.0.0.1:${srv.address().port}/api/activity?kind=messages`);
+    const json = await res.json();
+    assert.strictEqual(res.status, 200);
+    const [contractMsg, other] = json.items;
+    assert.ok(!JSON.stringify(json).includes(jwtTok), 'no token in the page');
+    assert.strictEqual(contractMsg.body, '<a href="https://x/portal/sign#t&#x3D;redacted">Sign</a>');
+    assert.strictEqual(contractMsg.subject, 'Sign redacted');
+    assert.strictEqual(other.body, 'https://x/book?t=keep-this-value');
+  } finally {
+    Object.assign(MessageLog, { find: saved.mf, countDocuments: saved.mc });
+    Object.assign(LotEvent, { find: saved.ef, countDocuments: saved.ec });
+    if (srv) await new Promise((r) => srv.close(r));
+  }
+});
 
 module.exports = done();

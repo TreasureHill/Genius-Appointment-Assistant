@@ -2,6 +2,7 @@ const express = require('express');
 const MessageLog = require('../models/MessageLog');
 const LotEvent = require('../models/LotEvent');
 const { can } = require('../services/access');
+const { redactTokens } = require('../services/contracts/emails');
 
 const router = express.Router();
 
@@ -85,6 +86,7 @@ router.get('/', async (req, res) => {
     wantEvents ? LotEvent.countDocuments(evFilter) : 0,
   ]);
 
+  const isContractMsg = (m) => /^contract:/.test(String(m.sendGroup || ''));
   const normMsg = (m) => ({
     _id: `m-${m._id}`,
     kind: 'message',
@@ -94,8 +96,11 @@ router.get('/', async (req, res) => {
     project: m.project,
     lot: m.lot,
     to: m.to,
-    subject: m.subject,
-    body: m.body,
+    // A contract email stored before every token form was redacted at send
+    // (a template with {{links.sign}} kept "#t&#x3D;<token>") is scrubbed on
+    // the way out too.
+    subject: isContractMsg(m) ? redactTokens(m.subject) : m.subject,
+    body: isContractMsg(m) ? redactTokens(m.body) : m.body,
     status: m.status,
     error: m.error,
     buyerIndex: m.buyerIndex,

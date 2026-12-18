@@ -4,6 +4,9 @@
 // (routes/contracts.js cleanPurchasers / cleanProperty /
 // cleanSigningDetails), and the request bodies. Pure: no React, no requests.
 import { cleanOffer, offerProblems } from '../OfferBuilder.jsx';
+import { DETAIL_KEYS, DETAIL_LIMITS, detailProblems } from '../directDetails.js';
+
+export { DETAIL_KEYS, DETAIL_LIMITS };
 
 export const MAX_PEOPLE = 3;
 export const STEPS = [
@@ -15,8 +18,6 @@ export const STEPS = [
 export const SIGNING_MODES = ['remote', 'in_person', 'paper'];
 // Same limits as the server (str() 200, email 254, phone 40, signing details).
 export const LIMITS = Object.freeze({ name: 120, email: 254, phone: 40, address: 200, city: 100, postalCode: 10, notes: 2000 });
-export const DETAIL_LIMITS = Object.freeze({ place: 120, solicitedBy: 80, negotiatedBy: 80, concludedBy: 80, representativeTitle: 80 });
-export const DETAIL_KEYS = ['place', 'solicitedBy', 'negotiatedBy', 'representativeTitle', 'concludedBy'];
 
 export const PROVINCES = [
   ['ON', 'Ontario'],
@@ -117,7 +118,8 @@ export function planProblems(form, catalog) {
 /**
  * Signing step checks → [{field, message}]: remote and in-person signing
  * need an email for every person who signs (DocuSign and the signed copy use
- * it); a paper agreement does not.
+ * it); a paper agreement does not. A direct agreement needs every detail it
+ * prints (fields signingDetails.<key>, the server's own words).
  */
 export function signingProblems(form) {
   const f = form || {};
@@ -133,6 +135,7 @@ export function signingProblems(form) {
       });
     }
   }
+  if (SIGNING_MODES.includes(f.signingMode) && isDirect(f)) out.push(...detailProblems(f.details));
   return out;
 }
 

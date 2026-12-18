@@ -2,6 +2,7 @@ const env = require('../../config/env');
 const { splitRecipients, htmlToText, decodeEntities } = require('../emailFormat');
 const { formatInTimezone, resolveScheduleTimezone, DEFAULT_TIMEZONE } = require('../sendWindow');
 const { resolveBrand, textOn, linkColorFor, contrastRatio, mix, normalizeColor, BRAND_DEFAULTS } = require('./templateDefaults');
+const Handlebars = require('handlebars');
 
 // Alarm monitoring contract emails — our own emails (Stripe's receipts /
 // renewal reminders are switched off) so the toggles work.
@@ -791,15 +792,64 @@ function resolveRecipients({ contract, kind, to, setting }) {
   return { to: list.to, cc: list.cc, bcc, recipients };
 }
 
+// "=" as it can sit in a stored body: plain, HTML-escaped (Handlebars writes
+// {{links.sign}} as "…#t&#x3D;…"; also &#61; and &equals;) or URL-encoded.
+const EQ_FORMS = '(?:=|&#[xX]0*3[dD];|&#0*61;|&equals;|%3[dD])';
+// A token's place in a link: the "#t" fragment (also "%23t" inside an
+// encoded URL) or a t= / token= query ("?", "&", "&amp;", "%3F", "%26").
+const TOKEN_PLACE_RE = new RegExp(`((?:#|%23)t${EQ_FORMS}|(?:[?&]|&amp;|%3[fF]|%26)(?:t|token)${EQ_FORMS})[^"'<>\\s&#]+`, 'gi');
+// Backstop for a signed token (sign and pay links are JWTs) wherever it sits.
+const JWT_RE = /eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{10,}/g;
+
 /**
- * The stored copy (MessageLog body, shown in Activity) never keeps a live
- * one-time token: "#t=<token>" (set-password, reset, pay and sign links)
- * becomes "#t=redacted", and so would a token in a ?t= / ?token= query.
+ * The one-time tokens an email's data carries (pure): data.signToken /
+ * token, and the #t= / t= / token= value of every link in it (signUrl,
+ * payLinkUrl, actionUrl …), decoded. Values shorter than 12 characters are
+ * left to the patterns.
+ * @param {object} data
+ * @returns {string[]}
  */
-function redactTokens(html) {
-  return String(html || '')
-    .replace(/#t=[^"'<>\s&]+/g, '#t=redacted')
-    .replace(/([?&](?:t|token)=)[^"'<>\s&#]+/gi, '$1redacted');
+function linkSecrets(data) {
+  const out = new Set();
+  const d = data && typeof data === 'object' ? data : {};
+  for (const k of ['signToken', 'token']) if (typeof d[k] === 'string' && d[k].trim()) out.add(d[k].trim());
+  const re = /(?:#t=|[?&](?:t|token)=)([^&#"'<>\s]+)/gi;
+  for (const v of Object.values(d)) {
+    if (typeof v !== 'string') continue;
+    for (const m of v.matchAll(re)) {
+      try {
+        out.add(decodeURIComponent(m[1]));
+      } catch {
+        out.add(m[1]);
+      }
+    }
+  }
+  return [...out].filter((v) => v.length >= 12);
+}
+
+/**
+ * The stored copy (MessageLog body and subject, shown in Activity) never
+ * keeps a live one-time token, in any form it can take: "#t=<token>"
+ * (set-password, reset, pay and sign links) becomes "#t=redacted" with "="
+ * plain, HTML-escaped (&#x3D;, &#61;, &equals;) or URL-encoded (%3D, %23t%3D),
+ * so does a t= / token= query, every exact token value the email was given
+ * (raw, URL-encoded or HTML-escaped, wherever it sits) and anything shaped
+ * like a signed token.
+ * @param {string} html
+ * @param {string[]} [secrets] exact token values (linkSecrets(data))
+ * @returns {string}
+ */
+function redactTokens(html, secrets = []) {
+  let out = String(html || '');
+  for (const raw of Array.isArray(secrets) ? secrets : []) {
+    const v = String(raw || '');
+    if (v.length < 12) continue;
+    const enc = encodeURIComponent(v);
+    for (const form of new Set([v, enc, esc(v), esc(enc), Handlebars.Utils.escapeExpression(v), Handlebars.Utils.escapeExpression(enc)])) {
+      out = out.split(form).join('redacted');
+    }
+  }
+  return out.replace(TOKEN_PLACE_RE, '$1redacted').replace(JWT_RE, 'redacted');
 }
 
 function dbReady() {
@@ -944,6 +994,7 @@ async function sendContractEmail({ contract, kind, data = {}, to, attachments, f
   }
 
   const id = c && c._id ? String(c._id) : 'none';
+  const secrets = linkSecrets(data);
   try {
     await deps.logMessage({
       project: (c && c.project && (c.project._id || c.project)) || undefined,
@@ -952,8 +1003,8 @@ async function sendContractEmail({ contract, kind, data = {}, to, attachments, f
       direction: 'out',
       to: rcpt.to,
       cc: rcpt.cc || '',
-      subject: built.subject,
-      body: redactTokens(built.html),
+      subject: redactTokens(built.subject, secrets),
+      body: redactTokens(built.html, secrets),
       status: error ? 'failed' : 'sent',
       providerId: messageId,
       error: error.slice(0, 500),
@@ -1045,6 +1096,7 @@ module.exports = {
   resolveRecipients,
   adminAlertRecipient,
   redactTokens,
+  linkSecrets,
   fmtDate,
   brandLayout,
   textLayout,

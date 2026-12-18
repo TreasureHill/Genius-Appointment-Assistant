@@ -1,5 +1,8 @@
+import { useEffect } from 'react';
+import { useAuth } from '../../../auth.jsx';
 import { MonIcon } from '../MonitoringNav.jsx';
 import OfferBuilder, { OfferSummary } from '../OfferBuilder.jsx';
+import { DETAIL_FIELDS, NOT_SOLICITED, contactedUsFirst, rememberTitle, rememberedTitle, withDetailDefaults } from '../directDetails.js';
 import { DETAIL_LIMITS, LIMITS, MAX_PEOPLE, PROVINCES, STEPS, addressLine, emptyPerson, filledPeople, isDirect, signs } from './wizardModel.js';
 
 // The four steps of the New client wizard (NewClientWizard.jsx holds the
@@ -294,19 +297,27 @@ export function deliveryNote(settings) {
   return 'DocuSign emails each person their signing link, one after the other.';
 }
 
-const DETAIL_FIELDS = [
-  { key: 'place', label: 'Where it is signed', hint: 'For example, the client’s home in Toronto.' },
-  { key: 'solicitedBy', label: 'Who first contacted the client', hint: 'Leave empty if the client contacted us first.' },
-  { key: 'negotiatedBy', label: 'Who explained the agreement' },
-  { key: 'representativeTitle', label: 'Their job title' },
-  { key: 'concludedBy', label: 'Who completes the agreement for us', hint: 'Leave empty to use the name of the person who signs for the company.' },
-];
+// Full-width rows in the two-column details grid; who completes the
+// agreement and their job title share the last row.
+const WIDE_DETAILS = new Set(['place', 'solicitedBy', 'negotiatedBy']);
 
 export function SigningStep({ form, update, settings, errorFor }) {
+  const { user } = useAuth();
   const mode = form.signingMode;
   const direct = isDirect(form);
   const setDetails = (patch) => update((f) => ({ ...f, details: { ...f.details, ...patch } }));
   const modeErr = errorFor('signingMode');
+  const firstContact = contactedUsFirst(form.details);
+
+  // The details start from the signed-in staff user (who explained it, who
+  // completes it, the job title they last used), once per wizard.
+  useEffect(() => {
+    if (!direct) return;
+    update((f) => (f.details.defaulted ? f : { ...f, details: { ...withDetailDefaults(f.details, { staffName: user && user.name, title: rememberedTitle(user) }), defaulted: true } }));
+  }, [direct]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (direct) rememberTitle(user, form.details);
+  }, [direct, form.details.concludedBy, form.details.representativeTitle]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <>
       <fieldset className="ct-wz-group" aria-describedby={modeErr ? `${fieldId('signingMode')}-err` : undefined}>
@@ -348,22 +359,56 @@ export function SigningStep({ form, update, settings, errorFor }) {
       {direct && (
         <fieldset className="ct-wz-group">
           <legend>Agreement details</legend>
-          <p className="ct-wz-intro">The law asks for these on agreements made in person. They are printed on the agreement. Leave a field empty if it does not apply.</p>
+          <p className="ct-wz-intro">The law asks for these on agreements made in person. They are printed on the agreement, so each one is needed before it is sent or recorded.</p>
           <div className="ct-wz-details">
-            {DETAIL_FIELDS.map((d) => (
-              <TextField
-                key={d.key}
-                field={`signingDetails.${d.key}`}
-                label={d.label}
-                hint={d.hint}
-                value={form.details[d.key]}
-                onChange={(v) => setDetails({ [d.key]: v })}
-                error={errorFor(`signingDetails.${d.key}`)}
-                maxLength={DETAIL_LIMITS[d.key]}
-                autoComplete="off"
-                optional
-              />
-            ))}
+            {DETAIL_FIELDS.map((d) => {
+              const field = `signingDetails.${d.key}`;
+              const wide = WIDE_DETAILS.has(d.key) ? { gridColumn: '1 / -1' } : undefined;
+              if (d.key !== 'solicitedBy') {
+                return (
+                  <div key={d.key} style={wide}>
+                    <TextField
+                      field={field}
+                      label={d.label}
+                      hint={d.hint}
+                      value={form.details[d.key]}
+                      onChange={(v) => setDetails({ [d.key]: v })}
+                      error={errorFor(field)}
+                      maxLength={DETAIL_LIMITS[d.key]}
+                      autoComplete="off"
+                    />
+                  </div>
+                );
+              }
+              return (
+                <div key={d.key} style={wide}>
+                  {!firstContact && (
+                    <TextField
+                      field={field}
+                      label={d.label}
+                      hint={d.hint}
+                      value={form.details[d.key]}
+                      onChange={(v) => setDetails({ [d.key]: v })}
+                      error={errorFor(field)}
+                      maxLength={DETAIL_LIMITS[d.key]}
+                      autoComplete="off"
+                    />
+                  )}
+                  <label className="ct-wz-check">
+                    <input
+                      type="checkbox"
+                      checked={firstContact}
+                      onChange={(e) => setDetails({ solicitedBy: e.target.checked ? NOT_SOLICITED : '' })}
+                      aria-describedby="ct-wz-first-contact-hint"
+                    />
+                    <span>The client contacted us first</span>
+                  </label>
+                  <p id="ct-wz-first-contact-hint" className="ct-wz-hint ct-wz-check-hint">
+                    Nobody approached them about this service. The agreement then says “{NOT_SOLICITED}”.
+                  </p>
+                </div>
+              );
+            })}
           </div>
         </fieldset>
       )}
@@ -392,7 +437,10 @@ export function ReviewStep({ form, update, pricing, settings, onEdit, preview })
   const people = filledPeople(form.people);
   const direct = isDirect(form);
   const meta = MODE_META[form.signingMode] || MODE_META.remote;
-  const details = DETAIL_FIELDS.map((d) => ({ ...d, value: (form.details[d.key] || '').trim() })).filter((d) => d.value);
+  const details = DETAIL_FIELDS.map((d) => ({
+    ...d,
+    value: d.key === 'solicitedBy' && contactedUsFirst(form.details) ? 'The client contacted us first' : (form.details[d.key] || '').trim(),
+  })).filter((d) => d.value);
   return (
     <>
       <ReviewBlock title="Client" onEdit={() => onEdit(0)} editLabel="Change the client’s details">
@@ -432,21 +480,14 @@ export function ReviewStep({ form, update, pricing, settings, onEdit, preview })
             <span>Explained to the client in person, so the company countersigns it.</span>
           </div>
         )}
-        {direct && (
+        {direct && details.length > 0 && (
           <dl className="ct-wz-dl">
-            {details.length ? (
-              details.map((d) => (
-                <div key={d.key}>
-                  <dt>{d.label}</dt>
-                  <dd>{d.value}</dd>
-                </div>
-              ))
-            ) : (
-              <div>
-                <dt>Agreement details</dt>
-                <dd>None entered. The agreement uses its standard wording where a detail is missing.</dd>
+            {details.map((d) => (
+              <div key={d.key}>
+                <dt>{d.label}</dt>
+                <dd>{d.value}</dd>
               </div>
-            )}
+            ))}
           </dl>
         )}
       </ReviewBlock>

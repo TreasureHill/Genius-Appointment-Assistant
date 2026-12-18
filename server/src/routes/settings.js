@@ -57,7 +57,7 @@ const { verifyDocusign, connectWebhookUrl } = require('../services/contracts/doc
 const pricing = require('../services/contracts/pricing');
 const branding = require('../services/contracts/branding');
 const billing = require('../services/contracts/billing');
-const { MAX_OFFER_ROWS } = require('../services/contracts/offer');
+const { MAX_OFFER_ROWS, isCustomKey } = require('../services/contracts/offer');
 const { sendError } = require('../services/contracts/errors');
 const { adminAlertRecipient } = require('../services/contracts/emails');
 const { maskEmail } = require('../services/contracts/portalTokens');
@@ -1026,12 +1026,34 @@ async function alarmViewWithLogo(s) {
   return alarmView(s, { logoVersion: await logoVersion() });
 }
 
-// Package keys existing contracts still point at that are missing from `keepKeys`.
+// Catalog package keys that contracts still use and that are missing from
+// `keepKeys`: the plan a contract is on (any status: its document validates
+// against the catalog), and the catalog plans an open draft or a sent
+// agreement still offers (the client may yet pick one, and checkout needs the
+// plan configured). Removing one of those would break that contract; switching
+// it off breaks nothing. A custom plan (c_ key, offer.CUSTOM_KEY_RE) lives in
+// its contract's own offer and price table and never has a Settings entry, so
+// it is never "in use" here: counting it would block every later save of the
+// catalog (and of the tax rate) for good.
 async function packagesInUse(keepKeys) {
   try {
     const AlarmContract = require('../models/AlarmContract');
-    const used = await AlarmContract.distinct('package', { package: { $nin: [...keepKeys, null, ''] } });
-    return used.filter(Boolean).map(String).sort();
+    const keep = new Set(keepKeys.map(String));
+    const open = { status: { $in: ['draft', 'sent'] } };
+    const lists = await Promise.all([
+      AlarmContract.distinct('package', { package: { $nin: [...keepKeys, null, ''] } }),
+      AlarmContract.distinct('offer.key', { ...open, offer: { $elemMatch: { source: 'catalog', key: { $nin: [...keepKeys, null, ''] } } } }),
+      // A draft's table is re-frozen at send, so only a sent agreement's counts.
+      AlarmContract.distinct('priceTable.package', { status: 'sent' }),
+    ]);
+    const used = new Set();
+    for (const list of lists) {
+      for (const k of list || []) {
+        const key = k == null ? '' : String(k);
+        if (key && !keep.has(key) && !isCustomKey(key)) used.add(key);
+      }
+    }
+    return [...used].sort();
   } catch (err) {
     console.warn('[settings] could not check which packages are in use:', err.message);
     return [];
@@ -1320,11 +1342,17 @@ router.patch('/alarm/packages', handle(async (req, res) => {
   const keys = v.packages.map((p) => p.key);
   const inUse = await packagesInUse(keys);
   if (inUse.length) {
+    // Name the plans the way the owner knows them (the saved list still has them).
+    const labels = new Map(pricing.getPackages({ includeDisabled: true }).map((p) => [p.key, p.label]));
+    const names = inUse.map((k) => `“${labels.get(k) || k}”`);
+    const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0];
+    const many = inUse.length > 1;
     return res.status(409).json({
       error: 'invalid_state',
       field: 'packages',
-      message: `Package${inUse.length > 1 ? 's' : ''} ${inUse.map((k) => `"${k}"`).join(', ')} ${inUse.length > 1 ? 'are' : 'is'} still used by existing contracts — disable instead of removing.`,
+      message: `${list} ${many ? 'are' : 'is'} still used by existing contracts, so ${many ? 'they' : 'it'} cannot be removed. Switch ${many ? 'them' : 'it'} off instead: ${many ? 'they are' : 'it is'} no longer offered and those contracts keep ${many ? 'them' : 'it'}.`,
       inUse,
+      inUseLabels: inUse.map((k) => labels.get(k) || k),
     });
   }
   const s = await Setting.getSingleton();

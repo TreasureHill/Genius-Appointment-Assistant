@@ -95,22 +95,99 @@ t('internet: open only once the 15-day copy deadline passed without a copy, unti
   const lateCopy = contract({ monitoringStartedAt: day(1), documents: { copySentAt: day(16) } });
   assert.strictEqual(statutory.statutoryStatus(lateCopy, { now: day(20) }).rule, 'internet_no_copy');
 });
-t('late start: monitoring not started within 30 days opens an open-ended window (s. 23); started → no window', () => {
-  const c = contract({ documents: { copySentAt: day(0) } });
-  assert.strictEqual(statutory.statutoryStatus(c, { now: day(29) }).open, false);
-  const s = statutory.statutoryStatus(c, { now: day(31) });
+t('late start (R1-07): a recorded start after day 30 opens it from day 30 until the start; no start recorded → unconfirmed, never open', () => {
+  const lateStarted = contract({ documents: { copySentAt: day(0) }, monitoringStartedAt: day(40) });
+  assert.strictEqual(statutory.statutoryStatus(lateStarted, { now: day(29) }).open, false);
+  const s = statutory.statutoryStatus(lateStarted, { now: day(35) });
   assert.deepStrictEqual(s.rules, ['late_start']);
-  assert.strictEqual(s.endsAt, null, 'open until monitoring starts');
-  const started = contract({ documents: { copySentAt: day(0) }, monitoringStartedAt: day(31) });
-  assert.ok(!statutory.statutoryWindows(started, { now: day(40) }).some((w) => w.rule === 'late_start'));
+  assert.strictEqual(s.endsAt.getTime(), day(40).getTime(), 'open until monitoring started');
+  assert.strictEqual(statutory.statutoryStatus(lateStarted, { now: day(41) }).open, false, 'closed once monitoring started');
+  assert.strictEqual(statutory.statutoryStatus(lateStarted, { now: day(60), at: day(35) }).open, true, 'judged at the notice');
+  const onTime = contract({ documents: { copySentAt: day(0) }, monitoringStartedAt: day(1) });
+  assert.ok(!statutory.statutoryWindows(onTime, { now: day(40) }).some((w) => w.rule === 'late_start'));
+  // No start recorded (staff never clicked "Mark monitoring live"): not proof
+  // that monitoring never started, so the window is not presumed open.
+  const unknown = contract({ documents: { copySentAt: day(0) } });
+  const u = statutory.statutoryStatus(unknown, { now: day(200) });
+  assert.strictEqual(u.open, false);
+  assert.deepStrictEqual(u.unconfirmed, ['late_start']);
+  assert.deepStrictEqual(statutory.statutoryStatus(unknown, { now: day(20) }).unconfirmed, [], 'nothing to confirm before day 30');
+  assert.deepStrictEqual(statutory.recommendedChoice(unknown, { now: day(200) }), { when: 'period_end', refund: 'none' });
+  assert.strictEqual(statutory.minimumFor(unknown, { now: day(200) }).refund, 'none');
+  const r = statutory.checkCancelChoice(unknown, { when: 'period_end', refund: 'none' }, { now: day(200), paidCents: 22368 });
+  assert.strictEqual(r.statutoryRule, '');
+  assert.deepStrictEqual(r.warnings, [
+    'No monitoring start date is recorded. If monitoring did not start by 2026-12-31, the client may cancel with a full refund (CPA s. 23): record the start date, or refund every payment.',
+  ]);
+  // A full refund needs no warning.
+  assert.deepStrictEqual(statutory.checkCancelChoice(unknown, { when: 'now', refund: 'all_payments' }, { now: day(200), paidCents: 22368 }).warnings, []);
 });
-t('two open windows: the first open rule leads, endsAt null while one is open-ended', () => {
-  const c = contract({ signingMode: 'in_person', documents: { copyReceivedAt: day(25) } });
+t('two open windows: the first open rule leads; endsAt is when the last one closes', () => {
+  const c = contract({ signingMode: 'in_person', documents: { copyReceivedAt: day(25) }, monitoringStartedAt: day(45) });
   const s = statutory.statutoryStatus(c, { now: day(31) });
   assert.deepStrictEqual(s.rules, ['direct_cooling_off', 'late_start']);
   assert.strictEqual(s.rule, 'direct_cooling_off');
-  assert.strictEqual(s.endsAt, null);
+  assert.strictEqual(s.endsAt.getTime(), day(45).getTime());
   assert.strictEqual(s.windows.length, 2);
+});
+
+group('the notice date and older agreements');
+t('R1-01: the windows are judged at the client\'s notice, not on the day staff finish', () => {
+  const c = contract({ signingMode: 'paper', documents: { copyReceivedAt: day(1) }, monitoringStartedAt: day(1) });
+  // Notice on day 9 (cooling-off open until day 11); staff finish on day 14.
+  assert.strictEqual(statutory.statusAtNotice(c, { now: day(14) }).open, false);
+  const s = statutory.statusAtNotice(c, { now: day(14), noticeAt: day(9) });
+  assert.strictEqual(s.open, true);
+  assert.strictEqual(s.rule, 'direct_cooling_off');
+  assert.strictEqual(s.at.getTime(), day(9).getTime());
+  assert.deepStrictEqual(statutory.recommendedChoice(c, { now: day(14), noticeAt: day(9) }), { when: 'now', refund: 'all_payments' });
+  assert.strictEqual(statutory.minimumFor(c, { now: day(14), noticeAt: day(9) }).refund, 'all_payments');
+  rejectsWith(() => statutory.checkCancelChoice(c, { when: 'period_end', refund: 'none' }, { now: day(14), noticeAt: day(9) }), 'statutory_refund_required');
+  // Without the notice date, the window recorded at the notice still warns.
+  const r = statutory.checkCancelChoice(c, { when: 'period_end', refund: 'none' }, { now: day(14), paidCents: 3728, recordedRule: 'direct_cooling_off' });
+  assert.deepStrictEqual(r.warnings, [
+    'When the client gave notice, the app recorded this window as open: 10-day cooling-off period of an in-person agreement. Check the dates before refunding less than every payment.',
+  ]);
+});
+t('EXTRA-B2: copy rules never open for agreements signed before copies were tracked, unless a copy date is known', () => {
+  const since = day(100); // Setting.alarm.setupFeatureStartedAt
+  const legacy = contract({ signingMode: 'in_person', legalRules: 1, monitoringStartedAt: day(1) });
+  assert.strictEqual(statutory.statutoryStatus(legacy, { now: day(150) }).rule, 'direct_no_copy', 'without the gate');
+  const s = statutory.statutoryStatus(legacy, { now: day(150), copyTrackedSince: since });
+  assert.strictEqual(s.open, false);
+  assert.deepStrictEqual(s.windows, []);
+  assert.deepStrictEqual(statutory.recommendedChoice(legacy, { now: day(150), copyTrackedSince: since }), { when: 'period_end', refund: 'none' });
+  assert.deepStrictEqual(statutory.checkCancelChoice(legacy, { when: 'period_end', refund: 'none' }, { now: day(150), paidCents: 3728, copyTrackedSince: since }).warnings, []);
+  // A copy date that is actually known still counts.
+  const withCopy = contract({ signingMode: 'in_person', legalRules: 1, monitoringStartedAt: day(1), documents: { copyReceivedAt: day(140) } });
+  assert.strictEqual(statutory.statutoryStatus(withCopy, { now: day(145), copyTrackedSince: since }).rule, 'direct_cooling_off');
+  // Signed after copies were tracked: no copy recorded means none was given.
+  const tracked = contract({ signingMode: 'in_person', signedAt: day(120), monitoringStartedAt: day(121) });
+  assert.strictEqual(statutory.statutoryStatus(tracked, { now: day(150), copyTrackedSince: since }).rule, 'direct_no_copy');
+});
+t('EXTRA-B2: an open window on an older agreement is a warning, never a pre-selected full refund', () => {
+  const legacy = contract({ signingMode: 'paper', legalRules: 1, documents: { copyReceivedAt: day(1) }, monitoringStartedAt: day(1) });
+  assert.strictEqual(statutory.statutoryStatus(legacy, { now: day(3) }).open, true);
+  assert.deepStrictEqual(statutory.recommendedChoice(legacy, { now: day(3) }), { when: 'period_end', refund: 'none' });
+  assert.strictEqual(statutory.minimumFor(legacy, { now: day(3) }).refund, 'none');
+  const r = statutory.checkCancelChoice(legacy, { when: 'period_end', refund: 'none' }, { now: day(3), paidCents: 3728 });
+  assert.strictEqual(r.warnings.length, 1);
+  assert.match(r.warnings[0], /the law may require a full refund\. This agreement was sent before the new rules/);
+});
+t('R4-02: an unpaid invoice, a past-due account or a charge after the notice ends it now', () => {
+  const started = contract({ monitoringStartedAt: day(1), documents: { copySentAt: day(0) } });
+  assert.deepStrictEqual(statutory.recommendedChoice(started, { now: day(60) }), { when: 'period_end', refund: 'none' });
+  assert.deepStrictEqual(statutory.recommendedChoice(started, { now: day(60), openCents: 3728 }), { when: 'now', refund: 'none' });
+  assert.deepStrictEqual(statutory.recommendedChoice({ ...started, billing: { status: 'past_due' } }, { now: day(60) }), { when: 'now', refund: 'none' });
+  assert.deepStrictEqual(
+    statutory.recommendedChoice({ ...started, cancelPolicy: 'unused_days' }, { now: day(60), afterNoticeCents: 3728 }),
+    { when: 'now', refund: 'unused_days' }
+  );
+  // A pending period-end portal request on a past-due account still ends now.
+  assert.deepStrictEqual(
+    statutory.recommendedChoice({ ...started, billing: { status: 'past_due' }, cancelRequest: { requestedAt: day(59), effective: 'period_end' } }, { now: day(60) }),
+    { when: 'now', refund: 'none' }
+  );
 });
 
 group('agreement minimum and recommendations');

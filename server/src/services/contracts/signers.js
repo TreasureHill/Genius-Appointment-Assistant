@@ -91,6 +91,30 @@ function clientUserIdFor({ mode = 'remote', embedded = false, contractId = '', n
 }
 
 /**
+ * The email a signer has on the DocuSign envelope (pure): trimmed, lower-case.
+ * @param {{email?: string}} p purchaser or companySigner
+ * @returns {string}
+ */
+function signerEmail(p) {
+  return String((p && p.email) || '').trim().toLowerCase();
+}
+
+/**
+ * The name a signer has on the DocuSign envelope (pure): trimmed, every run
+ * of whitespace (double spaces, tabs, non-breaking spaces) folded to one
+ * space; no name → the email. DocuSign identifies an embedded recipient by
+ * name + email + clientUserId, so the envelope and every recipient view must
+ * use exactly this value (a stored "Jane  Example" otherwise fails with
+ * UNKNOWN_ENVELOPE_RECIPIENT).
+ * @param {{name?: string, email?: string}} p purchaser or companySigner
+ * @returns {string}
+ */
+function signerName(p) {
+  const name = String((p && p.name) || '').trim().replace(/\s+/g, ' ');
+  return name || signerEmail(p);
+}
+
+/**
  * @param {Array<{role,name,email,phone,signs}>} purchasers
  * @param {{mode?: 'remote'|'in_person', contractId?: string, embedded?: boolean}} opts
  *   embedded: app delivery (§7.2) — remote signers become embedded recipients
@@ -103,7 +127,7 @@ function buildSigners(purchasers, { mode = 'remote', contractId = '', embedded =
   const seen = new Set();
   (purchasers || []).forEach((p, purchaserIndex) => {
     if (!p || p.signs === false) return;
-    const email = String(p.email || '').trim().toLowerCase();
+    const email = signerEmail(p);
     // A purchaser with no (valid) email can't receive or open an envelope.
     // They stay on the agreement as a listed purchaser but don't sign.
     if (!EMAIL_RE.test(email)) return;
@@ -111,13 +135,12 @@ function buildSigners(purchasers, { mode = 'remote', contractId = '', embedded =
     if (seen.has(key)) return;
     seen.add(key);
     const n = out.length + 1;
-    const name = String(p.name || '').trim().replace(/\s+/g, ' ');
     out.push({
       recipientId: String(n),
       routingOrder: n,
       n,
       // DocuSign requires a name; fall back to the address rather than fail.
-      name: name || email,
+      name: signerName(p),
       email,
       role: p.role || (n === 1 ? 'buyer' : 'coBuyer'),
       purchaserIndex,
@@ -157,7 +180,7 @@ function companySignerSpec(who, { after, contractId = '' } = {}) {
     );
   }
   const n = Math.max(0, Number(after) || 0) + 1;
-  const name = String((who && who.name) || '').trim().replace(/\s+/g, ' ') || email;
+  const name = signerName({ name: who && who.name, email });
   return {
     recipientId: String(n),
     routingOrder: n,
@@ -225,6 +248,8 @@ module.exports = {
   PACKAGE_GROUP,
   SIGN_LINK_TTL_DAYS,
   signerKey,
+  signerName,
+  signerEmail,
   buildSigners,
   clientUserIdFor,
   companySignerSpec,

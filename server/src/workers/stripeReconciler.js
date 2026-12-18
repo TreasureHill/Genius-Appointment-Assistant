@@ -9,11 +9,12 @@ const { resolveScheduleTimezone } = require('../services/sendWindow');
 
 // Stripe reconciler:
 //  - nightly at 03:17 in the schedule timezone: billing.reconcileContract for
-//    every contract with a customer, one at a time
+//    every signed (or ended) contract with a customer, one at a time
 //  - hourly: only contracts in checkout_open / incomplete / past_due
 //  - retries failed / stale WebhookEvents (webhookEvents.listRetryableWebhookEvents
 //    → re-retrieve the event → billing.applyStripeEvent) and unsent receipt /
-//    failure email claims (≤ 3 attempts)
+//    failure email claims (≤ 3 attempts), and cancel emails that failed in
+//    the last 7 days (billing.retryCancelEmails)
 //  - every correction is a 'reconcile_fix' ContractEvent (logged inside
 //    reconcileContract); updates Setting.alarm.lastStripeReconcileAt
 //
@@ -23,6 +24,10 @@ const { resolveScheduleTimezone } = require('../services/sendWindow');
 // Owner: Stripe track. Same worker pattern as docusignPoller.
 
 const HOT_STATUSES = ['checkout_open', 'incomplete', 'past_due'];
+// Agreements that never bill. A restart draft (or a sent one) carries its
+// household's customer id (§3.6): reconciling it would pull that customer's
+// invoices onto an unsigned agreement.
+const UNBILLED_STATUSES = ['draft', 'sent', 'voided', 'declined'];
 
 let running = false;
 
@@ -37,8 +42,8 @@ async function runOnce({ scope = 'all' } = {}) {
   try {
     const q =
       scope === 'hot'
-        ? { 'billing.status': { $in: HOT_STATUSES } }
-        : { 'billing.customerId': { $nin: ['', null] } };
+        ? { 'billing.status': { $in: HOT_STATUSES }, status: { $nin: UNBILLED_STATUSES } }
+        : { 'billing.customerId': { $nin: ['', null] }, status: { $nin: UNBILLED_STATUSES } };
     const ids = await AlarmContract.find(q).select('_id number').sort({ updatedAt: 1 }).lean();
     let fixes = 0;
     let failed = 0;

@@ -76,7 +76,25 @@ const hooks = {
     if (typeof docs.sendWelcomePacket !== 'function') return { ok: false, skipped: 'not_available' };
     return docs.sendWelcomePacket(String(contractId), { actor, actorName });
   },
+  // Setting.alarm.setupFeatureStartedAt: contracts signed before it never
+  // recorded their copies, so statutory.js leaves their copy-based windows
+  // shut unless a copy date is known. null without a live connection.
+  copyTrackedSince: async () => {
+    if (mongoose.connection.readyState !== 1) return null;
+    const setting = await require('../../models/Setting').getSingleton();
+    return (setting && setting.alarm && setting.alarm.setupFeatureStartedAt) || null;
+  },
 };
+async function copyTrackedSince() {
+  try {
+    const v = await hooks.copyTrackedSince();
+    const d = v ? new Date(v) : null;
+    return d && !Number.isNaN(d.getTime()) ? d : null;
+  } catch (err) {
+    console.warn('[contracts] could not read setupFeatureStartedAt', err.message);
+    return null;
+  }
+}
 function fireActivated(contractId, opts) {
   setImmediate(() => {
     Promise.resolve()
@@ -145,9 +163,17 @@ async function loadContract(contractOrId) {
   return c;
 }
 
+// Contracts that never bill: a draft or a sent agreement (a restart draft
+// carries its household's customer id, §3.6), or one that never got signed.
+const UNBILLED_STATUSES = Object.freeze(['draft', 'sent', 'voided', 'declined']);
+
 // Which contract a Stripe object belongs to. The linked subscription id is
 // authoritative; then our own metadata (client_reference_id / metadata.contractId);
-// then the customer (one Stripe customer per contract).
+// then the customer. A customer can be shared by one household's agreements
+// (a restart keeps it, §3.6), so the fallback takes a signed one only: the
+// current one with a subscription, else the newest signed one. Never a
+// draft or a sent agreement, whose invoices would otherwise show up as
+// payments (and receipts) on an unsigned contract.
 async function findContract({ subscriptionId, contractId, customerId }) {
   if (subscriptionId) {
     const c = await AlarmContract.findOne({ 'billing.subscriptionId': subscriptionId }).lean();
@@ -158,10 +184,83 @@ async function findContract({ subscriptionId, contractId, customerId }) {
     if (c) return c;
   }
   if (customerId) {
-    const c = await AlarmContract.findOne({ 'billing.customerId': customerId }).sort({ createdAt: -1 }).lean();
+    const rows = await AlarmContract.find({ 'billing.customerId': customerId, status: { $nin: UNBILLED_STATUSES } })
+      .sort({ createdAt: -1 })
+      .lean();
+    const hasSub = (x) => Boolean(x.billing && x.billing.subscriptionId);
+    const c = rows.find((x) => x.isCurrent !== false && hasSub(x)) || rows.find(hasSub) || rows[0];
     if (c) return c;
   }
   return null;
+}
+
+// Signer emails (lower case, sorted): the household test of §3.6, the same
+// as routes/contracts.js.
+function signerEmailsOf(purchasers) {
+  return (Array.isArray(purchasers) ? purchasers : [])
+    .filter((p) => p && p.signs !== false)
+    .map((p) => String(p.email || '').trim().toLowerCase())
+    .filter(Boolean)
+    .sort();
+}
+function sameSigners(a, b) {
+  const x = signerEmailsOf(a);
+  const y = signerEmailsOf(b);
+  return x.length === y.length && x.every((e, i) => e === y[i]);
+}
+
+/**
+ * Who else uses this contract's Stripe customer for a DIFFERENT household
+ * (other signer emails). A customer is shared only within one household
+ * (§3.6): a new household must never see another's invoices or saved card.
+ * inherited = an older agreement of another household owns the customer
+ * (this one only carries its id); otherBilling = another household is
+ * billed on it.
+ * @param {object} c contract (lean, with billing.customerId, purchasers, createdAt)
+ * @returns {Promise<{others: object[], inherited: boolean, otherBilling: boolean}>}
+ */
+async function customerShare(c) {
+  const customerId = c && c.billing && c.billing.customerId;
+  if (!customerId) return { others: [], inherited: false, otherBilling: false };
+  const rows = await AlarmContract.find({ 'billing.customerId': customerId, _id: { $ne: c._id } })
+    .select('_id number status isCurrent purchasers billing.subscriptionId createdAt')
+    .lean();
+  const others = rows.filter((x) => !sameSigners(x.purchasers, c.purchasers));
+  const mine = c.createdAt ? new Date(c.createdAt).getTime() : NaN;
+  return {
+    others,
+    inherited: others.some((x) => x.createdAt && new Date(x.createdAt).getTime() < mine),
+    otherBilling: others.some((x) => Boolean(x.billing && x.billing.subscriptionId)),
+  };
+}
+
+/**
+ * A restart draft being deleted hands its payment rows back to the agreement
+ * it replaced (R1-06). Before this release the customer fallback could
+ * attach a one-off invoice of the shared customer to the draft; deleting the
+ * draft would orphan it. The previous agreement owns that customer, so the
+ * rows (and their totals) go back to it, with a line in its history.
+ * @param {object} draft the deleted draft (lean: _id, number, regeneratedFrom)
+ * @param {{user?: string}} [opts]
+ * @returns {Promise<number>} rows moved
+ */
+async function movePaymentsToReplaced(draft, { user = '' } = {}) {
+  const from = draft && draft._id;
+  const to = draft && draft.regeneratedFrom;
+  if (!from || !to) return 0;
+  const rows = await ContractPayment.find({ contract: from }).select('_id stripeInvoiceId').lean();
+  if (!rows.length) return 0;
+  await ContractPayment.updateMany({ contract: from }, { $set: { contract: to } });
+  await recomputeBillingAggregates(to);
+  await logContractEvent({
+    contract: { _id: to, lot: draft.lot || null, project: draft.project || null },
+    type: 'admin_action',
+    actor: 'user',
+    actorName: user,
+    message: `${rows.length} payment record${rows.length === 1 ? '' : 's'} moved back from the deleted draft ${draft.number || ''}`.trim(),
+    meta: { kind: 'payments_moved', from: String(from), invoiceIds: rows.map((r) => r.stripeInvoiceId).filter(Boolean) },
+  });
+  return rows.length;
 }
 
 // ---------------------------------------------------------------------------
@@ -272,7 +371,27 @@ async function retrieveSubscription(s, subId) {
 // from the contract only (not the clicking portal user) so a retry with the
 // same key always sends identical params.
 async function ensureCustomer(s, c) {
-  if (c.billing && c.billing.customerId) return c.billing.customerId;
+  const stored = (c.billing && c.billing.customerId) || '';
+  if (stored) {
+    // Kept from the previous agreement (§3.6): only for the same household.
+    const { others, inherited } = await customerShare(c);
+    if (!inherited) return stored;
+    // Another household's customer: give this agreement its own (below) and
+    // drop the inherited id, so Checkout and the Billing Portal never open
+    // the other household's invoices or card.
+    const r = await AlarmContract.updateOne(
+      { _id: c._id, 'billing.customerId': stored, 'billing.subscriptionId': { $in: [null, ''] } },
+      { $set: { 'billing.customerId': '' } }
+    );
+    if (!r.modifiedCount) throw contractError('invalid_state', 'Payment was just set up for this agreement; reload and try again');
+    await logContractEvent({
+      contract: c,
+      type: 'admin_action',
+      message: `The Stripe customer of ${others.map((x) => x.number).filter(Boolean).join(', ') || 'another agreement'} belongs to other signers; this agreement gets its own`,
+      meta: { kind: 'customer_not_shared', previousCustomerId: stored },
+    });
+    c = { ...c, billing: { ...(c.billing || {}), customerId: '' } };
+  }
   const people = (c.purchasers || []).filter((p) => p.name || p.email);
   const primary = people.find((p) => p.email) || people[0] || {};
   const params = {
@@ -284,7 +403,9 @@ async function ensureCustomer(s, c) {
     description: [c.number, propertyLabel(c)].filter(Boolean).join(' · '),
     metadata: { contractId: String(c._id), contractNumber: c.number, lotId: idStr(c.lot), projectId: idStr(c.project) },
   };
-  let opts = { idempotencyKey: `cust-${c._id}` };
+  // A replaced inherited customer needs a key of its own: `cust-<id>` may
+  // already have been spent on nothing (the id was inherited, not created).
+  let opts = { idempotencyKey: `cust-${c._id}${stored ? '-own' : ''}` };
   // Dev only: a test clock per customer lets Settings-free renewals be
   // simulated (STRIPE_TEST_CLOCKS=1, test keys). Clock creation can't share
   // the idempotency key, so the compare-and-set below is the guard.
@@ -535,6 +656,16 @@ async function createBillingPortalSession(contract, { returnUrl } = {}) {
   const s = requireStripe();
   const c = await loadContract(contract);
   if (!c.billing || !c.billing.customerId) throw contractError('no_customer', 'Payment has not been set up for this agreement yet');
+  // Signed or ended agreements only: a restart draft carries a customer id
+  // it does not own yet (§3.6).
+  assertCan('billing_portal', c);
+  // A customer another household owns (this agreement only carries its id),
+  // or one another household is billed on: the portal would show their
+  // invoices and card (§3.6).
+  const share = await customerShare(c);
+  if (share.inherited || share.otherBilling) {
+    throw contractError('invalid_state', 'Card and invoice details for this agreement are not available online. Please call us.');
+  }
   const configuration = await lockedPortalConfigurationId(s);
   const session = await s.billingPortal.sessions.create({
     customer: c.billing.customerId,
@@ -677,81 +808,180 @@ async function cancelSubscription(contract, { atPeriodEnd = true, reason = '', u
   return AlarmContract.findById(c._id).lean();
 }
 
-// Paid invoices that still hold money, newest first. net = paid − refunded.
-function paidRows(payments) {
+// A monitoring payment: an invoice of the contract's subscription. A one-off
+// invoice on the same customer (a false-alarm fee: no subscription, billed
+// 'manual' or from invoice items) is separate (§3.1): never "the last
+// payment", no unused days, refunded only when staff add it.
+function isMonitoringRow(p) {
+  if (!p) return false;
+  if (p.stripeSubscriptionId) return true;
+  const reason = String(p.billingReason || '');
+  return !reason || reason.startsWith('subscription');
+}
+
+// What this contract's cancel already refunded on one invoice
+// (ContractPayment.cancelRefunds, written as each refund is made). A failed
+// refund gave nothing back.
+function refundedByCancel(p) {
+  return (Array.isArray(p && p.cancelRefunds) ? p.cancelRefunds : [])
+    .filter((r) => r && r.status !== 'failed')
+    .reduce((n, r) => n + Math.max(0, Number(r.cents) || 0), 0);
+}
+
+// When an invoice was raised: a charge "after the notice" is one raised
+// after it.
+const raisedAt = (p) => timeOf(p.invoiceCreatedAt) || timeOf(p.periodStart) || timeOf(p.paidAt);
+
+// Paid invoices a cancel can still refund something of, newest first:
+// monitoring payments, or with { monitoring: false } the one-off ones.
+//   paid     what was paid
+//   byCancel refunded by this cancel already (an earlier, interrupted run)
+//   avail    paid − refunds made elsewhere (dashboard, dispute): the most a
+//            cancel can refund on it in all
+//   net      avail − byCancel: what is still refundable now
+// The webhook may not have counted this cancel's own refunds yet, so the
+// refunds made elsewhere are the refunded amount beyond byCancel.
+function paidRows(payments, { monitoring = true } = {}) {
   return (Array.isArray(payments) ? payments : [])
-    .filter((p) => p && p.status === 'paid' && p.stripeInvoiceId)
+    .filter((p) => p && p.status === 'paid' && p.stripeInvoiceId && isMonitoringRow(p) === monitoring)
     .map((p) => {
       const paid = Math.max(0, Number(p.amountPaidCents) || 0);
       const refunded = Math.min(Math.max(0, Number(p.amountRefundedCents) || 0), paid);
-      return { row: p, invoiceId: p.stripeInvoiceId, paid, net: paid - refunded, at: timeOf(p.paidAt) || timeOf(p.invoiceCreatedAt) || timeOf(p.periodStart) };
+      const byCancel = Math.min(refundedByCancel(p), paid);
+      const avail = paid - Math.max(0, refunded - byCancel);
+      return {
+        row: p,
+        invoiceId: p.stripeInvoiceId,
+        paid,
+        byCancel,
+        avail,
+        net: Math.max(0, avail - byCancel),
+        at: timeOf(p.paidAt) || timeOf(p.invoiceCreatedAt) || timeOf(p.periodStart),
+        raised: raisedAt(p),
+      };
     })
-    .filter((p) => p.net > 0)
+    .filter((p) => p.avail > 0)
     .sort((a, b) => b.at - a.at);
 }
 
 // The unused part of one paid invoice (§3.1): round(amountPaid × max(0,
-// end − now) / (end − start)) over the subscription line's period (the
-// ContractPayment period, not invoice.period_*), never more than is left.
-function unusedPart(p, now) {
+// end − at) / (end − start)) over the subscription line's period (the
+// ContractPayment period, not invoice.period_*), never more than a cancel
+// can refund on it. `at` = when the service ends: now, or when it ended for
+// a cancel being finished. daysLeft is the same fraction in whole days
+// (rounded), so "about N of M days" matches the amount.
+function unusedPart(p, at) {
   const start = timeOf(p.row.periodStart);
   const end = timeOf(p.row.periodEnd);
   if (!start || !end || end <= start) return { cents: 0, daysLeft: 0, totalDays: 0, periodStart: null, periodEnd: null };
-  const left = Math.min(Math.max(0, end - now.getTime()), end - start);
+  const left = Math.min(Math.max(0, end - at.getTime()), end - start);
   return {
-    cents: Math.min(p.net, Math.round((p.paid * left) / (end - start))),
-    daysLeft: Math.ceil(left / DAY_MS),
+    cents: Math.min(p.avail, Math.round((p.paid * left) / (end - start))),
+    daysLeft: Math.round(left / DAY_MS),
     totalDays: Math.round((end - start) / DAY_MS),
     periodStart: new Date(start),
     periodEnd: new Date(end),
   };
 }
 
-/**
- * Pure: what each refund kind would pay for a contract's payments (§3.2),
- * amounts net of what was already refunded.
- * @param {Array<object>} payments ContractPayment rows (lean)
- * @param {{now?: Date, noticeAt?: Date|null}} [opts] noticeAt = the client's
- *   portal cancel request: payments after it are listed in afterNotice
- * @returns {{none: {cents: number}, last_payment: object, unused_days: object, all_payments: object, afterNotice: object}}
- */
-function refundOptions(payments, { now = new Date(), noticeAt = null } = {}) {
-  const rows = paidRows(payments);
-  const latest = rows[0] || null;
-  const unused = latest ? unusedPart(latest, now) : unusedPart({ row: {}, paid: 0, net: 0 }, now);
+// Charges raised after the client's notice are refunded whatever the kind
+// (§3.5: nothing is charged after the notice). An invoice already due at the
+// notice and paid later (an overdue one) is a debt for service before it:
+// listed (late), never refunded automatically.
+function afterNoticeSplit(rows, noticeAt) {
   const notice = timeOf(noticeAt);
-  const after = notice ? rows.filter((p) => p.at > notice) : [];
+  if (!notice) return { after: [], late: [] };
   return {
-    none: { cents: 0 },
-    last_payment: latest
-      ? { cents: latest.net, invoiceId: latest.invoiceId, number: latest.row.number || '', paidAt: toDate(latest.row.paidAt) }
-      : { cents: 0, invoiceId: '', number: '', paidAt: null },
-    unused_days: { cents: unused.cents, invoiceId: latest ? latest.invoiceId : '', daysLeft: unused.daysLeft, totalDays: unused.totalDays, periodStart: unused.periodStart, periodEnd: unused.periodEnd },
-    all_payments: { cents: rows.reduce((n, p) => n + p.net, 0), count: rows.length },
-    afterNotice: { cents: after.reduce((n, p) => n + p.net, 0), invoiceIds: after.map((p) => p.invoiceId) },
+    after: rows.filter((p) => p.raised > notice),
+    late: rows.filter((p) => p.raised <= notice && p.at > notice),
+  };
+}
+
+const invoiceView = (p) => ({
+  invoiceId: p.invoiceId,
+  number: p.row.number || '',
+  cents: p.avail,
+  more: p.net,
+  paidAt: toDate(p.row.paidAt),
+  periodStart: toDate(p.row.periodStart),
+  periodEnd: toDate(p.row.periodEnd),
+});
+
+/**
+ * Pure: what each refund kind would pay for a contract's payments (§3.2).
+ * Monitoring payments only; one-off invoices are listed in otherPayments.
+ * Each kind gives the TOTAL this cancel refunds with it (cents) and what is
+ * still to refund now (more). They differ only when an earlier, interrupted
+ * run of the same cancel already refunded something (alreadyRefunded), which
+ * is never refunded twice; last_payment / unused_days then mean the invoice
+ * that run chose.
+ * @param {Array<object>} payments ContractPayment rows (lean)
+ * @param {{now?: Date, noticeAt?: Date|null, endAt?: Date|null}} [opts]
+ *   noticeAt = the client's notice: charges raised after it are listed in
+ *   afterNotice (always refunded in full) and left out of the kinds;
+ *   endAt = when the service ended (a cancel being finished), for the unused
+ *   days; default now
+ * @returns {{none: object, last_payment: object, unused_days: object, all_payments: object,
+ *   afterNotice: object, paidLate: object, otherPayments: object, alreadyRefunded: {cents: number, invoiceIds: string[]}}}
+ */
+function refundOptions(payments, { now = new Date(), noticeAt = null, endAt = null } = {}) {
+  const all = paidRows(payments);
+  const { after, late } = afterNoticeSplit(all, noticeAt);
+  const rows = all.filter((p) => !after.includes(p));
+  const target = rows.find((p) => p.byCancel > 0) || rows[0] || null;
+  const at = toDate(endAt) || now;
+  const unused = target ? unusedPart(target, at) : unusedPart({ row: {}, paid: 0, avail: 0 }, at);
+  const other = paidRows(payments, { monitoring: false });
+  const sum = (list, k) => list.reduce((n, p) => n + p[k], 0);
+  const refundedRows = [...all, ...other].filter((p) => p.byCancel > 0);
+  return {
+    none: { cents: 0, more: 0 },
+    last_payment: target
+      ? { cents: target.avail, more: target.net, invoiceId: target.invoiceId, number: target.row.number || '', paidAt: toDate(target.row.paidAt) }
+      : { cents: 0, more: 0, invoiceId: '', number: '', paidAt: null },
+    unused_days: {
+      cents: unused.cents,
+      more: target ? Math.max(0, unused.cents - target.byCancel) : 0,
+      invoiceId: target ? target.invoiceId : '',
+      daysLeft: unused.daysLeft,
+      totalDays: unused.totalDays,
+      periodStart: unused.periodStart,
+      periodEnd: unused.periodEnd,
+    },
+    all_payments: { cents: sum(rows, 'avail'), more: sum(rows, 'net'), count: rows.length },
+    afterNotice: { cents: sum(after, 'avail'), more: sum(after, 'net'), invoiceIds: after.map((p) => p.invoiceId), payments: after.map(invoiceView) },
+    paidLate: { cents: sum(late, 'avail'), invoiceIds: late.map((p) => p.invoiceId), payments: late.map(invoiceView) },
+    otherPayments: { cents: sum(other, 'avail'), more: sum(other, 'net'), count: other.length, payments: other.map(invoiceView) },
+    alreadyRefunded: { cents: sum(refundedRows, 'byCancel'), invoiceIds: refundedRows.map((p) => p.invoiceId) },
   };
 }
 
 /**
- * Pure: the refunds to issue, one per invoice: none → [], last_payment → the
- * latest paid invoice in full, unused_days → its unused part, all_payments →
- * every paid invoice. A payment taken after the client's notice (noticeAt) is
- * always refunded in full whatever the kind. keepCents (s. 83 compensation)
- * is kept from the newest refunds first.
+ * Pure: the refunds to issue now, one per invoice, net of what this cancel
+ * already refunded: none → [], last_payment → the latest monitoring invoice
+ * in full (or the one an earlier run of this cancel chose), unused_days →
+ * its unused part, all_payments → every monitoring invoice. A monitoring
+ * charge raised after the client's notice (noticeAt) is refunded in full
+ * whatever the kind, on every finish. One-off invoices only with
+ * includeOther. keepCents (s. 83 compensation) is kept from the newest
+ * refunds first.
  * @param {Array<object>} payments ContractPayment rows
  * @param {string} kind none | last_payment | unused_days | all_payments
- * @param {{now?: Date, keepCents?: number, noticeAt?: Date|null}} [opts]
- * @returns {Array<{invoiceId: string, cents: number, afterNotice?: boolean}>}
+ * @param {{now?: Date, keepCents?: number, noticeAt?: Date|null, endAt?: Date|null, includeOther?: boolean}} [opts]
+ * @returns {Array<{invoiceId: string, cents: number, afterNotice?: boolean, other?: boolean}>}
  */
-function planRefunds(payments, kind, { now = new Date(), keepCents = 0, noticeAt = null } = {}) {
-  const rows = paidRows(payments);
-  const notice = timeOf(noticeAt);
-  const forced = notice ? rows.filter((p) => p.at > notice) : [];
-  const rest = rows.filter((p) => !forced.includes(p));
-  const plan = forced.map((p) => ({ invoiceId: p.invoiceId, cents: p.net, afterNotice: true }));
+function planRefunds(payments, kind, { now = new Date(), keepCents = 0, noticeAt = null, endAt = null, includeOther = false } = {}) {
+  const all = paidRows(payments);
+  const { after } = afterNoticeSplit(all, noticeAt);
+  const rest = all.filter((p) => !after.includes(p));
+  const plan = after.map((p) => ({ invoiceId: p.invoiceId, cents: p.net, afterNotice: true }));
+  const target = rest.find((p) => p.byCancel > 0) || rest[0];
   if (kind === 'all_payments') plan.push(...rest.map((p) => ({ invoiceId: p.invoiceId, cents: p.net })));
-  else if (kind === 'last_payment' && rest[0]) plan.push({ invoiceId: rest[0].invoiceId, cents: rest[0].net });
-  else if (kind === 'unused_days' && rest[0]) plan.push({ invoiceId: rest[0].invoiceId, cents: unusedPart(rest[0], now).cents });
+  else if (kind === 'last_payment' && target) plan.push({ invoiceId: target.invoiceId, cents: target.net });
+  else if (kind === 'unused_days' && target) {
+    plan.push({ invoiceId: target.invoiceId, cents: Math.max(0, unusedPart(target, toDate(endAt) || now).cents - target.byCancel) });
+  }
+  if (includeOther) plan.push(...paidRows(payments, { monitoring: false }).map((p) => ({ invoiceId: p.invoiceId, cents: p.net, other: true })));
   let keep = Math.max(0, Math.round(Number(keepCents) || 0));
   for (const p of plan) {
     if (!keep) break;
@@ -760,6 +990,51 @@ function planRefunds(payments, kind, { now = new Date(), keepCents = 0, noticeAt
     keep -= k;
   }
   return plan.filter((p) => p.cents > 0);
+}
+
+// When an unpaid invoice's service period starts: its subscription line's
+// period (a row's periodStart), else when it was raised.
+const serviceStartOf = (p) => timeOf(p.periodStart) || raisedAt(p);
+
+/**
+ * Pure: the monitoring invoices still unpaid (open or uncollectible). An
+ * invoice whose service period started before the notice is ARREARS (owed
+ * for service given): never voided without staff saying so. One for a period
+ * starting at or after the notice is for service the client asked not to get.
+ * @param {Array<object>} payments ContractPayment rows
+ * @param {{noticeAt?: Date|null, now?: Date}} [opts]
+ * @returns {{cents: number, count: number, arrearsCents: number, nextAttemptAt: Date|null,
+ *   invoices: Array<{invoiceId: string, number: string, cents: number, periodStart: Date|null, periodEnd: Date|null, nextAttemptAt: Date|null, arrears: boolean}>}}
+ */
+function openInvoicesOf(payments, { noticeAt = null, now = new Date() } = {}) {
+  const notice = timeOf(noticeAt) || now.getTime();
+  const invoices = (Array.isArray(payments) ? payments : [])
+    .filter((p) => p && p.stripeInvoiceId && ['open', 'uncollectible'].includes(p.status) && isMonitoringRow(p))
+    .map((p) => ({
+      invoiceId: p.stripeInvoiceId,
+      number: p.number || '',
+      cents: Math.max(0, Number(p.amountRemainingCents) || Number(p.amountDueCents) || 0),
+      periodStart: toDate(p.periodStart),
+      periodEnd: toDate(p.periodEnd),
+      nextAttemptAt: p.status === 'open' ? toDate(p.nextPaymentAttempt) : null,
+      arrears: serviceStartOf(p) < notice,
+    }))
+    .filter((x) => x.cents > 0)
+    .sort((a, b) => timeOf(a.periodStart) - timeOf(b.periodStart));
+  const next = invoices.map((x) => timeOf(x.nextAttemptAt)).filter((t) => t > now.getTime()).sort((a, b) => a - b)[0];
+  return {
+    cents: invoices.reduce((n, x) => n + x.cents, 0),
+    count: invoices.length,
+    arrearsCents: invoices.filter((x) => x.arrears).reduce((n, x) => n + x.cents, 0),
+    nextAttemptAt: next ? new Date(next) : null,
+    invoices,
+  };
+}
+
+/** Pure: the end of the last paid monitoring period (what the client paid up to), or null. */
+function paidThroughOf(payments) {
+  const ends = paidRows(payments).map((p) => timeOf(p.row.periodEnd)).filter(Boolean);
+  return ends.length ? new Date(Math.max(...ends)) : null;
 }
 
 // Stripe refund status → ours: requires_action is still in flight.
@@ -781,16 +1056,75 @@ function summarizeRefunds(results = []) {
   };
 }
 
-// Refund planned amounts, one invoice at a time. Basil invoices carry no
-// payment_intent / charge: the invoice's payments say what to refund (by
-// payment_intent, or by charge when the payment type is 'charge'). The
-// idempotency key is per contract + invoice, so a retry never refunds twice.
-// Never throws: a failure is a result row (status 'failed', error).
-async function issueRefunds(s, c, plan, { kind }) {
+const isIdempotencyError = (err) =>
+  Boolean(err) && (err.type === 'StripeIdempotencyError' || err.rawType === 'idempotency_error' || err.type === 'idempotency_error' || err.code === 'idempotency_key_in_use');
+
+// Refunds this cancel made on one payment, from Stripe (the metadata
+// issueRefunds writes): the safety net when the database write after a
+// refund was lost. Best effort: [] when Stripe cannot list them.
+async function cancelRefundsAt(s, target, contractId, invoiceId) {
+  try {
+    const list = await s.refunds.list({ ...target, limit: 100 });
+    return ((list && list.data) || []).filter(
+      (r) => r && r.metadata && r.metadata.contractId === String(contractId) && r.metadata.invoiceId === invoiceId && !['failed', 'canceled'].includes(r.status)
+    );
+  } catch (err) {
+    return [];
+  }
+}
+
+// Record a refund on its invoice row (ContractPayment.cancelRefunds) the
+// moment Stripe accepts it, so an interrupted cancel finished later nets it
+// out instead of refunding again.
+async function noteCancelRefund(c, invoiceId, r, kind) {
+  if (!r.refundId) return;
+  try {
+    await ContractPayment.updateOne(
+      { contract: c._id, stripeInvoiceId: invoiceId, 'cancelRefunds.refundId': { $ne: r.refundId } },
+      { $push: { cancelRefunds: { refundId: r.refundId, cents: Number(r.cents) || 0, status: r.status, kind: kind || '', at: new Date() } } }
+    );
+  } catch (err) {
+    console.warn('[contracts] could not record a cancel refund', invoiceId, r.refundId, err.message);
+  }
+}
+
+/**
+ * Refund planned amounts, one invoice at a time. Basil invoices carry no
+ * payment_intent / charge: the invoice's payments say what to refund (by
+ * payment_intent, or by charge when the payment type is 'charge').
+ *
+ * Never refunds twice: the plan is net of this cancel's recorded refunds
+ * (ContractPayment.cancelRefunds, written as each refund is made); before a
+ * refund Stripe is asked for one this cancel already made on that payment
+ * (metadata contractId + invoiceId) in case that record was lost; and the
+ * idempotency key (contract + invoice, plus a count for a later top-up)
+ * covers a retry inside Stripe's 24 hours. An idempotency error means such a
+ * refund exists: it is looked up and reported as made, never as a failure.
+ * Never throws: a failure is a result row (status 'failed', error).
+ * @param {object} s Stripe client
+ * @param {object} c contract
+ * @param {Array<{invoiceId: string, cents: number}>} plan
+ * @param {{kind: string, payments?: Array<object>}} opts payments = the rows the plan came from
+ * @returns {Promise<Array<{invoiceId: string, refundId: string, cents: number, status: string, error: string}>>}
+ */
+async function issueRefunds(s, c, plan, { kind, payments = [] }) {
   const results = [];
   for (const item of plan) {
     let remaining = item.cents;
     let n = 0;
+    const row = (payments || []).find((p) => p && p.stripeInvoiceId === item.invoiceId) || {};
+    const recorded = new Set(((row && row.cancelRefunds) || []).map((r) => r && r.refundId).filter(Boolean));
+    const topUp = recorded.size;
+    const adopt = async (refunds) => {
+      for (const r of refunds) {
+        if (recorded.has(r.id)) continue;
+        recorded.add(r.id);
+        const res = { invoiceId: item.invoiceId, refundId: r.id, cents: Number(r.amount) || 0, status: mapRefundStatus(r.status), error: '' };
+        remaining -= res.cents;
+        results.push(res);
+        await noteCancelRefund(c, item.invoiceId, res, kind);
+      }
+    };
     try {
       const list = await s.invoicePayments.list({ invoice: item.invoiceId, limit: 10 });
       for (const ip of (list && list.data) || []) {
@@ -799,28 +1133,40 @@ async function issueRefunds(s, c, plan, { kind }) {
         if (ip.status !== 'paid') continue;
         const target = pay.type === 'charge' ? { charge: idOf(pay.charge) } : { payment_intent: idOf(pay.payment_intent) };
         if (!target.charge && !target.payment_intent) continue;
+        // A refund this cancel made whose record was lost: counted, not repeated.
+        await adopt(await cancelRefundsAt(s, target, c._id, item.invoiceId));
+        if (remaining <= 0) break;
         const amount = Math.min(remaining, Number(ip.amount_paid) > 0 ? Number(ip.amount_paid) : remaining);
-        const idempotencyKey = `cancel-refund-${c._id}-${item.invoiceId}${n ? `-${n}` : ''}`;
+        const idempotencyKey = `cancel-refund-${c._id}-${item.invoiceId}${n ? `-${n}` : ''}${topUp ? `-r${topUp}` : ''}`;
         n += 1;
         try {
           const refund = await s.refunds.create(
             { ...target, amount, reason: 'requested_by_customer', metadata: { contractId: String(c._id), invoiceId: item.invoiceId, kind } },
             { idempotencyKey }
           );
+          recorded.add(refund.id);
           remaining -= amount;
-          results.push({
+          const res = {
             invoiceId: item.invoiceId,
             refundId: refund.id,
             cents: Number(refund.amount) || amount,
             status: mapRefundStatus(refund.status),
             error: refund.failure_reason ? String(refund.failure_reason).replace(/_/g, ' ') : '',
-          });
+          };
+          results.push(res);
+          await noteCancelRefund(c, item.invoiceId, res, kind);
         } catch (err) {
           // Someone refunded it already (dashboard, a dispute): the money is back.
           if (err && err.code === 'charge_already_refunded') {
             remaining -= amount;
             results.push({ invoiceId: item.invoiceId, refundId: '', cents: 0, status: 'succeeded', error: '' });
             continue;
+          }
+          // The same key with other parameters: this cancel's refund exists.
+          if (isIdempotencyError(err)) {
+            const before = remaining;
+            await adopt(await cancelRefundsAt(s, target, c._id, item.invoiceId));
+            if (remaining < before) continue;
           }
           throw err;
         }
@@ -835,23 +1181,96 @@ async function issueRefunds(s, c, plan, { kind }) {
   return results;
 }
 
-// Void the subscription's open invoices after a cancel now: nothing more is
-// collected for a service that ended. Returns the voided invoice ids; a
-// failure is logged and skipped (an invoice paid meanwhile can't be voided).
-async function voidOpenInvoices(s, subId) {
-  const voided = [];
-  if (!subId) return voided;
+// The service start of an open invoice at Stripe: its subscription line's
+// period start, else when it was created.
+function invoiceServiceStart(inv) {
+  const line = subscriptionLine(inv);
+  return fromUnix((line && line.period && line.period.start) || inv.period_start || inv.created);
+}
+
+/**
+ * Void the subscription's open invoices for service the client asked not to
+ * get: periods starting at or after `after` (the notice, or when the service
+ * ends). ARREARS (a period that started before it: service already given)
+ * stay open unless staff chose to void them too (includeArrears), so they
+ * are never written off silently. A failure is logged and skipped (an
+ * invoice paid meanwhile cannot be voided).
+ * @param {object} s Stripe client
+ * @param {string} subId
+ * @param {{after?: Date|null, includeArrears?: boolean}} [opts] no `after` = every open invoice is arrears
+ * @returns {Promise<{voided: Array<object>, kept: Array<object>}>} {id, number, cents, periodStart}
+ */
+async function voidOpenInvoices(s, subId, { after = null, includeArrears = false } = {}) {
+  const out = { voided: [], kept: [] };
+  if (!subId) return out;
+  const cut = timeOf(after);
   const list = await s.invoices.list({ subscription: subId, status: 'open', limit: 100 });
   for (const inv of (list && list.data) || []) {
     if (inv.status !== 'open') continue;
+    const start = invoiceServiceStart(inv);
+    const view = { id: inv.id, number: inv.number || '', cents: Number(inv.amount_remaining) || Number(inv.amount_due) || 0, periodStart: start };
+    const arrears = !cut || !start || start.getTime() < cut;
+    if (arrears && !includeArrears) {
+      out.kept.push(view);
+      continue;
+    }
     try {
       await s.invoices.voidInvoice(inv.id);
-      voided.push(inv.id);
+      out.voided.push(view);
     } catch (err) {
       console.warn('[contracts] could not void open invoice', inv.id, safeStripeMessage(err));
+      out.kept.push(view);
     }
   }
-  return voided;
+  // The rows follow at once (the invoice.voided webhook may lag), so the
+  // cancel email and the dialog do not count them as still owed.
+  if (out.voided.length) {
+    await ContractPayment.updateMany(
+      { stripeInvoiceId: { $in: out.voided.map((v) => v.id) } },
+      { $set: { status: 'void', amountRemainingCents: 0, missed: false } }
+    ).catch((err) => console.warn('[contracts] could not mark voided invoices', err.message));
+  }
+  return out;
+}
+
+// History for invoices a cancel voided (and the arrears it left open), and
+// one admin alert so staff see both: arrears are never written off silently.
+async function recordVoids(c, { voided = [], kept = [] }, { user = '', actor = 'user', why = '' } = {}) {
+  const list = (xs) => xs.map((v) => `${v.number || v.id} (${fmtCad(v.cents)})`).join(', ');
+  if (voided.length) {
+    await logContractEvent({
+      contract: c,
+      type: 'admin_action',
+      actor,
+      actorName: user,
+      message: `${voided.length} open invoice${voided.length === 1 ? '' : 's'} voided after the cancellation: ${list(voided)}${why ? ` (${why})` : ''}`,
+      meta: { kind: 'invoices_voided', invoiceIds: voided.map((v) => v.id), cents: voided.reduce((n, v) => n + v.cents, 0) },
+    });
+  }
+  if (kept.length) {
+    await logContractEvent({
+      contract: c,
+      type: 'admin_action',
+      actor,
+      actorName: user,
+      message: `${kept.length} unpaid invoice${kept.length === 1 ? '' : 's'} for service before the cancellation left open: ${list(kept)}`,
+      meta: { kind: 'arrears_kept', invoiceIds: kept.map((v) => v.id), cents: kept.reduce((n, v) => n + v.cents, 0) },
+    });
+  }
+  if (!voided.length && !kept.length) return;
+  try {
+    await emails().sendAdminAlert({
+      contract: c,
+      alertKind: 'cancel_invoices',
+      title: `${c.number}: unpaid invoices at the cancellation`,
+      lines: [
+        voided.length ? `Voided (service after the cancellation): ${list(voided)}.` : '',
+        kept.length ? `Still due (service before the cancellation): ${list(kept)}. Collect them, or void them in the Cancel dialog when you finish the cancellation.` : '',
+      ].filter(Boolean),
+    });
+  } catch (err) {
+    console.warn('[contracts] invoice alert email failed', String(c._id), err.message);
+  }
 }
 
 const REFUND_KIND_LABEL = Object.freeze({
@@ -862,10 +1281,13 @@ const REFUND_KIND_LABEL = Object.freeze({
 });
 
 // History + one admin alert for the refunds of a cancel (§3.1: amount, kind,
-// staff name). Failures get their own event and an alert that says so.
+// staff name). Failures get their own event and an alert that says so. A
+// refund an earlier, interrupted run already logged is not logged or alerted
+// again; one it made but never logged (it stopped first) is.
 async function recordRefunds(c, results, { kind, user = '', actor = 'user' }) {
   if (!results.length) return;
   const kindLabel = REFUND_KIND_LABEL[kind] || kind;
+  const fresh = [];
   for (const r of results) {
     if (r.status === 'failed') {
       await logContractEvent({
@@ -876,7 +1298,8 @@ async function recordRefunds(c, results, { kind, user = '', actor = 'user' }) {
         message: `Refund of ${fmtCad(r.cents)} (${kindLabel}) failed${r.error ? `: ${r.error}` : ''}`,
         meta: { invoiceId: r.invoiceId, refundId: r.refundId || '', cents: r.cents, kind },
       });
-    } else if (r.refundId) {
+      fresh.push(r);
+    } else if (r.refundId && !(await ContractEvent.exists({ contract: c._id, type: 'refund_issued', 'meta.refundId': r.refundId }))) {
       await logContractEvent({
         contract: c,
         type: 'refund_issued',
@@ -885,9 +1308,14 @@ async function recordRefunds(c, results, { kind, user = '', actor = 'user' }) {
         message: `${fmtCad(r.cents)} refunded (${kindLabel})${r.status === 'pending' ? ', pending at the bank' : ''}`,
         meta: { invoiceId: r.invoiceId, refundId: r.refundId, cents: r.cents, kind, status: r.status },
       });
+      fresh.push(r);
+    } else if (!r.refundId) {
+      // Refunded elsewhere already (charge_already_refunded): staff are told.
+      fresh.push(r);
     }
   }
-  const sum = summarizeRefunds(results);
+  if (!fresh.length) return;
+  const sum = summarizeRefunds(fresh);
   const failed = sum.status === 'failed';
   try {
     await emails().sendAdminAlert({
@@ -895,7 +1323,7 @@ async function recordRefunds(c, results, { kind, user = '', actor = 'user' }) {
       alertKind: failed ? 'refund_failed' : 'refund_issued',
       title: failed ? `${c.number}: a cancellation refund failed` : `${c.number}: ${fmtCad(sum.cents)} refunded (${kindLabel})`,
       lines: [
-        ...results.map((r) => `${fmtCad(r.cents)} on invoice ${r.invoiceId}: ${r.status}${r.error ? ` (${r.error})` : ''}`),
+        ...fresh.map((r) => `${fmtCad(r.cents)} on invoice ${r.invoiceId}: ${r.status}${r.error ? ` (${r.error})` : ''}`),
         `Refund: ${kindLabel}${user ? `, by ${user}` : ''}.`,
         failed ? 'The contract stays cancelled. Refund the rest from the Stripe dashboard and note it on the contract.' : '',
       ].filter(Boolean),
@@ -909,11 +1337,16 @@ async function recordRefunds(c, results, { kind, user = '', actor = 'user' }) {
  * Pure: the `data.cancel` every 'canceled' email gets (§3.4), built from the
  * contract's cancel record and billing mirror, whichever path sends it.
  * @param {object} c contract (lean)
- * @param {{variant?: ''|'restart', now?: Date}} [opts] 'restart' = a new
- *   agreement is on its way to sign
- * @returns {{when: string, scheduled: boolean, effectiveAt: Date|null, refundKind: string, refundCents: number, refundStatus: string, cardBrand: string, cardLast4: string, initiatedBy: string, variant: string}}
+ * @param {{variant?: ''|'restart', now?: Date, openCents?: number, paid?: boolean|null}} [opts]
+ *   'restart' = a new agreement is on its way to sign; openCents = monitoring
+ *   invoices still unpaid after the cancellation (arrears are never written
+ *   off silently, so the client is told they are still due); paid = a
+ *   monitoring payment was ever made (null: from the billing mirror)
+ * @returns {{when: string, scheduled: boolean, effectiveAt: Date|null, refundKind: string, refundCents: number,
+ *   refundStatus: string, cardBrand: string, cardLast4: string, initiatedBy: string, variant: string,
+ *   openCents: number, paid: boolean, monitored: boolean}}
  */
-function cancelEmailData(c, { variant = '', now = new Date() } = {}) {
+function cancelEmailData(c, { variant = '', now = new Date(), openCents = 0, paid = null } = {}) {
   const k = (c && c.cancel) || {};
   const b = (c && c.billing) || {};
   const ended = ['canceled', 'incomplete_expired'].includes(b.status);
@@ -922,6 +1355,7 @@ function cancelEmailData(c, { variant = '', now = new Date() } = {}) {
     when === 'period_end'
       ? toDate(b.currentPeriodEnd) || toDate(b.endedAt) || null
       : toDate(b.endedAt) || toDate(b.canceledAt) || toDate(k.at) || now;
+  const everPaid = paid == null ? Number(b.paidCount) > 0 || Boolean(b.firstPaidAt) || Number(k.refundCents) > 0 : Boolean(paid);
   return {
     when,
     scheduled: when === 'period_end' && !ended && Boolean(effectiveAt) && effectiveAt.getTime() > now.getTime(),
@@ -933,45 +1367,82 @@ function cancelEmailData(c, { variant = '', now = new Date() } = {}) {
     cardLast4: b.pmLast4 || '',
     initiatedBy: k.initiatedBy || '',
     variant: variant === 'restart' ? 'restart' : '',
+    openCents: Math.max(0, Math.round(Number(openCents) || 0)),
+    paid: everPaid,
+    // Never monitored (cancelled before the start, nothing paid): no "your
+    // home will not be monitored" warning.
+    monitored: Boolean(c && c.monitoringStartedAt) || everPaid,
   };
 }
+
+// A monitoring payment was ever taken (refunded or not).
+const everPaidOf = (payments) =>
+  (Array.isArray(payments) ? payments : []).some((p) => p && p.status === 'paid' && Number(p.amountPaidCents) > 0 && isMonitoringRow(p));
+
+// One process sends a contract's cancel email at a time: the staff cancel,
+// the status change and the reconciler's retry can meet.
+const cancelEmailsInFlight = new Set();
 
 /**
  * Send THE cancel email (kind 'canceled', §3.4) and settle the record:
  * cancel.emailPending false, cancel.notified true once it went out (or can
  * never go: no address, turned off). The staff cancel calls it after the
- * refund attempt; the status change calls it when nobody holds the email.
+ * refund attempt; the status change calls it when nobody holds the email;
+ * the reconciler retries a failed one (retryPendingEmails); staff resend it
+ * with force.
  * @param {string} contractId
  * @param {{variant?: ''|'restart', actor?: string, actorName?: string, force?: boolean}} [opts]
- *   force re-sends even when already notified
+ *   force re-sends even when already notified (and skips the email toggles)
  * @returns {Promise<{ok: boolean, skipped?: string, error?: string}>}
  */
 async function sendCancelEmail(contractId, { variant = '', actor = 'user', actorName = '', force = false } = {}) {
   const c = await AlarmContract.findById(contractId).lean();
   if (!c) return { ok: false, error: 'not_found' };
   if (!force && c.cancel && c.cancel.notified) return { ok: false, skipped: 'already_sent' };
-  const cancel = cancelEmailData(c, { variant });
-  let r;
+  const key = String(c._id);
+  if (cancelEmailsInFlight.has(key)) return { ok: false, skipped: 'in_progress' };
+  cancelEmailsInFlight.add(key);
   try {
-    r = await emails().sendContractEmail({
-      contract: c,
-      kind: 'canceled',
-      // atPeriodEnd / endsAt: the fields older templates read.
-      data: { cancel, atPeriodEnd: cancel.scheduled, endsAt: cancel.effectiveAt },
-      actor,
-      actorName,
-    });
-  } catch (err) {
-    r = { ok: false, error: err.message };
+    // What is still due (arrears left open) and whether anything was ever
+    // paid, so the email says what actually happens.
+    let payments = null;
+    try {
+      payments = await ContractPayment.find({ contract: c._id }).lean();
+    } catch (err) {
+      console.warn('[contracts] cancel email: payments not read', key, err.message);
+    }
+    const open = payments ? openInvoicesOf(payments).cents : 0;
+    const cancel = cancelEmailData(c, { variant, openCents: open, paid: payments ? everPaidOf(payments) || null : null });
+    let r;
+    try {
+      r = await emails().sendContractEmail({
+        contract: c,
+        kind: 'canceled',
+        // atPeriodEnd / endsAt: the fields older templates read.
+        data: { cancel, atPeriodEnd: cancel.scheduled, endsAt: cancel.effectiveAt },
+        actor,
+        actorName,
+        force,
+      });
+    } catch (err) {
+      r = { ok: false, error: err.message };
+    }
+    r = r || { ok: false, error: 'send_failed' };
+    const final = r.ok || r.skipped === 'no_recipient' || r.skipped === 'disabled';
+    // A staff resend that fails does not undo the confirmation sent before.
+    const notified = Boolean(final) || Boolean(force && c.cancel && c.cancel.notified);
+    await AlarmContract.updateOne({ _id: c._id }, { $set: { 'cancel.emailPending': false, 'cancel.notified': notified } });
+    return r;
+  } finally {
+    cancelEmailsInFlight.delete(key);
   }
-  r = r || { ok: false, error: 'send_failed' };
-  const final = r.ok || r.skipped === 'no_recipient' || r.skipped === 'disabled';
-  await AlarmContract.updateOne({ _id: c._id }, { $set: { 'cancel.emailPending': false, 'cancel.notified': Boolean(final) } });
-  return r;
 }
 
 // The staff body (§3.1) → a clean choice. Legacy bodies: atPeriodEnd:false
 // = now, anything else without `when` = the end of the period.
+//   voidArrears           also void unpaid invoices for service before the
+//                         notice (otherwise they stay due, §3.1)
+//   includeOtherPayments  also refund one-off charges (a false-alarm fee)
 function cancelChoiceFrom(input = {}) {
   const bad = (message, field) => contractError('validation_failed', message, { field });
   const when = input.when === 'now' || input.when === 'period_end' ? input.when : input.atPeriodEnd === false ? 'now' : 'period_end';
@@ -997,48 +1468,237 @@ function cancelChoiceFrom(input = {}) {
     customerAgreedToLess: noteObj(input.customerAgreedToLess),
     statutoryOverride: noteObj(input.statutoryOverride),
     s83,
+    voidArrears: input.voidArrears === true,
+    includeOtherPayments: input.includeOtherPayments === true,
+  };
+}
+
+// A cancellation recorded on the contract that still stands: scheduled for
+// the end of the period, or done (and maybe being finished). A period-end
+// cancellation taken back (cancel_at_period_end off again) no longer does.
+function cancelInForce(c) {
+  const k = (c && c.cancel) || {};
+  const b = (c && c.billing) || {};
+  const revoked = k.when === 'period_end' && !b.cancelAtPeriodEnd && c.status !== 'canceled';
+  return Boolean(toDate(k.at) && k.when && !revoked);
+}
+
+/**
+ * The client's notice date for a cancellation (§3.3; CPA s. 92: notice
+ * counts when it is given). The statutory windows are judged then, and
+ * charges raised after it are refunded in full:
+ *  - an open portal request (or a staff-entered notice being processed): its requestedAt;
+ *  - a cancellation already recorded (scheduled, or ended and being
+ *    finished): the request it came from, else when it was recorded;
+ *  - otherwise a date staff entered for a phone or email notice (not in the
+ *    future), else now.
+ * A staff-entered date earlier than the recorded one wins (the client called
+ * before writing).
+ * @param {object} c contract
+ * @param {{noticeAt?: Date|null, now?: Date}} [opts]
+ * @returns {{at: Date, source: 'portal'|'staff'|'recorded'|'now'}}
+ */
+function noticeFor(c, { noticeAt = null, now = new Date() } = {}) {
+  const entered = toDate(noticeAt);
+  const staff = entered && entered.getTime() <= now.getTime() ? entered : null;
+  const pick = (at, source) => (staff && staff.getTime() < at.getTime() ? { at: staff, source: 'staff' } : { at, source });
+  const r = (c && c.cancelRequest) || {};
+  const open = pendingCancelRequest(c);
+  if (open && toDate(open.requestedAt)) return pick(toDate(open.requestedAt), open.by ? 'portal' : 'staff');
+  const k = (c && c.cancel) || {};
+  if (cancelInForce(c)) {
+    const fromRequest = toDate(r.requestedAt) && toDate(r.handledAt) && timeOf(r.handledAt) >= timeOf(k.at) ? toDate(r.requestedAt) : null;
+    if (fromRequest) return pick(fromRequest, r.by ? 'portal' : 'staff');
+    return pick(toDate(k.at), 'recorded');
+  }
+  return staff ? { at: staff, source: 'staff' } : { at: now, source: 'now' };
+}
+
+// When the service of a cancellation being finished ended.
+function endedAtOf(c, now) {
+  const b = (c && c.billing) || {};
+  const k = (c && c.cancel) || {};
+  return toDate(b.endedAt) || toDate(b.canceledAt) || toDate(k.at) || now;
+}
+
+// The statutory rule recorded for this cancellation when the notice came in
+// (the portal request, or the cancellation in force), '' when none.
+function recordedRuleOf(c) {
+  const k = (c && c.cancel) || {};
+  return (cancelInForce(c) || pendingCancelRequest(c)) && k.statutoryRule ? String(k.statutoryRule) : '';
+}
+
+// Refunds this contract's cancellation already made (ContractPayment.cancelRefunds).
+const recordedRefundsOf = (payments) =>
+  (Array.isArray(payments) ? payments : []).flatMap((p) =>
+    (Array.isArray(p && p.cancelRefunds) ? p.cancelRefunds : [])
+      .filter((r) => r && r.refundId)
+      .map((r) => ({ invoiceId: p.stripeInvoiceId, refundId: r.refundId, cents: Number(r.cents) || 0, status: r.status || 'pending', error: '' }))
+  );
+
+const union = (...lists) => [...new Set(lists.flat().filter(Boolean))];
+
+// A previous run's recorded override (a finish keeps it) with this run's.
+function mergeOverride(prev, next) {
+  const empty = { kind: '', note: '', by: '', at: null };
+  if (!prev || !prev.kind) return next || empty;
+  if (!next) return prev;
+  return {
+    kind: union(String(prev.kind).split('+'), String(next.kind).split('+')).join('+'),
+    note: union([prev.note], [next.note]).join(' | ').slice(0, 1000),
+    by: next.by,
+    at: next.at,
+  };
+}
+
+/**
+ * Pure: what the client's own cancellation (§3.5) will do, worded the same
+ * on the portal page and in the cancel_requested email: which end dates they
+ * may choose, and per date the refund rule (a code templates.refundRuleText
+ * words) and amount. In order:
+ *  - nothing ever paid → 'nothing_paid';
+ *  - an ENFORCED statutory window open at the notice → only 'today', with a
+ *    refund of every payment ('statutory', the law: within 15 days);
+ *  - a window the app does not enforce (a legacy agreement) or a late start
+ *    nobody has confirmed → 'review' (staff decide; the page promises
+ *    neither a refund nor none);
+ *  - monitoring invoices unpaid for service before the notice (past due) →
+ *    only 'today': "the end of the paid period" would be a period nobody
+ *    paid for. What is overdue stays due (openCents): a client's click never
+ *    writes arrears off;
+ *  - otherwise the agreement's policy: today → 'unused_days' (the unused
+ *    part) or 'end_of_month' (the rest of the month is not refunded), 'none'
+ *    when nothing is left; period_end → 'period_end' (nothing left unused).
+ * @param {object} c contract
+ * @param {Array<object>} payments its ContractPayment rows
+ * @param {{now?: Date, noticeAt?: Date|null, copyTrackedSince?: Date|null}} [opts]
+ * @returns {{policy: string, options: string[], terms: Record<string, {refundRule: string, refundCents: number}>,
+ *   paid: boolean, monitored: boolean, openCents: number, paidThrough: Date|null, periodEndAt: Date|null,
+ *   statutory: {open: boolean, enforced: boolean, rule: string, label: string, endsAt: Date|null}}}
+ */
+function customerCancelTerms(c, payments, { now = new Date(), noticeAt = null, copyTrackedSince = null } = {}) {
+  const notice = toDate(noticeAt) || now;
+  const b = (c && c.billing) || {};
+  const policy = statutory.effectivePolicy(c);
+  const live = Boolean(b.subscriptionId) && LIVE_BILLING_STATUSES.includes(b.status) && b.status !== 'incomplete';
+  const options = refundOptions(payments, { now, noticeAt: notice });
+  const open = openInvoicesOf(payments, { noticeAt: notice, now });
+  const paid = everPaidOf(payments);
+  const st = statutory.statusAtNotice(c, { now, noticeAt: notice, copyTrackedSince });
+  const enforcedOpen = paid && st.open && st.enforced;
+  const review = paid && !enforcedOpen && (st.open || (st.unconfirmed || []).includes('late_start'));
+  const paidThrough = paidThroughOf(payments);
+  // Overdue = unpaid invoices for service before the notice (arrears): they
+  // stay due. One for a later period is voided when the service ends.
+  const overdue = open.arrearsCents;
+  const effectives = !live || enforcedOpen || overdue > 0 ? ['today'] : ['period_end', 'today'];
+  const termFor = (eff) => {
+    if (!paid) return { refundRule: 'nothing_paid', refundCents: 0 };
+    if (enforcedOpen) return { refundRule: 'statutory', refundCents: options.all_payments.cents + options.afterNotice.cents };
+    if (review) return { refundRule: 'review', refundCents: 0 };
+    if (eff === 'period_end') return { refundRule: 'period_end', refundCents: 0 };
+    if (policy === 'unused_days') {
+      const cents = options.unused_days.cents;
+      return cents > 0 ? { refundRule: 'unused_days', refundCents: cents } : { refundRule: 'none', refundCents: 0 };
+    }
+    return paidThrough && paidThrough.getTime() > now.getTime() ? { refundRule: 'end_of_month', refundCents: 0 } : { refundRule: 'none', refundCents: 0 };
+  };
+  return {
+    policy,
+    options: effectives,
+    // Both, offered or not: an open request keeps the date it chose.
+    terms: { today: termFor('today'), period_end: termFor('period_end') },
+    paid,
+    monitored: Boolean(c && c.monitoringStartedAt) || paid,
+    openCents: overdue,
+    paidThrough,
+    periodEndAt: live ? toDate(b.currentPeriodEnd) : null,
+    statutory: { open: st.open, enforced: st.enforced, rule: st.rule, label: st.label, endsAt: st.endsAt },
   };
 }
 
 /**
  * The Cancel dialog's numbers (GET /:id/cancel-preview, §3.2): what each
- * refund would pay, the statutory window, the least the server accepts
- * without an override and the pre-selected choice, for the client's own
- * cancellation and for ours.
+ * refund would pay, the statutory windows at the client's notice, the least
+ * the server accepts without an override and the pre-selected choice, for
+ * the client's own cancellation and for ours. Also what the choice cannot
+ * change: charges raised after the notice (always refunded in full), unpaid
+ * invoices (arrears stay due unless voided), one-off charges and what an
+ * earlier, interrupted run of this cancellation already refunded.
  * @param {object|string} contractOrId
- * @param {{initiatedBy?: 'customer'|'company', now?: Date}} [opts]
- * @returns {Promise<object>} {status, canCancelNow, canSchedule, policy, initiatedBy, lastPayment, unusedDays,
- *   allPayments, afterNotice, statutory, s83, minimum, recommended, byInitiator, cancelRequest, billing}
+ * @param {{initiatedBy?: 'customer'|'company', now?: Date, noticeAt?: Date|null}} [opts]
+ *   noticeAt = a phone or email notice staff entered (default: the portal
+ *   request, the recorded cancellation, else today)
+ * @returns {Promise<object>} {status, canCancelNow, canSchedule, finishing, policy, initiatedBy, notice,
+ *   lastPayment, unusedDays, allPayments, afterNotice, paidLate, otherPayments, alreadyRefunded,
+ *   openInvoices, paidThrough, statutory, s83, minimum, recommended, byInitiator, cancelRequest, billing, warnings}
  */
-async function cancelPreview(contractOrId, { initiatedBy = 'customer', now = new Date() } = {}) {
+async function cancelPreview(contractOrId, { initiatedBy = 'customer', now = new Date(), noticeAt = null } = {}) {
   const c = await loadContract(contractOrId);
   const who = initiatedBy === 'company' ? 'company' : 'customer';
   const b = c.billing || {};
   const payments = b.subscriptionId || b.customerId ? await ContractPayment.find({ contract: c._id }).lean() : [];
   const request = pendingCancelRequest(c);
-  const noticeAt = request ? toDate(request.requestedAt) : null;
-  const options = refundOptions(payments, { now, noticeAt });
-  const st = statutory.statutoryStatus(c, { now });
+  const finishing = c.status === 'canceled';
+  const notice = noticeFor(c, { noticeAt, now });
+  const endAt = finishing ? endedAtOf(c, now) : now;
+  const options = refundOptions(payments, { now, noticeAt: notice.at, endAt });
+  const since = await copyTrackedSince();
+  const st = statutory.statusAtNotice(c, { now, noticeAt: notice.at, copyTrackedSince: since });
+  const open = openInvoicesOf(payments, { noticeAt: notice.at, now });
   const paidCents = options.all_payments.cents;
-  const forWho = (w) => ({
-    minimum: statutory.minimumFor(c, { initiatedBy: w, now, paidCents }),
-    recommended: statutory.recommendedChoice(c, { initiatedBy: w, now }),
-  });
+  const recordedRule = recordedRuleOf(c);
+  const prev = c.cancel || {};
+  const forWho = (w) => {
+    const recommended = statutory.recommendedChoice(c, {
+      initiatedBy: w,
+      now,
+      noticeAt: notice.at,
+      paidCents,
+      openCents: open.cents,
+      afterNoticeCents: options.afterNotice.cents,
+      copyTrackedSince: since,
+    });
+    // Finishing: nothing runs on, and never less than what was refunded already.
+    if (finishing) recommended.when = 'now';
+    if (options.alreadyRefunded.cents > 0 && prev.refundKind && statutory.REFUND_RANK[recommended.refund] < statutory.REFUND_RANK[prev.refundKind]) {
+      recommended.refund = prev.refundKind;
+    }
+    return { minimum: statutory.minimumFor(c, { initiatedBy: w, now, noticeAt: notice.at, paidCents, copyTrackedSince: since }), recommended };
+  };
   const s83Open = st.open && statutory.isDirect(c) && st.rules.every((r) => r === 'direct_cooling_off');
   const live = Boolean(b.subscriptionId) && LIVE_BILLING_STATUSES.includes(b.status) && b.status !== 'incomplete';
   const byInitiator = { customer: forWho('customer'), company: forWho('company') };
+  const warnings = [];
+  if (st.open && !st.enforced && paidCents > 0) {
+    warnings.push(`${st.label}: the law may require a full refund. This agreement was sent before the new rules, so the app does not enforce it; check before going ahead.`);
+  }
+  if (!st.open && paidCents > 0) {
+    const late = statutory.unconfirmedLateStartWarning(c, st);
+    if (late) warnings.push(late);
+  }
+  if (recordedRule && !st.rules.includes(recordedRule) && statutory.RULE_LABELS[recordedRule]) {
+    warnings.push(`When the client gave notice, the app recorded this window as open: ${statutory.RULE_LABELS[recordedRule]}. Check the dates before refunding less than every payment.`);
+  }
   return {
     status: c.status,
     canCancelNow: canPerform('cancel', c),
-    canSchedule: live && c.status !== 'canceled',
+    canSchedule: live && !finishing,
+    finishing,
     policy: statutory.effectivePolicy(c),
     initiatedBy: who,
+    notice,
     lastPayment: options.last_payment,
     unusedDays: options.unused_days,
     allPayments: options.all_payments,
     afterNotice: options.afterNotice,
-    statutory: { open: st.open, rule: st.rule, rules: st.rules, label: st.label, endsAt: st.endsAt, enforced: st.enforced },
-    s83: s83Open ? { allowed: true, ...statutory.s83Limit(c, { now, noticeAt }) } : { allowed: false },
+    paidLate: options.paidLate,
+    otherPayments: options.otherPayments,
+    alreadyRefunded: { ...options.alreadyRefunded, kind: options.alreadyRefunded.cents > 0 ? prev.refundKind || '' : '' },
+    openInvoices: open,
+    paidThrough: paidThroughOf(payments),
+    statutory: { ...statutory.publicStatutory(st), recordedRule },
+    s83: s83Open ? { allowed: true, ...statutory.s83Limit(c, { now, noticeAt: notice.at }) } : { allowed: false },
     minimum: byInitiator[who].minimum,
     recommended: byInitiator[who].recommended,
     byInitiator,
@@ -1051,6 +1711,7 @@ async function cancelPreview(contractOrId, { initiatedBy = 'customer', now = new
       cardBrand: b.pmBrand || '',
       cardLast4: b.pmLast4 || '',
     },
+    warnings,
   };
 }
 
@@ -1058,27 +1719,37 @@ async function cancelPreview(contractOrId, { initiatedBy = 'customer', now = new
  * Staff cancel of a SIGNED contract (§3.1, the Cancel dialog). An unsigned
  * one (sent) is voided by the route instead.
  *  - no subscription (payment never set up): close it now, nothing to refund;
- *  - live subscription + period_end: cancel_at_period_end, refund 'none',
- *    confirmation email now (scheduled);
+ *  - live subscription + period_end: cancel_at_period_end, confirmation email now;
  *  - live subscription + now: subscriptions.cancel (no proration, no final
- *    invoice), the open invoices voided, then the refunds;
+ *    invoice), then the refunds;
  *  - already ended by the client's own "cancel today" (portal) or an earlier
  *    attempt that did not finish: staff finish it (refund + email).
- * Legal minimums first (statutory.checkCancelChoice; 409 statutory_refund_required
- * / refund_below_agreement). The cancel record is written BEFORE Stripe is
- * called (emailPending for now) so exactly one cancel email goes out: here,
- * after the refund attempt, unless opts.sendEmail is false (the caller sends
- * it with sendCancelEmail, e.g. with variant 'restart').
+ * The notice (noticeFor: the portal request, the recorded cancellation, or a
+ * date staff entered for a phone or email notice) decides which statutory
+ * windows apply; legal minimums first (statutory.checkCancelChoice; 409
+ * statutory_refund_required / refund_below_agreement).
+ * Money: charges raised after the notice are refunded in full on every path
+ * (period_end included); open invoices for service after the notice are
+ * voided; ARREARS (service before the notice) stay due unless staff void them
+ * (voidArrears), and either way it is logged and staff are alerted. Refunds
+ * are idempotent and resumable: each is recorded on its invoice row as it is
+ * made, so finishing an interrupted cancel refunds only what is still owed.
+ * The cancel record is written BEFORE Stripe is called (emailPending for now)
+ * so exactly one cancel email goes out: here, after the refund attempt,
+ * unless opts.sendEmail is false (the caller sends it with sendCancelEmail,
+ * e.g. with variant 'restart').
  * A failed refund leaves the contract cancelled with cancel.refundStatus
  * 'failed' and is reported in `refund`, not thrown.
  * @param {object|string} contractOrId
- * @param {object} input {when, refund, initiatedBy, reason, customerAgreedToLess, statutoryOverride, s83} (legacy: atPeriodEnd)
- * @param {{user?: string, now?: Date, sendEmail?: boolean}} [opts]
+ * @param {object} input {when, refund, initiatedBy, reason, customerAgreedToLess, statutoryOverride, s83,
+ *   voidArrears, includeOtherPayments} (legacy: atPeriodEnd)
+ * @param {{user?: string, now?: Date, sendEmail?: boolean, noticeAt?: Date|null}} [opts]
+ *   noticeAt = the date the client gave notice by phone or email (staff-entered)
  * @returns {Promise<{contract: object, refund: {ok: boolean, kind: string, cents: number, status: string, ids: string[], message: string},
- *   email: object|null, voidedInvoices: string[], warnings: string[]}>}
+ *   email: object|null, voidedInvoices: string[], arrearsKept: object[], warnings: string[]}>}
  * @throws validation_failed | invalid_state | statutory_refund_required | refund_below_agreement | not_configured
  */
-async function cancelContract(contractOrId, input = {}, { user = '', now = new Date(), sendEmail = true } = {}) {
+async function cancelContract(contractOrId, input = {}, { user = '', now = new Date(), sendEmail = true, noticeAt = null } = {}) {
   const c = await loadContract(contractOrId);
   assertCan('cancel', c);
   if (c.status === 'sent' || c.status === 'draft') throw contractError('invalid_state', 'This agreement is not signed yet: void it instead');
@@ -1096,48 +1767,87 @@ async function cancelContract(contractOrId, input = {}, { user = '', now = new D
   }
   const payments = subId || b.customerId ? await ContractPayment.find({ contract: c._id }).lean() : [];
   const request = pendingCancelRequest(c);
-  const noticeAt = request ? toDate(request.requestedAt) : null;
-  const options = refundOptions(payments, { now, noticeAt });
+  const notice = noticeFor(c, { noticeAt, now });
+  const prev = c.cancel || {};
+  const endAt = finishing ? endedAtOf(c, now) : now;
+  const options = refundOptions(payments, { now, noticeAt: notice.at, endAt });
+  const already = options.alreadyRefunded;
+  // An earlier run of this cancellation refunded something: never record a
+  // smaller refund than that (nothing is refunded twice either way).
+  if (already.cents > 0 && prev.refundKind && statutory.REFUND_RANK[choice.refund] < statutory.REFUND_RANK[prev.refundKind]) {
+    choice.refund = prev.refundKind;
+  }
   const amounts = {
     none: 0,
     last_payment: options.last_payment.cents,
     unused_days: options.unused_days.cents,
     all_payments: options.all_payments.cents,
   };
-  const check = statutory.checkCancelChoice(c, choice, { now, by: user, amounts, noticeAt });
-  const plan = choice.when === 'now' ? planRefunds(payments, choice.refund, { now, keepCents: check.keepCents, noticeAt }) : [];
+  const since = await copyTrackedSince();
+  const recordedRule = recordedRuleOf(c);
+  const check = statutory.checkCancelChoice(c, choice, { now, by: user, amounts, noticeAt: notice.at, copyTrackedSince: since, recordedRule });
+  // After-notice charges are in every plan (period_end too); the kind adds the rest.
+  const plan = planRefunds(payments, choice.when === 'now' ? choice.refund : 'none', {
+    now,
+    keepCents: check.keepCents,
+    noticeAt: notice.at,
+    endAt,
+    includeOther: choice.includeOtherPayments,
+  });
   const plannedCents = plan.reduce((n, p) => n + p.cents, 0);
+  const earlier = recordedRefundsOf(payments);
+  // Stripe must be there before anything is written (not_configured).
+  const s = subId || plan.length ? requireStripe() : null;
 
   // The record goes in before Stripe (§3.4). Compare-and-set on the previous
   // record's time: a second submit (another tab, another staff member) that
   // read the same state loses instead of cancelling and refunding twice.
   const prevAt = (c.cancel && c.cancel.at) || null;
   const before = c.cancel || null;
+  // A cancellation in force (being finished, or scheduled and now brought
+  // forward) keeps what it recorded: refunds, the override notes.
+  const carry = cancelInForce(c);
   const record = {
     when: choice.when,
     initiatedBy: choice.initiatedBy,
     refundKind: choice.refund,
-    refundCents: plannedCents,
-    refundIds: [],
-    refundStatus: '',
-    refundError: '',
+    refundCents: already.cents + plannedCents,
+    refundIds: union(carry ? prev.refundIds || [] : [], earlier.map((r) => r.refundId)),
+    refundStatus: carry ? prev.refundStatus || '' : '',
+    refundError: carry ? prev.refundError || '' : '',
     emailPending: choice.when === 'now',
     notified: false,
-    statutoryRule: check.statutoryRule,
-    override: check.override || { kind: '', note: '', by: '', at: null },
+    // The window open at the notice; the one recorded then is kept.
+    statutoryRule: check.statutoryRule || recordedRule || '',
+    override: mergeOverride(carry ? prev.override : null, check.override),
     at: now,
     by: user,
   };
+  // A phone or email notice staff entered is kept as the request it is (the
+  // notice date survives an interrupted run); handled below.
+  const staffNotice =
+    !request && notice.source === 'staff'
+      ? { requestedAt: notice.at, effectiveAt: choice.when === 'now' ? now : toDate(b.currentPeriodEnd), effective: choice.when === 'now' ? 'today' : 'period_end', by: '', handledAt: null, handledBy: '' }
+      : null;
   const claim = await AlarmContract.updateOne(
     { _id: c._id, 'cancel.at': prevAt },
-    { $set: { cancel: record, canceledBy: user, cancelReason: choice.reason } }
+    { $set: { cancel: record, canceledBy: user, cancelReason: choice.reason, ...(staffNotice ? { cancelRequest: staffNotice } : {}) } }
   );
   if (!claim.matchedCount) throw contractError('invalid_state', 'Someone else is cancelling this contract; reload and try again');
+  const emptyRequest = { requestedAt: null, effectiveAt: null, effective: '', by: '', handledAt: null, handledBy: '' };
   const restore = () =>
-    AlarmContract.updateOne({ _id: c._id }, { $set: { cancel: before || { ...record, when: '', refundKind: '', emailPending: false, at: null, by: '' } } }).catch(() => {});
+    AlarmContract.updateOne(
+      { _id: c._id },
+      {
+        $set: {
+          cancel: before || { ...record, when: '', refundKind: '', emailPending: false, at: null, by: '' },
+          ...(staffNotice ? { cancelRequest: c.cancelRequest || emptyRequest } : {}),
+        },
+      }
+    ).catch(() => {});
 
   const warnings = [...check.warnings];
-  let voided = [];
+  let voids = { voided: [], kept: [] };
   let results = [];
   const details = { cancellation_details: { comment: choice.reason } };
   if (!subId) {
@@ -1151,7 +1861,6 @@ async function cancelContract(contractOrId, input = {}, { user = '', now = new D
       }
     }
   } else {
-    const s = requireStripe();
     if (choice.when === 'period_end') {
       try {
         await s.subscriptions.update(subId, { cancel_at_period_end: true, ...details });
@@ -1167,11 +1876,13 @@ async function cancelContract(contractOrId, input = {}, { user = '', now = new D
         throw err;
       }
     }
-    if (choice.when === 'now') {
+    // Open invoices for service after the notice are voided; arrears only
+    // when staff said so. A period-end cancel with today's notice has none.
+    if (choice.when === 'now' || choice.voidArrears || notice.at.getTime() < now.getTime()) {
       try {
-        voided = await voidOpenInvoices(s, subId);
+        voids = await voidOpenInvoices(s, subId, { after: notice.at, includeArrears: choice.voidArrears });
       } catch (err) {
-        warnings.push(`Open invoices could not be voided: ${safeStripeMessage(err)}`);
+        warnings.push(`Open invoices could not be checked or voided: ${safeStripeMessage(err)}`);
       }
     }
     // Mirror the subscription now (the webhook may lag); the status change
@@ -1182,28 +1893,32 @@ async function cancelContract(contractOrId, input = {}, { user = '', now = new D
     } catch (err) {
       warnings.push(`Stripe sync failed (the webhook will catch up): ${safeStripeMessage(err)}`);
     }
-    if (plan.length) results = await issueRefunds(s, c, plan, { kind: choice.refund });
   }
-  if (voided.length) {
-    await logContractEvent({
-      contract: c,
-      type: 'admin_action',
-      actor: 'user',
-      actorName: user,
-      message: `${voided.length} open invoice${voided.length === 1 ? '' : 's'} voided after the cancellation`,
-      meta: { invoiceIds: voided },
-    });
+  if (plan.length) results = await issueRefunds(s, c, plan, { kind: choice.refund, payments });
+  // Arrears left open after the service ended are flagged to staff; for a
+  // period-end cancel the period runs on and they may still be paid.
+  const kept = choice.when === 'now' ? voids.kept : [];
+  if (voids.voided.length || kept.length) await recordVoids(c, { voided: voids.voided, kept }, { user, why: choice.voidArrears ? 'staff chose to void the arrears' : '' });
+  if (kept.length) {
+    warnings.push(`${fmtCad(kept.reduce((n, v) => n + v.cents, 0))} for service before the notice is still due (${kept.map((v) => v.number || v.id).join(', ')}).`);
   }
-  const sum = summarizeRefunds(results);
+
+  // Totals for this cancellation: this run's refunds and an earlier run's
+  // (a failed one this run replaced no longer counts).
+  const redone = new Set(results.map((r) => r.invoiceId));
+  const fromBefore = earlier.filter((e) => !results.some((r) => r.refundId && r.refundId === e.refundId) && !(e.status === 'failed' && redone.has(e.invoiceId)));
+  const all = [...fromBefore, ...results];
+  const sum = summarizeRefunds(all);
   const $set = {
-    'cancel.refundIds': sum.ids,
+    'cancel.refundIds': union(record.refundIds, sum.ids),
     'cancel.refundStatus': sum.status,
     'cancel.refundError': sum.error,
-    'cancel.refundCents': results.length ? sum.cents : plannedCents,
+    'cancel.refundCents': all.length ? sum.cents : plannedCents,
   };
-  if (request) Object.assign($set, { 'cancelRequest.handledAt': now, 'cancelRequest.handledBy': user });
+  if (request || staffNotice) Object.assign($set, { 'cancelRequest.handledAt': now, 'cancelRequest.handledBy': user });
   await AlarmContract.updateOne({ _id: c._id }, { $set });
-  await recordRefunds(c, results, { kind: choice.refund, user });
+  // This run's refunds, and an earlier run's it never got to log.
+  await recordRefunds(c, [...fromBefore.filter((e) => e.status !== 'failed'), ...results], { kind: choice.refund, user });
   if (choice.when === 'period_end') {
     const ends = await AlarmContract.findById(c._id).select('billing.currentPeriodEnd').lean();
     const at = toDate(ends && ends.billing && ends.billing.currentPeriodEnd);
@@ -1221,61 +1936,121 @@ async function cancelContract(contractOrId, input = {}, { user = '', now = new D
   const refund = {
     ok: sum.status !== 'failed',
     kind: choice.refund,
-    cents: results.length ? sum.cents : 0,
+    cents: all.length ? sum.cents : 0,
     status: sum.status,
     ids: sum.ids,
     // Stripe messages end with a full stop; do not print two.
     message: sum.status === 'failed' ? `The refund failed: ${(sum.error || 'see the contract history').replace(/[.\s]+$/, '')}. The contract is cancelled; refund the rest from Stripe.` : '',
   };
-  return { contract: await AlarmContract.findById(c._id).lean(), refund, email, voidedInvoices: voided, warnings };
+  return {
+    contract: await AlarmContract.findById(c._id).lean(),
+    refund,
+    email,
+    voidedInvoices: voids.voided.map((v) => v.id),
+    arrearsKept: kept,
+    warnings,
+  };
 }
 
 /**
  * The client's own "Cancel my service" from the portal (§3.5) [called by the
- * portal route]. Stores cancelRequest {requestedAt (the notice date),
- * effectiveAt, effective, by} and schedules Stripe at once so nothing is
- * charged after the notice:
+ * portal route]. Claims the request first (one per agreement: a double
+ * submit acts once), then schedules Stripe at once so nothing is charged
+ * after the notice:
  *  - 'period_end' with a live subscription → cancel_at_period_end;
- *  - 'today' (or no live subscription) → cancelled now; the refund is left to
- *    staff (the Cancel dialog, pre-filled), so the 'canceled' email is held
- *    (cancel.emailPending) until they finish.
- * Logs 'cancel_requested'. Sends NO email itself: the portal route emails
- * cancel_requested to the contract's portal users and alerts staff. Calling
- * it again while a request is open returns that request (alreadyRequested).
+ *  - 'today' (or no live subscription) → cancelled now; open invoices for
+ *    service after the notice are voided, arrears stay due (logged, staff
+ *    alerted); the refund is left to staff (the Cancel dialog, pre-filled),
+ *    so the 'canceled' email is held (cancel.emailPending) until they finish.
+ * The terms (customerCancelTerms) decide which dates are offered and what
+ * the confirmation promises; the statutory window open at the notice is
+ * recorded (cancel.statutoryRule) and kept. Logs 'cancel_requested'. Sends
+ * NO email itself: the portal route emails cancel_requested and alerts staff.
+ * Calling it again while a request is open returns that request
+ * (alreadyRequested).
  * @param {object|string} contract
  * @param {{effective?: 'today'|'period_end', requestedAt?: Date, by?: string}} [opts] by = the portal user's email
- * @returns {Promise<{contract: object, effective: string, effectiveAt: Date|null, refundRule: string, alreadyRequested: boolean}>}
- *   refundRule = the frozen policy ('end_of_month' | 'unused_days')
- * @throws invalid_state (not a signed, running agreement) | not_configured
+ * @returns {Promise<{contract: object, effective: string, effectiveAt: Date|null, refundRule: string, refundCents: number,
+ *   openCents: number, monitored: boolean, policy: string, alreadyRequested: boolean}>}
+ *   refundRule: statutory | review | nothing_paid | unused_days | end_of_month | period_end | none
+ * @throws invalid_state (not a signed, running agreement) | validation_failed (that end date is not offered) | not_configured
  */
 async function scheduleCustomerCancel(contract, { effective = 'period_end', requestedAt = null, by = '' } = {}) {
   const c = await loadContract(contract);
-  const refundRule = statutory.effectivePolicy(c);
-  const open = pendingCancelRequest(c);
-  if (open) {
-    return { contract: c, effective: open.effective || '', effectiveAt: toDate(open.effectiveAt), refundRule, alreadyRequested: true };
-  }
+  const b = c.billing || {};
+  const subId = b.subscriptionId || '';
+  const readPayments = async (x) => (subId || (x.billing && x.billing.customerId) ? ContractPayment.find({ contract: x._id }).lean() : []);
+  const since = await copyTrackedSince();
+  const answer = async (x, open) => {
+    const terms = customerCancelTerms(x, await readPayments(x), { noticeAt: toDate(open.requestedAt), copyTrackedSince: since });
+    const term = terms.terms[open.effective === 'period_end' ? 'period_end' : 'today'];
+    return {
+      contract: x,
+      effective: open.effective || '',
+      effectiveAt: toDate(open.effectiveAt),
+      refundRule: term.refundRule,
+      refundCents: term.refundCents,
+      openCents: terms.openCents,
+      monitored: terms.monitored,
+      policy: terms.policy,
+      alreadyRequested: true,
+    };
+  };
+  const pending = pendingCancelRequest(c);
+  if (pending) return answer(c, pending);
   if (!['awaiting_payment', 'active', 'past_due', 'unpaid'].includes(c.status) || c.isCurrent === false) {
     throw contractError('invalid_state', 'This agreement is not running, so there is nothing to cancel');
   }
   const now = new Date();
   const noticeAt = toDate(requestedAt) || now;
-  const b = c.billing || {};
-  const subId = b.subscriptionId || '';
+  const payments = await readPayments(c);
+  const terms = customerCancelTerms(c, payments, { now, noticeAt, copyTrackedSince: since });
   const live = Boolean(subId) && LIVE_BILLING_STATUSES.includes(b.status) && b.status !== 'incomplete';
-  const eff = effective === 'today' || !live ? 'today' : 'period_end';
+  let eff = effective === 'today' ? 'today' : 'period_end';
+  if (!terms.options.includes(eff)) {
+    // Nothing paid runs on: it ends today. Otherwise the page was out of date.
+    if (live) {
+      throw contractError('validation_failed', 'Ending at the end of the paid period is not available for this agreement. Choose today, or call us.', { field: 'effective' });
+    }
+    eff = 'today';
+  }
+  const term = terms.terms[eff];
+  const rule = terms.statutory.rule || '';
   const comment = 'Cancelled by the client from the portal';
-  let effectiveAt = now;
+
+  // The claim: one open request per agreement. A second submit (double
+  // click, two tabs, two household members) that lost gets the open one.
+  const request = { requestedAt: noticeAt, effectiveAt: eff === 'today' ? now : toDate(b.currentPeriodEnd), effective: eff, by, handledAt: null, handledBy: '' };
+  const claim = await AlarmContract.updateOne(
+    { _id: c._id, $or: [{ 'cancelRequest.requestedAt': null }, { 'cancelRequest.handledAt': { $ne: null } }] },
+    { $set: { cancelRequest: request } }
+  );
+  if (!claim.matchedCount) {
+    const fresh = await loadContract(c._id);
+    const open = pendingCancelRequest(fresh);
+    if (open) return answer(fresh, open);
+    throw contractError('invalid_state', 'Your cancellation could not be recorded; reload and try again');
+  }
+  const emptyRequest = { requestedAt: null, effectiveAt: null, effective: '', by: '', handledAt: null, handledBy: '' };
+  const putBack = (extra = {}) =>
+    AlarmContract.updateOne({ _id: c._id }, { $set: { cancelRequest: c.cancelRequest || emptyRequest, ...extra } }).catch(() => {});
+
+  let effectiveAt = request.effectiveAt;
+  let voids = { voided: [], kept: [] };
   if (eff === 'period_end') {
-    const s = requireStripe();
-    await s.subscriptions.update(subId, { cancel_at_period_end: true, cancellation_details: { comment } });
-    const sub = await retrieveSubscription(s, subId);
-    await syncSubscription(await loadContract(c._id), sub, { actor: 'homeowner', actorName: by });
-    effectiveAt = getPeriodEnd(sub) || toDate(b.currentPeriodEnd);
-    await AlarmContract.updateOne(
-      { _id: c._id },
-      { $set: { cancelRequest: { requestedAt: noticeAt, effectiveAt, effective: eff, by, handledAt: null, handledBy: '' } } }
-    );
+    try {
+      const s = requireStripe();
+      await s.subscriptions.update(subId, { cancel_at_period_end: true, cancellation_details: { comment } });
+      const sub = await retrieveSubscription(s, subId);
+      await syncSubscription(await loadContract(c._id), sub, { actor: 'homeowner', actorName: by });
+      effectiveAt = getPeriodEnd(sub) || toDate(b.currentPeriodEnd);
+    } catch (err) {
+      // Nothing changed at Stripe: drop the request so the client can try again.
+      await putBack();
+      throw err;
+    }
+    // The window open at the notice (a legacy one: staff decide), kept for the finish.
+    await AlarmContract.updateOne({ _id: c._id }, { $set: { 'cancelRequest.effectiveAt': effectiveAt, 'cancel.statutoryRule': rule } });
   } else {
     // Held for staff: one email, once the refund is known.
     const record = {
@@ -1288,44 +2063,70 @@ async function scheduleCustomerCancel(contract, { effective = 'period_end', requ
       refundError: '',
       emailPending: true,
       notified: false,
-      statutoryRule: statutory.statutoryStatus(c, { now }).rule,
+      statutoryRule: rule,
       override: { kind: '', note: '', by: '', at: null },
       at: now,
       by,
     };
-    const request = { requestedAt: noticeAt, effectiveAt: now, effective: 'today', by, handledAt: null, handledBy: '' };
-    await AlarmContract.updateOne(
-      { _id: c._id },
-      { $set: { cancel: record, cancelRequest: request, canceledBy: by, cancelReason: comment } }
-    );
+    await AlarmContract.updateOne({ _id: c._id }, { $set: { cancel: record, canceledBy: by, cancelReason: comment } });
     try {
       if (!subId) {
         await closeWithoutSubscription(c, { user: by, actor: 'homeowner' });
       } else {
         const s = requireStripe();
         await cancelStripeSubscription(s, subId, { cancellation_details: { comment } });
-        await voidOpenInvoices(s, subId).catch((err) => console.warn('[contracts] could not void open invoices', String(c._id), safeStripeMessage(err)));
+        // Service after the notice is not billed; arrears stay due (EXTRA-A1).
+        try {
+          voids = await voidOpenInvoices(s, subId, { after: noticeAt });
+        } catch (err) {
+          console.warn('[contracts] could not check open invoices', String(c._id), safeStripeMessage(err));
+        }
         const sub = await retrieveSubscription(s, subId);
         await syncSubscription(await loadContract(c._id), sub, { actor: 'homeowner', actorName: by });
       }
     } catch (err) {
-      // Nothing changed at Stripe: drop the request so the client can try again.
-      await AlarmContract.updateOne(
-        { _id: c._id },
-        { $set: { cancel: c.cancel || { ...record, when: '', initiatedBy: '', emailPending: false, at: null, by: '' }, cancelRequest: c.cancelRequest || { requestedAt: null, effectiveAt: null, effective: '', by: '', handledAt: null, handledBy: '' } } }
-      ).catch(() => {});
+      await putBack({
+        cancel: c.cancel || { ...record, when: '', initiatedBy: '', emailPending: false, statutoryRule: '', at: null, by: '' },
+      });
       throw err;
     }
+    await recordVoids(c, voids, { user: by, actor: 'homeowner', why: 'the client cancelled from the portal' });
   }
   await logContractEvent({
     contract: c,
     type: 'cancel_requested',
     actor: 'homeowner',
     actorName: by,
-    message: eff === 'today' ? 'The client cancelled from the portal, effective today' : `The client cancelled from the portal, effective at the end of the paid period${effectiveAt ? ` (${effectiveAt.toISOString().slice(0, 10)})` : ''}`,
-    meta: { effective: eff, refundRule },
+    message:
+      eff === 'today'
+        ? 'The client cancelled from the portal, effective today'
+        : `The client cancelled from the portal, effective at the end of the paid period${effectiveAt ? ` (${effectiveAt.toISOString().slice(0, 10)})` : ''}`,
+    meta: { effective: eff, refundRule: term.refundRule, ...(term.refundCents ? { refundCents: term.refundCents } : {}), ...(rule ? { statutoryRule: rule } : {}) },
   });
-  return { contract: await AlarmContract.findById(c._id).lean(), effective: eff, effectiveAt, refundRule, alreadyRequested: false };
+  return {
+    contract: await AlarmContract.findById(c._id).lean(),
+    effective: eff,
+    effectiveAt,
+    refundRule: term.refundRule,
+    refundCents: term.refundCents,
+    openCents: terms.openCents,
+    monitored: terms.monitored,
+    policy: terms.policy,
+    alreadyRequested: false,
+  };
+}
+
+async function syncCancelRefundStatus(invoiceId, refundId, status) {
+  try {
+    const row = await ContractPayment.findOne({ stripeInvoiceId: invoiceId }).select('cancelRefunds').lean();
+    const list = (row && Array.isArray(row.cancelRefunds) ? row.cancelRefunds : []);
+    const i = list.findIndex((r) => r && r.refundId === refundId);
+    if (i < 0 || list[i].status === status) return;
+    const next = list.map((r, j) => (j === i ? { ...r, status } : r));
+    await ContractPayment.updateOne({ _id: row._id }, { $set: { cancelRefunds: next } });
+  } catch (err) {
+    console.warn('[contracts] could not update a cancel refund record', invoiceId, refundId, err.message);
+  }
 }
 
 // Refund webhooks (refund.updated / refund.failed): keep cancel.refundStatus
@@ -1343,6 +2144,10 @@ async function applyRefundUpdate(s, refundId, { actor = 'stripe' } = {}) {
     const charge = await s.charges.retrieve(chargeId);
     await applyChargeRefund(s, charge, { actor });
   }
+  // The per-invoice record a later finish nets out (a failed refund gave
+  // nothing back, so it no longer counts).
+  const invoiceId = refund.metadata && refund.metadata.invoiceId;
+  if (invoiceId) await syncCancelRefundStatus(invoiceId, refund.id, mapRefundStatus(refund.status));
   const ids = (c.cancel && c.cancel.refundIds) || [];
   if (!ids.includes(refund.id)) return { handled: true, contractId: String(c._id), changed: false };
   const statuses = [];
@@ -1886,6 +2691,14 @@ async function reconcileContract(contractOrId, { actor = 'stripe_reconciler' } =
       // duplicate) are not this contract's payments; see applyInvoice.
       const invSub = getSubscriptionId(inv);
       if (invSub && invSub !== c.billing.subscriptionId) continue;
+      // An invoice of no subscription (a one-off fee) belongs to the contract
+      // its metadata names, else to the customer's billed contract
+      // (findContract): one household's agreements can share the customer
+      // (§3.6), and each run must give it the same owner.
+      if (!invSub) {
+        const owner = await findContract({ contractId: contractIdFromInvoice(inv), customerId: c.billing.customerId });
+        if (!owner || String(owner._id) !== String(c._id)) continue;
+      }
       payments += 1;
       const { payment, prev } = await upsertPayment(s, c, inv);
       if (!prev) created += 1;
@@ -2091,7 +2904,54 @@ async function retryPendingEmails({ limit = 50, now = new Date(), actor = 'strip
     await sendFailureForPayment(r._id, { actor });
     retried += 1;
   }
+  retried += await retryCancelEmails({ limit, now, actor });
   return retried;
+}
+
+// The cancel email is retried for a week after the cancellation.
+const CANCEL_EMAIL_RETRY_MS = 7 * DAY_MS;
+
+/**
+ * Reconciler: THE cancel email (§3.4) when it failed (a provider outage) or
+ * was held while Resend was not configured. Candidates: the cancel record
+ * says it is not sent and nobody holds it (cancel.notified false,
+ * cancel.emailPending false: written by this release's cancel paths only),
+ * for a cancellation recorded (or a service ended) in the last 7 days and
+ * settled for 10 minutes (a staff cancel still running sends its own).
+ * At most MAX_EMAIL_ATTEMPTS real failures (email_failed events since the
+ * cancellation; a skip while Resend is not configured logs none). An email
+ * that went out but whose record was lost (an email_sent event) is only
+ * marked sent. sendCancelEmail keeps one send per contract at a time.
+ * @param {{limit?: number, now?: Date, actor?: string}} [opts]
+ * @returns {Promise<number>} emails tried
+ */
+async function retryCancelEmails({ limit = 50, now = new Date(), actor = 'stripe_reconciler' } = {}) {
+  const since = new Date(now.getTime() - CANCEL_EMAIL_RETRY_MS);
+  const settled = new Date(now.getTime() - EMAIL_CLAIM_STALE_MS);
+  const rows = await AlarmContract.find({
+    'cancel.notified': false,
+    'cancel.emailPending': false,
+    'billing.status': { $ne: 'incomplete_expired' },
+    $or: [{ 'cancel.at': { $gte: since, $lte: settled } }, { status: 'canceled', 'billing.endedAt': { $gte: since, $lte: settled } }],
+  })
+    .select('_id status cancel replacedBy billing.endedAt')
+    .limit(limit)
+    .lean();
+  let tried = 0;
+  for (const c of rows) {
+    const from = toDate(c.cancel && c.cancel.at) || toDate(c.billing && c.billing.endedAt) || since;
+    const events = await ContractEvent.find({ contract: c._id, type: { $in: ['email_sent', 'email_failed'] }, 'meta.kind': 'canceled', createdAt: { $gte: from } })
+      .select('type')
+      .lean();
+    if (events.some((e) => e.type === 'email_sent')) {
+      await AlarmContract.updateOne({ _id: c._id, 'cancel.notified': false }, { $set: { 'cancel.notified': true } });
+      continue;
+    }
+    if (events.filter((e) => e.type === 'email_failed').length >= MAX_EMAIL_ATTEMPTS) continue;
+    await sendCancelEmail(c._id, { variant: c.replacedBy ? 'restart' : '', actor });
+    tried += 1;
+  }
+  return tried;
 }
 
 // ---------------------------------------------------------------------------
@@ -2362,8 +3222,22 @@ function isMissed(p) {
  * @param {import('stripe').Stripe.Invoice} inv
  * @returns {object}
  */
+// The invoice line that bills the subscription (basil: parent.type
+// 'subscription_item_details'; older API versions: type 'subscription').
+// Its period is the service period; a one-off line (an invoice item, e.g. a
+// fee added to the invoice) has a zero-length or unrelated period.
+function subscriptionLine(inv) {
+  const lines = (inv && inv.lines && inv.lines.data) || [];
+  return (
+    lines.find((l) => l && l.parent && (l.parent.type === 'subscription_item_details' || l.parent.subscription_item_details)) ||
+    lines.find((l) => l && (l.type === 'subscription' || l.subscription_item)) ||
+    lines[0] ||
+    null
+  );
+}
+
 function paymentFromInvoice(inv) {
-  const line = inv.lines && inv.lines.data && inv.lines.data[0];
+  const line = subscriptionLine(inv);
   const period = (line && line.period) || {};
   const p = {
     stripeInvoiceId: inv.id,
@@ -2405,8 +3279,13 @@ module.exports = {
   scheduleCustomerCancel,
   sendCancelEmail,
   cancelEmailData,
+  customerCancelTerms,
   refundOptions,
   planRefunds,
+  openInvoicesOf,
+  paidThroughOf,
+  isMonitoringRow,
+  movePaymentsToReplaced,
   summarizeRefunds,
   HANDLED_EVENTS,
   applyStripeEvent,
@@ -2417,6 +3296,7 @@ module.exports = {
   // Stripe-track extras (reconciler, admin "Email failure notice", tests)
   sendFailureForPayment,
   retryPendingEmails,
+  retryCancelEmails,
   checkoutUrls,
   buildCheckoutSessionParams,
   checkoutPriceMode,
@@ -2425,7 +3305,21 @@ module.exports = {
   isAmountMismatch,
   computeAggregates,
   // internal steps, exported for the stubbed-client tests
-  _internal: { refundInvoice, invoiceIdForPaymentIntent, findContract, resetFailedNotices, issueRefunds, voidOpenInvoices, mapRefundStatus, cancelChoiceFrom, signedUnitCents },
+  _internal: {
+    refundInvoice,
+    invoiceIdForPaymentIntent,
+    findContract,
+    customerShare,
+    ensureCustomer,
+    resetFailedNotices,
+    issueRefunds,
+    voidOpenInvoices,
+    mapRefundStatus,
+    cancelChoiceFrom,
+    noticeFor,
+    unusedPart,
+    signedUnitCents,
+  },
   // activation hook seam (welcome packet); tests swap it
   _hooks: hooks,
   getSubscriptionId,

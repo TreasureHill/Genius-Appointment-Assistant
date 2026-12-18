@@ -537,10 +537,10 @@ async function startServer() {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}/api/contracts`;
 }
-async function call(method, path, body) {
+async function call(method, path, body, headers = {}) {
   const res = await fetch(base + path, {
     method,
-    headers: { 'content-type': 'application/json', 'user-agent': 'setup-test-agent' },
+    headers: { 'content-type': 'application/json', 'user-agent': 'setup-test-agent', ...headers },
     body: body ? JSON.stringify(body) : undefined,
   });
   const type = res.headers.get('content-type') || '';
@@ -682,6 +682,139 @@ t('requests: listed newest first with labels; marking one handled is idempotent 
     assert.strictEqual(w.c.portal.openRequests, 0);
   });
 });
+t('R2-06: a link on another site never opens the setup view or a code sheet (403, nothing logged or rendered); same-origin, same-site and typed addresses pass', async () => {
+  await inWorld({ c: contract({ alarm: { codesVersion: 1, callList: contactsIn() }, setup: { status: 'submitted' } }) }, async (w) => {
+    for (const path of [`/${ID}/setup`, `/${ID}/setup/code-sheet.pdf`]) {
+      const r = await call('GET', path, undefined, { 'sec-fetch-site': 'cross-site' });
+      assert.deepStrictEqual([r.status, r.json.error], [403, 'forbidden'], path);
+      assert.ok(!/!/.test(r.json.message));
+    }
+    assert.deepStrictEqual([w.events.length, w.sheets.length], [0, 0], 'nothing logged, nothing rendered');
+    for (const site of ['same-origin', 'same-site', 'none']) {
+      contractSetup._resetThrottles();
+      assert.strictEqual((await call('GET', `/${ID}/setup`, undefined, { 'sec-fetch-site': site })).status, 200, site);
+    }
+    assert.strictEqual((await call('GET', `/${ID}/setup/code-sheet.pdf`, undefined, { 'sec-fetch-site': 'same-origin' })).status, 200);
+  });
+});
+
+t('R2-04: staff code sheets and reveals share 30 an hour per user (then 429, nothing rendered); reaching the codes of a 6th agreement within the hour alerts the admins once', async () => {
+  await inWorld({ c: contract({ alarm: { codesVersion: 1 } }) }, async (w) => {
+    for (let i = 0; i < X.STAFF_REVEAL_MAX; i += 1) assert.strictEqual((await call('GET', `/${ID}/setup/code-sheet.pdf`)).status, 200, `sheet ${i + 1}`);
+    const over = await call('GET', `/${ID}/setup/code-sheet.pdf`);
+    assert.deepStrictEqual([over.status, over.json.error], [429, 'rate_limited']);
+    assert.ok(over.json.retryAfter > 0 && over.json.retryAfter <= 3600, String(over.json.retryAfter));
+    assert.ok(!/!/.test(over.json.message));
+    assert.strictEqual(w.sheets.length, X.STAFF_REVEAL_MAX, 'nothing rendered past the budget');
+    // An hour later the budget is back; one agreement never alerts.
+    w.now = new Date(NOW.getTime() + 60 * 60 * 1000 + 1);
+    assert.strictEqual((await call('GET', `/${ID}/setup/code-sheet.pdf`)).status, 200);
+    assert.strictEqual(w.alerts.length, 0);
+    // Seven different agreements within the hour: one minimal alert, on the 6th.
+    const req = { user: { id: 'u-7', username: 'staff.two' }, ip: '203.0.113.9', get: () => 'agent' };
+    for (let i = 1; i <= 7; i += 1) {
+      await X.guardStaffReveal(req, { ...contract(), _id: `64b0000000000000000001${String(i).padStart(2, '0')}` });
+      assert.strictEqual(w.alerts.length, i >= 6 ? 1 : 0, `after agreement ${i}`);
+    }
+    assert.deepStrictEqual([w.alerts[0].alertKind, w.alerts[0].minimal], ['staff_code_reveals', true]);
+    assert.strictEqual(w.alerts[0].title, 'staff.two opened the alarm codes of 6 agreements in the last hour');
+    // Budgets are per user.
+    assert.strictEqual(X.takeStaffReveal('someone-else', ID, w.now).ok, true);
+  });
+});
+
+t('R2-03 / R2-04 / R2-06 on the contract routes: the page shows contacts masked (full only where it edits them, audited), never the notes; the reveal is budgeted and logged with IP and browser', async () => {
+  const contractsRouter = require('../../routes/contracts');
+  const d = contractsRouter._deps;
+  const saved = { ...d };
+  const phone = '416-555-0100';
+  const notes = 'Dog in the yard, gate 4410';
+  const raw = (status) => contract({ status, alarm: { codesVersion: 1, callList: contactsIn() }, setup: { status: status === 'active' ? 'submitted' : '', notes } });
+  // Pure: masked for a running agreement, whole for a draft or sent one, notes never.
+  for (const status of ['active', 'awaiting_payment', 'canceled']) {
+    const v = contractsRouter.staffAlarmView(raw(status));
+    assert.deepStrictEqual(v.alarm.callList[0], { name: 'Jane Example', relationship: 'Neighbour', phone: setupRules.maskPhone(phone), email: setupRules.maskEmail('jane@example.com'), hasKeys: true, masked: true });
+    assert.ok(!JSON.stringify(v).includes(phone) && !JSON.stringify(v).includes('jane@example.com') && !JSON.stringify(v).includes('Dog in the yard'), status);
+    assert.strictEqual(contractsRouter.contactsShownInFull(v), false);
+  }
+  const draftView = contractsRouter.staffAlarmView(raw('draft'));
+  assert.strictEqual(draftView.alarm.callList[0].phone, phone);
+  assert.ok(!('notes' in draftView.alarm.setup));
+  assert.strictEqual(draftView.alarm.setup.hasNotes, true);
+  assert.match(draftView.alarm.setup.notesMark, /^[0-9a-f]{16}$/);
+  assert.notStrictEqual(contractsRouter.staffAlarmView(contract({ setup: { notes: 'Cat inside' } })).alarm.setup.notesMark, draftView.alarm.setup.notesMark);
+  assert.strictEqual(contractsRouter.contactsShownInFull(draftView), true);
+  assert.strictEqual(contractsRouter.contactsShownInFull(contractsRouter.staffAlarmView(contract({ status: 'sent' }))), false, 'no contacts, nothing to audit');
+
+  await inWorld({ c: raw('draft') }, async (w) => {
+    const revealed = [];
+    let srv = null;
+    try {
+      Object.assign(d, {
+        AlarmContract: () => ({ findById: () => ({ lean: async () => structuredClone(w.c) }) }),
+        detail: async () => ({ contract: contractsRouter.staffAlarmView(structuredClone(w.c)) }),
+        codes: () => ({
+          revealCodes: async (id, o) => {
+            revealed.push(o);
+            return { ...codesIn(), version: 3, generatedAt: NOW };
+          },
+          auditCodesViewed: async (id, o) => w.events.push({ type: 'codes_viewed', actorName: o.actorName, meta: { version: o.version, via: o.via, ...o.meta } }),
+        }),
+      });
+      const app = express();
+      app.use(express.json());
+      app.use((req, res, next) => {
+        req.user = { id: 'u-1', username: 'staff.one' };
+        next();
+      });
+      app.use('/api/contracts', contractSetup, contractsRouter);
+      srv = http.createServer(app);
+      await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+      const url = (p) => `http://127.0.0.1:${srv.address().port}/api/contracts${p}`;
+      const get = (p, headers = {}) => fetch(url(p), { headers: { 'user-agent': 'setup-test-agent', ...headers } });
+
+      // A draft: the full list (the page edits it), audited once per 15 minutes.
+      let r = await get(`/${ID}`);
+      let body = await r.json();
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(body.contract.alarm.callList[0].phone, phone);
+      assert.ok(!JSON.stringify(body).includes('Dog in the yard'));
+      assert.deepStrictEqual(w.events.map((e) => [e.type, e.actorName, e.meta.via, e.meta.contacts, e.meta.userAgent]), [['contacts_viewed', 'staff.one', 'staff', 2, 'setup-test-agent']]);
+      await get(`/${ID}`);
+      assert.strictEqual(w.events.length, 1, 'throttled with the setup view');
+      // A link on another site: 403, nothing logged.
+      r = await get(`/${ID}`, { 'sec-fetch-site': 'cross-site' });
+      assert.strictEqual(r.status, 403);
+      r = await get(`/${ID}/documents/code-sheet.pdf`, { 'sec-fetch-site': 'cross-site' });
+      assert.strictEqual(r.status, 403);
+      assert.strictEqual(w.events.length, 1);
+      // A running agreement: masked, no audit needed.
+      w.c = raw('active');
+      contractSetup._resetThrottles();
+      body = await (await get(`/${ID}`)).json();
+      assert.ok(!JSON.stringify(body).includes(phone) && !JSON.stringify(body).includes('jane@example.com'));
+      assert.strictEqual(w.events.length, 1);
+
+      // The reveal: audited with IP and browser, from the shared hourly budget.
+      const post = () => fetch(url(`/${ID}/alarm/codes/reveal`), { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'setup-test-agent' }, body: '{}' });
+      r = await post();
+      body = await r.json();
+      assert.strictEqual(r.status, 200, JSON.stringify(body));
+      assert.strictEqual(body.codes.passcode, 'blue harbour');
+      assert.strictEqual(revealed[0].audit, false, 'audited by the route, with where from');
+      const ev = w.events.find((e) => e.type === 'codes_viewed');
+      assert.deepStrictEqual([ev.meta.via, ev.meta.version, ev.meta.userAgent, Boolean(ev.meta.ip)], ['reveal', 3, 'setup-test-agent', true]);
+      for (let i = 1; i < X.STAFF_REVEAL_MAX; i += 1) assert.strictEqual((await post()).status, 200);
+      r = await post();
+      assert.strictEqual(r.status, 429);
+      assert.strictEqual(revealed.length, X.STAFF_REVEAL_MAX, 'nothing decrypted past the budget');
+    } finally {
+      Object.assign(d, saved);
+      if (srv) await new Promise((r) => srv.close(r));
+    }
+  });
+});
+
 t('stop test server', () => new Promise((r) => server.close(r)));
 
 module.exports = done();

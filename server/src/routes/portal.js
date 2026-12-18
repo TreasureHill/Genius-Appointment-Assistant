@@ -534,24 +534,59 @@ function proofAvailable(c) {
   return c.status === 'active' && c.isCurrent !== false && Boolean(S(alarm.accountNumber).trim()) && Boolean(c.monitoringStartedAt);
 }
 
+// The cancel terms and their wording, shared with the cancel_requested email
+// (lazy: billing loads Stripe; both functions used here are pure).
+const cancelTermsOf = (...a) => require('../services/contracts/billing').customerCancelTerms(...a);
+const cancelWords = () => require('../services/contracts/templates');
+
 /**
  * "Cancel my service" (§3.5, pure): available on a current, running
  * agreement with no open request and no cancellation already scheduled.
- * period_end is offered only with a live subscription (else it ends today).
+ * The dates offered and what each does with the money come from
+ * billing.customerCancelTerms, the terms the request is recorded with and
+ * the cancel_requested email states (R1-04, R5-01, R5-02, R5-04): a refund
+ * of every payment while an enforced statutory window is open (then only
+ * 'today'); only 'today' while a monitoring invoice for service before
+ * today is unpaid (it stays due) or no subscription runs; otherwise the end
+ * of the paid period or today, with the agreement's refund rule. Per date:
+ * refundRule (a code), refundCents, refundText and chargeText (sentences).
+ * @param {object} c lean contract
+ * @param {{payments?: object[], setting?: object|null, now?: Date}} [o]
+ *   payments: its ContractPayment rows; setting: for setupFeatureStartedAt
+ *   (agreements signed before it have no copy date on record)
  */
-function cancelServiceFor(c) {
+function cancelServiceFor(c, { payments = [], setting = null, now = new Date() } = {}) {
   const b = c.billing || {};
   const running = SIGNED_LIVE.includes(c.status) && c.isCurrent !== false;
   const r = c.cancelRequest || {};
   const open = r.requestedAt && !r.handledAt ? r : null;
-  const liveSub = Boolean(b.subscriptionId) && LIVE_BILLING_STATUSES.includes(b.status) && b.status !== 'incomplete';
   const scheduled = Boolean(b.cancelAtPeriodEnd);
   const available = running && !open && !scheduled;
+  const since = (setting && setting.alarm && setting.alarm.setupFeatureStartedAt) || null;
+  const t = cancelTermsOf(c, payments, { now, noticeAt: open ? open.requestedAt : now, copyTrackedSince: since });
+  const words = cancelWords();
+  const termOf = (eff) => {
+    const x = t.terms[eff];
+    return {
+      refundRule: x.refundRule,
+      refundCents: x.refundCents,
+      refundText: words.refundRuleText(x.refundRule, t.policy, { cents: x.refundCents }),
+      chargeText: words.chargeTextFor({ openCents: t.openCents, paid: t.paid }),
+    };
+  };
+  const statutoryRefund = t.terms.today.refundRule === 'statutory';
   return {
     available,
-    policy: statutory.effectivePolicy(c),
-    options: available ? (liveSub ? ['period_end', 'today'] : ['today']) : [],
-    periodEndAt: liveSub ? b.currentPeriodEnd || null : null,
+    policy: t.policy,
+    options: available ? t.options : [],
+    terms: { today: termOf('today'), period_end: termOf('period_end') },
+    paid: t.paid,
+    monitored: t.monitored,
+    openCents: t.openCents,
+    paidThrough: t.paidThrough,
+    // Only a window the app enforces, with something paid to give back.
+    statutory: statutoryRefund ? { rule: t.statutory.rule, endsAt: t.statutory.endsAt } : null,
+    periodEndAt: t.periodEndAt,
     scheduledEndAt: scheduled ? b.currentPeriodEnd || null : null,
     request: open ? { requestedAt: open.requestedAt, effectiveAt: open.effectiveAt || null, effective: S(open.effective) } : null,
   };
@@ -583,7 +618,7 @@ function payNowFor(c, payments = []) {
  *   ownedIds: the user's contract ids (replacedBy / regeneratedFrom are only
  *   linked when they are this user's too)
  */
-function publicContract(c, { payments = [], documents = [], setting = null, ownedIds = null } = {}) {
+function publicContract(c, { payments = [], documents = [], setting = null, ownedIds = null, now = new Date() } = {}) {
   const b = c.billing || {};
   const alarm = (setting && setting.alarm) || {};
   const system = (c.alarm && c.alarm.system) || {};
@@ -651,7 +686,7 @@ function publicContract(c, { payments = [], documents = [], setting = null, owne
     setup: setupSummary(c, setting),
     emergency: emergencyFor(setting),
     copy: { sentAt: docs.copySentAt || null, receivedAt: docs.copyReceivedAt || null },
-    cancelService: cancelServiceFor(c),
+    cancelService: cancelServiceFor(c, { payments, setting, now }),
     replacedBy: owned(c.replacedBy),
     regeneratedFrom: owned(c.regeneratedFrom),
   };
@@ -1314,7 +1349,7 @@ router.get('/contracts/:id', route(async (req, res) => {
   const seen = new Set();
   const latestDocs = documents.filter((d) => (seen.has(d.kind) ? false : seen.add(d.kind)));
   const ownedIds = new Set((req.portalUser.contracts || []).map(idStr));
-  return res.json(publicContract(c, { payments, documents: latestDocs, setting, ownedIds }));
+  return res.json(publicContract(c, { payments, documents: latestDocs, setting, ownedIds, now: deps.now() }));
 }));
 
 router.post('/contracts/:id/checkout', route(async (req, res) => {
@@ -1531,9 +1566,12 @@ router.post('/contracts/:id/requests', requireFullPortalScope, ...requestLimits,
 }));
 
 // "Cancel my service" (§3.5): the password, then billing schedules Stripe at
-// once (end of the paid period, or today); every portal user of the contract
-// gets cancel_requested and staff get one alert. Asking again while a request
-// is open returns that request.
+// once (end of the paid period, or today) with the terms the page showed
+// (billing.customerCancelTerms: a statutory refund, an overdue payment that
+// stays due, nothing paid); every portal user of the contract gets
+// cancel_requested worded from the same terms, and staff get one alert.
+// Asking again while a request is open (a double submit, two tabs, two
+// household members) returns that request and sends nothing again (R1-09).
 router.post('/contracts/:id/cancel', requireFullPortalScope, ...passwordLimits, route(async (req, res) => {
   const user = req.portalUser;
   const body = req.body || {};
@@ -1546,6 +1584,8 @@ router.post('/contracts/:id/cancel', requireFullPortalScope, ...passwordLimits, 
   const now = deps.now();
   const r = await deps.billing().scheduleCustomerCancel(c._id, { effective, requestedAt: now, by: user.email });
   const fresh = r.contract || c;
+  const eff = r.effective || effective;
+  const requestedAt = (fresh.cancelRequest && fresh.cancelRequest.requestedAt) || now;
   if (!r.alreadyRequested) {
     const users = await portalUsersOfContract(c).catch(() => []);
     const to = [user.email, ...users.map((u) => normEmail(u.email))].filter((e, i, all) => e && all.indexOf(e) === i);
@@ -1554,27 +1594,45 @@ router.post('/contracts/:id/cancel', requireFullPortalScope, ...passwordLimits, 
         contract: fresh,
         kind: 'cancel_requested',
         to: to.join(','),
-        data: { requestedAt: now, effectiveAt: r.effectiveAt, refundRule: r.refundRule },
+        data: {
+          requestedAt: now,
+          effectiveAt: r.effectiveAt,
+          effective: eff,
+          refundRule: r.refundRule,
+          refundCents: Number(r.refundCents) || 0,
+          openCents: Number(r.openCents) || 0,
+          ...(r.monitored != null ? { monitored: Boolean(r.monitored) } : {}),
+        },
         actor: 'homeowner',
         actorName: user.email,
       });
     } catch (err) {
       console.warn('[portal] cancel_requested not sent', idStr(c), err.message);
     }
-    const when = r.effective === 'today'
+    const when = eff === 'today'
       ? 'effective today'
       : `effective at the end of the paid period${r.effectiveAt ? ` (${new Date(r.effectiveAt).toISOString().slice(0, 10)})` : ''}`;
+    const lines = ['Finish it in the Cancel dialog (pre-filled with the client\'s request).'];
+    if (r.refundRule === 'statutory') lines.push('A statutory cancellation window was open when the client gave notice: the law requires a refund of every payment.');
+    if (r.refundRule === 'review') lines.push('A statutory window may apply that the app does not enforce for this agreement: check the dates before choosing the refund.');
+    if (Number(r.openCents) > 0) lines.push(`An overdue payment of $${(Number(r.openCents) / 100).toFixed(2)} for service before the notice stays due; it was not voided.`);
     await adminAlert(fresh, {
       alertKind: 'cancel_requested',
       title: `${S(c.number)}: the client cancelled from the portal, ${when}`,
-      lines: ['Finish it in the Cancel dialog (pre-filled with the client\'s request).'],
+      lines,
     });
   }
+  const words = cancelWords();
   res.json({
     ok: true,
     alreadyRequested: Boolean(r.alreadyRequested),
-    cancelRequest: { requestedAt: (fresh.cancelRequest && fresh.cancelRequest.requestedAt) || now, effectiveAt: r.effectiveAt || null, effective: r.effective || effective },
+    cancelRequest: { requestedAt, effectiveAt: r.effectiveAt || null, effective: eff },
     refundRule: r.refundRule,
+    refundCents: Number(r.refundCents) || 0,
+    refundText: words.refundRuleText(r.refundRule, r.policy || '', { cents: r.refundCents }),
+    openCents: Number(r.openCents) || 0,
+    chargeText: words.chargeTextFor({ openCents: r.openCents, paid: r.refundRule !== 'nothing_paid' }),
+    monitored: r.monitored == null ? Boolean(c.monitoringStartedAt) : Boolean(r.monitored),
     status: fresh.status || c.status,
   });
 }));

@@ -72,17 +72,92 @@ const ttlFor = (purpose) => (purpose === 'reset' ? RESET_TTL_MS : INVITE_TTL_MS)
 const normEmail = (e) => String(e || '').trim().toLowerCase();
 const idStr = (v) => String((v && v._id) || v || '');
 
-/**
- * Password rules (pure): at least MIN_PASSWORD_LENGTH characters, at most
- * MAX_PASSWORD_LENGTH. Throws weak_password / validation_failed.
- */
-function assertPasswordOk(password) {
-  const pw = typeof password === 'string' ? password : '';
-  if (pw.length < MIN_PASSWORD_LENGTH) {
-    throw contractError('weak_password', `Use at least ${MIN_PASSWORD_LENGTH} characters`, { field: 'password' });
+// The portal password also unlocks the alarm codes (§4.3), so besides the
+// length it may not be one of the first things an attacker tries. Compared in
+// lower case, with and without trailing symbols ("qwertyuiop!"). Short on
+// purpose: the 10-character minimum already rules out most published lists;
+// runs (1234567890, abcdefghij, keyboard rows), repeats and "password" with
+// digits are caught by rule below rather than listed.
+const COMMON_PASSWORDS = new Set([
+  '123456789a', 'a123456789', '12345678910', '1q2w3e4r5t', 'q1w2e3r4t5', '1qaz2wsx3edc', 'qazwsxedc123',
+  'qwerty1234', 'qwerty12345', 'qwerty123456', 'asdf123456', 'asdfgh1234', 'zxcvbnm123', 'abcd123456',
+  'abc1234567', 'abcdefg123', 'iloveyou12', 'iloveyou123', 'welcome123', 'welcome1234', 'letmein123',
+  'changeme123', 'trustno1234', 'football123', 'baseball123', 'princess123', 'sunshine123', 'superman123',
+  'starwars123', 'monkey12345', 'dragon12345', 'master12345', 'shadow12345', 'computer123', 'whatever123',
+  'mypassword', 'mypassword1', 'mypassword123', 'secret1234', 'secret12345', 'helloworld', 'helloworld1',
+  'helloworld123', 'administrator', 'alarmsystem', 'alarmsystem1', 'homesecurity', 'securityalarm',
+]);
+const KEY_ROWS = ['`1234567890-=', 'qwertyuiop[]\\', "asdfghjkl;'", 'zxcvbnm,./'];
+const PASSWORD_WORD_RE = /^p[a@4][s$5]{2}(?:w|vv)[o0]rd[\d\W_]*$/u; // "password", "P@ssw0rd2027!"
+
+// One block of 1-4 characters over and over ("aaaaaaaaaa", "1212121212").
+function isRepeat(s) {
+  const chars = Array.from(s);
+  for (let k = 1; k <= 4 && k < chars.length; k += 1) {
+    if (chars.every((ch, i) => ch === chars[i % k])) return true;
   }
+  return false;
+}
+
+// Consecutive letters or digits up or down (9 wraps to 0), or a stretch of
+// one keyboard row either way.
+function isRun(s) {
+  const codes = Array.from(s).map((ch) => ch.codePointAt(0));
+  if (codes.length < 3) return false;
+  if (KEY_ROWS.some((row) => row.includes(s) || Array.from(row).reverse().join('').includes(s))) return true;
+  const isDigit = (c) => c >= 48 && c <= 57;
+  const step = (a, b) => {
+    if (isDigit(a) && isDigit(b) && Math.abs(b - a) === 9) return b < a ? 1 : -1; // 9→0, 0→9
+    return b - a;
+  };
+  const first = step(codes[0], codes[1]);
+  if (first !== 1 && first !== -1) return false;
+  for (let i = 1; i < codes.length - 1; i += 1) if (step(codes[i], codes[i + 1]) !== first) return false;
+  return true;
+}
+
+const lettersAndDigits = (s) => s.replace(/[^\p{L}\p{N}]+/gu, '');
+
+/**
+ * Password rules (pure), for NEW passwords only (logging in never checks
+ * them, so nobody is forced to change an existing password):
+ *  - MIN_PASSWORD_LENGTH to MAX_PASSWORD_LENGTH characters
+ *  - not one character or a short block repeated
+ *  - not a simple run (1234567890, abcdefghij, qwertyuiop)
+ *  - not a common password, nor "password" with digits or symbols
+ *  - not containing the account's email address, or the part before the @
+ *    when that has 4 or more letters and digits (pass `email`)
+ * Throws weak_password (validation_failed when too long), field 'password'.
+ * @param {string} password
+ * @param {{email?: string}} [opts]
+ * @returns {string}
+ */
+function assertPasswordOk(password, { email = '' } = {}) {
+  const pw = typeof password === 'string' ? password : '';
+  const weak = (message) => contractError('weak_password', message, { field: 'password' });
+  if (pw.length < MIN_PASSWORD_LENGTH) throw weak(`Use at least ${MIN_PASSWORD_LENGTH} characters`);
   if (pw.length > MAX_PASSWORD_LENGTH) {
     throw contractError('validation_failed', `Use at most ${MAX_PASSWORD_LENGTH} characters`, { field: 'password' });
+  }
+  const lower = pw.trim().toLowerCase();
+  const core = lower.replace(/[^\p{L}\p{N}]+$/u, '');
+  if (isRepeat(pw.toLowerCase()) || isRepeat(lower) || isRepeat(core)) {
+    throw weak('Choose a password that is not one character or a short pattern repeated');
+  }
+  if (isRun(lower) || (core.length >= MIN_PASSWORD_LENGTH - 2 && isRun(core))) {
+    throw weak('Choose a password that is not a simple run of letters, numbers or keys');
+  }
+  if (COMMON_PASSWORDS.has(lower) || COMMON_PASSWORDS.has(core) || PASSWORD_WORD_RE.test(lower)) {
+    throw weak('That is one of the most common passwords. Choose one that is harder to guess');
+  }
+  const address = normEmail(email);
+  if (address) {
+    const squashed = lettersAndDigits(lower);
+    const whole = lettersAndDigits(address);
+    const local = lettersAndDigits(address.split('@')[0] || '');
+    if (lower.includes(address) || (whole.length >= 4 && squashed.includes(whole)) || (local.length >= 4 && squashed.includes(local))) {
+      throw weak('Choose a password that does not contain your email address');
+    }
   }
   return pw;
 }
@@ -141,13 +216,21 @@ async function peekToken(raw, purpose) {
  * "Forgot password" reset always revokes outstanding pay links.
  * @param {string} raw
  * @param {'invite'|'reset'|Array<'invite'|'reset'>} purpose
- * @param {string} password  ≥ MIN_PASSWORD_LENGTH
+ * @param {string} password  must pass assertPasswordOk, including the rule
+ *   against the account's own email address
  * @returns {Promise<object>} the updated PortalUser doc (tokenVersion bumped)
  * @throws weak_password | invalid_token (unknown, expired, used, wrong purpose)
  */
 async function consumeToken(raw, purpose, password) {
-  const pw = assertPasswordOk(password);
+  assertPasswordOk(password);
   if (!plausibleToken(raw)) throw contractError('invalid_token', 'This link is invalid or has expired');
+  const purposes = (purpose == null ? PURPOSES : Array.isArray(purpose) ? purpose : [purpose]).filter((p) => PURPOSES.includes(p));
+  // Read the link's owner once so the password can be checked against their
+  // email. This is not the claim: the compare-and-set below still decides
+  // whether the link is used, so a link used in between fails there.
+  const owner = await deps.PortalUser().findOne(tokenFilter(raw, purposes, deps.now()));
+  if (!owner) throw contractError('invalid_token', 'This link is invalid or has expired');
+  const pw = assertPasswordOk(password, { email: owner.email });
   // Hash first: the findOneAndUpdate below is what makes the token
   // single-use, so nothing slow may sit between "token valid" and "consumed".
   const passwordHash = await hashPassword(pw);
@@ -156,7 +239,6 @@ async function consumeToken(raw, purpose, password) {
   // the write that wins knows which link it consumed and can record it in
   // the same atomic update). A token has exactly one purpose, so at most one
   // of these matches; the usual case needs one query.
-  const purposes = (purpose == null ? PURPOSES : Array.isArray(purpose) ? purpose : [purpose]).filter((p) => PURPOSES.includes(p));
   let user = null;
   for (const p of purposes) {
     user = await deps.PortalUser().findOneAndUpdate(

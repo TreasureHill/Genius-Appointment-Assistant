@@ -199,7 +199,15 @@ t('restartPlan: changed signers, purged secrets or a new household copy no setup
   const changed = router.restartPlan(old, router.cleanRestartOptions({ purchasers: [{ name: 'Jane Example', email: 'jane.new@example.com' }] }, old));
   assert.strictEqual(changed.keepSetup, false);
   assert.deepStrictEqual(changed.fields.alarm.callList, []);
-  assert.deepStrictEqual(changed.warnings, ['The signers changed, so the emergency contacts and codes were not copied']);
+  // R1-02 / R2-01: new signers are a new household, whatever the option said:
+  // no PIN holders and never the previous household's Stripe customer.
+  assert.strictEqual(changed.household, false);
+  assert.deepStrictEqual(changed.fields.alarm.users, []);
+  assert.ok(!('billing' in changed.fields), 'new signers never inherit the saved card customer');
+  assert.deepStrictEqual(changed.warnings, ['The signers changed, so the emergency contacts, codes, PIN holders and saved payment details were not copied']);
+  // Nothing of theirs to lose: no warning.
+  const bare = router.restartPlan({ ...old, billing: { status: 'none' }, alarm: { ...old.alarm, users: [] } }, router.cleanRestartOptions({ keepSetup: false, purchasers: [{ name: 'Jane Example', email: 'jane.new@example.com' }] }, old));
+  assert.deepStrictEqual(bare.warnings, []);
   const purged = router.restartPlan({ ...old, alarm: { ...old.alarm, setup: { status: '', purgedAt: D('2026-12-01T00:00:00Z') } } }, router.cleanRestartOptions({}, old));
   assert.strictEqual(purged.keepSetup, false);
   assert.match(purged.warnings[0], /deleted after it ended/);
@@ -388,7 +396,7 @@ let seq = 100;
 const nextNumber = () => `GA-2026-${String((seq += 1)).padStart(5, '0')}`;
 function reset() {
   db.contracts.length = 0;
-  for (const k of ['saves', 'updates', 'events', 'sends', 'voids', 'cancels', 'cancelEmails', 'copies', 'emails', 'manual', 'lotUpdates', 'secretDeletes', 'eventDeletes', 'previews', 'invites']) rec[k] = [];
+  for (const k of ['saves', 'updates', 'events', 'sends', 'voids', 'cancels', 'cancelEmails', 'copies', 'emails', 'manual', 'lotUpdates', 'secretDeletes', 'eventDeletes', 'previews', 'invites', 'paymentMoves']) rec[k] = [];
   for (const k of Object.keys(hooks)) delete hooks[k];
 }
 const rowOf = (c) => db.contracts.find((x) => String(x._id) === String(c._id || c));
@@ -492,7 +500,11 @@ const stubs = {
     },
     sendCancelEmail: async (id, opts) => {
       rec.cancelEmails.push({ id: String(id), opts });
-      return { ok: true };
+      return hooks.cancelEmailResult || { ok: true };
+    },
+    movePaymentsToReplaced: async (draft, opts) => {
+      rec.paymentMoves.push({ id: String(draft._id), from: String(draft.regeneratedFrom), opts });
+      return hooks.paymentsMoved || 0;
     },
   }),
   envelopeSync: () => ({
@@ -774,6 +786,30 @@ t('PATCH new signers on a restart draft drop the copied contacts, PIN holders an
   assert.ok(!eventsOf('updated').pop().meta.fields.some((f) => f.startsWith('alarm.')));
 });
 
+t('PATCH new signers on a restart draft: the previous household\'s Stripe customer is not kept (R1-02, R2-01)', async () => {
+  reset();
+  const draft = addContract({ regeneratedFrom: oid(), billing: { status: 'none', customerId: 'cus_previous' } });
+  // The same signers: the customer stays (their saved card).
+  let r = await call('PATCH', `/${draft._id}`, { purchasers: [{ name: 'Jane Example', email: 'jane@example.com', phone: '416-555-0199' }] });
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(rowOf(draft).billing.customerId, 'cus_previous');
+  assert.strictEqual(eventsOf('admin_action').length, 0);
+  // New signers: dropped, and the history says so.
+  r = await call('PATCH', `/${draft._id}`, { purchasers: [{ name: 'Alex Sample', email: 'alex@example.com' }] });
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(rowOf(draft).billing.customerId, '');
+  const ev = eventsOf('admin_action');
+  assert.strictEqual(ev.length, 1);
+  assert.deepStrictEqual(ev[0].meta, { kind: 'customer_not_shared', previousCustomerId: 'cus_previous' });
+  assert.match(ev[0].message, /saved payment details are not used/);
+  assert.ok(!eventsOf('updated').pop().meta.fields.some((f) => f.startsWith('billing.')));
+  // Not a restart (the customer is this draft's own), or a subscription
+  // already running on it: left alone.
+  const own = addContract({ billing: { status: 'none', customerId: 'cus_own' } });
+  await call('PATCH', `/${own._id}`, { purchasers: [{ name: 'Alex Sample', email: 'alex@example.com' }] });
+  assert.strictEqual(rowOf(own).billing.customerId, 'cus_own');
+});
+
 t('DELETE a restart draft: the previous agreement is current again with its account number; the copied codes go too', async () => {
   reset();
   const lot = oid();
@@ -796,6 +832,17 @@ t('DELETE a restart draft: the previous agreement is current again with its acco
   assert.deepStrictEqual(ev.meta, { kind: 'restart_deleted', draft: String(draft._id), accountNumber: 'GA-1001' });
   assert.strictEqual(String(rec.lotUpdates[0].filter._id), String(lot));
   assert.strictEqual(String(rec.lotUpdates[0].update.$set.alarmContract), String(old._id));
+  // Payment rows the customer fallback attached to the draft go back to the
+  // agreement it replaced (R1-06).
+  assert.deepStrictEqual(rec.paymentMoves, [{ id: String(draft._id), from: String(old._id), opts: { user: 'staff.example' } }]);
+  const old2 = addContract({ clientType: 'lot', lot, status: 'canceled', isCurrent: false });
+  const draft2 = addContract({ clientType: 'lot', lot, regeneratedFrom: old2._id });
+  rowOf(old2).replacedBy = draft2._id;
+  hooks.paymentsMoved = 2;
+  const moved = await call('DELETE', `/${draft2._id}`);
+  assert.strictEqual(moved.status, 200);
+  assert.strictEqual(moved.json.paymentsMoved, 2);
+  delete hooks.paymentsMoved;
   // Only an unsent draft can be deleted.
   const sentOne = addContract({ status: 'sent', envelope: { status: 'sent' } });
   assert.strictEqual((await call('DELETE', `/${sentOne._id}`)).status, 409);
@@ -805,6 +852,7 @@ t('DELETE a restart draft: the previous agreement is current again with its acco
   const r2 = await call('DELETE', `/${plain._id}`);
   assert.deepStrictEqual(r2.json, { ok: true, deleted: String(plain._id), restored: null, accountNumberRestored: null });
   assert.strictEqual(rec.lotUpdates.length, 0);
+  assert.strictEqual(rec.paymentMoves.length, 2, 'a draft that replaced nothing has no payments to move');
 });
 
 t('POST /:id/regenerate, same household: number moved, contacts + codes copied for confirmation, both contracts linked and logged; once only', async () => {
@@ -912,7 +960,11 @@ t('regenerate is refused while a cancellation is still to finish and on a live a
   r = await call('POST', `/${old._id}/regenerate`, { purchasers: [{ name: 'Jane Example', email: 'jane.new@example.com' }] });
   assert.strictEqual(r.status, 201);
   assert.strictEqual(r.json.restart.keepSetup, false);
-  assert.deepStrictEqual(r.json.restart.warnings, ['The signers changed, so the emergency contacts and codes were not copied']);
+  assert.strictEqual(r.json.restart.sameHousehold, false, 'new signers are a new household (R1-02)');
+  assert.deepStrictEqual(r.json.restart.warnings, ['The signers changed, so the emergency contacts, codes, PIN holders and saved payment details were not copied']);
+  const changedDraft = db.contracts.find((x) => String(x.regeneratedFrom) === String(old._id));
+  assert.strictEqual(changedDraft.billing.customerId, undefined, 'no Stripe customer of the previous household (R2-01)');
+  assert.deepStrictEqual(changedDraft.alarm.users, []);
   assert.strictEqual(rec.copies.length, 0);
   const paper = addContract(deadFields({ status: 'declined', clientKey: 'client:paper-household', alarm: {} }));
   r = await call('POST', `/${paper._id}/regenerate`, { signingMode: 'paper', send: true });
@@ -1076,6 +1128,74 @@ t('cancel: the legal minimum refusals answer 409 with what is required; the prev
   assert.strictEqual((await call('GET', `/${oid()}/cancel-preview`)).status, 404);
 });
 
+t('cancel: the day the client gave notice by phone or email (noticeOn) goes to the preview and the cancellation; never in the future or before signing (R1-01)', async () => {
+  reset();
+  const c = addContract({ status: 'active', envelope: { status: 'completed' }, billing: { status: 'active', subscriptionId: 'sub_3' }, signedAt: D('2026-12-01T12:00:00Z') });
+  let r = await call('GET', `/${c._id}/cancel-preview?noticeOn=2026-12-10`);
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(rec.previews[0].opts.initiatedBy, 'customer');
+  assert.strictEqual(rec.previews[0].opts.noticeAt.toISOString(), '2026-12-10T12:00:00.000Z');
+  r = await call('GET', `/${c._id}/cancel-preview`);
+  assert.deepStrictEqual(rec.previews[1].opts, { initiatedBy: 'customer' }, 'no notice day: the portal request or today');
+  r = await call('GET', `/${c._id}/cancel-preview?noticeOn=2026-12-20`);
+  assert.strictEqual(r.status, 400);
+  assert.strictEqual(r.json.field, 'noticeOn');
+  assert.match(r.json.message, /cannot be in the future/);
+  r = await call('POST', `/${c._id}/cancel`, { confirm: 'CANCEL', reason: 'Moving', when: 'now', refund: 'none', noticeOn: '2026-11-20' });
+  assert.strictEqual(r.status, 400);
+  assert.match(r.json.message, /before the agreement was signed/);
+  assert.strictEqual(rec.cancels.length, 0);
+  r = await call('POST', `/${c._id}/cancel`, { confirm: 'CANCEL', reason: 'Moving', when: 'now', refund: 'none', noticeOn: '2026-12-10' });
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  assert.strictEqual(rec.cancels[0].opts.noticeAt.toISOString(), '2026-12-10T12:00:00.000Z');
+  assert.strictEqual(rec.cancels[0].opts.sendEmail, true);
+  const today = addContract({ status: 'active', envelope: { status: 'completed' }, billing: { status: 'active' }, signedAt: D('2026-12-01T12:00:00Z') });
+  await call('POST', `/${today._id}/cancel`, { confirm: 'CANCEL', reason: 'Moving', when: 'now', refund: 'none', noticeOn: '2026-12-17' });
+  assert.strictEqual(rec.cancels[1].opts.noticeAt.getTime(), NOW.getTime(), 'today: the exact time');
+  const plain = addContract({ status: 'active', envelope: { status: 'completed' }, billing: { status: 'active' } });
+  await call('POST', `/${plain._id}/cancel`, { confirm: 'CANCEL', reason: 'Moving', when: 'now', refund: 'none' });
+  assert.ok(!('noticeAt' in rec.cancels[2].opts));
+});
+
+t('POST /:id/cancel-email: staff send the cancellation email again (forced) once a cancellation is recorded; never before it is finished (R1-08)', async () => {
+  reset();
+  const live = addContract({ status: 'active', envelope: { status: 'completed' }, billing: { status: 'active' } });
+  let r = await call('POST', `/${live._id}/cancel-email`, {});
+  assert.strictEqual(r.status, 409);
+  assert.match(r.json.message, /no cancellation to confirm/);
+  // A portal request staff have not finished: the email goes out with it.
+  const asked = addContract({ status: 'active', envelope: { status: 'completed' }, billing: { status: 'active' }, cancel: { at: NOW, when: 'now', emailPending: true }, cancelRequest: { requestedAt: NOW, effective: 'today' } });
+  r = await call('POST', `/${asked._id}/cancel-email`, {});
+  assert.strictEqual(r.status, 409);
+  assert.match(r.json.message, /Finish the cancellation first/);
+  const held = addContract({ status: 'canceled', envelope: { status: 'completed' }, billing: { status: 'canceled' }, cancel: { at: NOW, when: 'now', emailPending: true } });
+  assert.strictEqual((await call('POST', `/${held._id}/cancel-email`, {})).status, 409);
+  assert.strictEqual(rec.cancelEmails.length, 0);
+  // Ended, the email failed: sent again (forced).
+  const ended = addContract({ status: 'canceled', envelope: { status: 'completed' }, billing: { status: 'canceled' }, cancel: { at: NOW, when: 'now', notified: false } });
+  r = await call('POST', `/${ended._id}/cancel-email`, {});
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  assert.deepStrictEqual(r.json.email, { ok: true });
+  assert.strictEqual(r.json.contract._id, String(ended._id));
+  assert.deepStrictEqual(rec.cancelEmails[0], { id: String(ended._id), opts: { force: true, variant: '', actor: 'user', actorName: 'staff.example' } });
+  // Replaced by a new agreement: the restart wording.
+  const replaced = addContract({ status: 'canceled', isCurrent: false, replacedBy: oid(), envelope: { status: 'completed' }, billing: { status: 'canceled' }, cancel: { at: NOW, when: 'now' } });
+  await call('POST', `/${replaced._id}/cancel-email`, {});
+  assert.strictEqual(rec.cancelEmails[1].opts.variant, 'restart');
+  // Scheduled for the period end: confirmed again; once Stripe no longer
+  // ends it (the cancellation was taken back), nothing to confirm.
+  const scheduled = addContract({ status: 'active', envelope: { status: 'completed' }, billing: { status: 'active', cancelAtPeriodEnd: true }, cancel: { at: NOW, when: 'period_end', notified: true } });
+  assert.strictEqual((await call('POST', `/${scheduled._id}/cancel-email`, {})).status, 200);
+  const revoked = addContract({ status: 'active', envelope: { status: 'completed' }, billing: { status: 'active', cancelAtPeriodEnd: false }, cancel: { at: NOW, when: 'period_end' } });
+  assert.strictEqual((await call('POST', `/${revoked._id}/cancel-email`, {})).status, 409);
+  // A send that fails is reported, not thrown.
+  hooks.cancelEmailResult = { ok: false, error: 'resend_not_configured' };
+  r = await call('POST', `/${ended._id}/cancel-email`, {});
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual(r.json.email, { ok: false, error: 'resend_not_configured' });
+  assert.strictEqual(rec.cancelEmails.length, 4);
+});
+
 t('POST /:id/monitoring-live: once, on a signed current agreement; the monitoring_started email; an earlier start day allowed', async () => {
   reset();
   const signed = (o = {}) => addContract({ status: 'active', envelope: { status: 'completed' }, billing: { status: 'active' }, signedAt: D('2026-12-01T12:00:00Z'), ...o });
@@ -1131,7 +1251,9 @@ t('POST /:id/copy-received: the day the copy was handed over (default today), re
 
 t('POST /:id/manual-signed: our signature and the copy date are required and recorded before the paper completion runs; put back when it fails', async () => {
   reset();
-  const c = addContract({ signingMode: 'paper', signingDetails: { concludedBy: 'Sam Example', representativeTitle: 'Sales manager' } });
+  // A paper agreement is recorded with the details it states (R6-02).
+  const details = { place: 'Client home, Anytown', solicitedBy: 'No one (you contacted us first)', negotiatedBy: 'Sam Example' };
+  const c = addContract({ signingMode: 'paper', signingDetails: { ...details, concludedBy: 'Sam Example', representativeTitle: 'Sales manager' } });
   const form = (fields, withFile = true) => {
     const fd = new FormData();
     if (withFile) fd.append('file', new Blob([Buffer.from('%PDF-1.4\n%fictional\n')], { type: 'application/pdf' }), 'signed.pdf');
@@ -1182,10 +1304,18 @@ t('POST /:id/manual-signed: our signature and the copy date are required and rec
   assert.strictEqual(call2.opts.note, 'Signed at the kitchen table');
   assert.ok(Buffer.isBuffer(call2.opts.pdfBuffer));
   // Without a name: the person who concluded the agreement.
-  const d2 = addContract({ signingMode: 'paper', signingDetails: { concludedBy: 'Sam Example' } });
+  const d2 = addContract({ signingMode: 'paper', signingDetails: { ...details, concludedBy: 'Sam Example', representativeTitle: 'Sales manager' } });
   const res = await fetch(`${base}/${d2._id}/manual-signed`, { method: 'POST', body: form({ ...base3, representativeSigned: 'yes', copyReceivedOn: '2026-12-16' }) });
   assert.strictEqual(res.status, 200);
   assert.strictEqual(rec.manual[2].seen.companySigner.name, 'Sam Example');
+  // A detail the agreement must state is missing: 400 naming it, nothing recorded.
+  const d3 = addContract({ signingMode: 'paper', signingDetails: { concludedBy: 'Sam Example' } });
+  const res3 = await fetch(`${base}/${d3._id}/manual-signed`, { method: 'POST', body: form({ ...base3, representativeSigned: 'yes', copyReceivedOn: '2026-12-16', representativeTitle: 'Sales manager' }) });
+  const body3 = await res3.json();
+  assert.strictEqual(res3.status, 400);
+  assert.deepStrictEqual([body3.error, body3.field], ['validation_failed', 'signingDetails.place']);
+  assert.strictEqual(rec.manual.length, 3, 'the completion never ran');
+  assert.strictEqual(((rowOf(d3).companySigner || {}).signStatus) || '', '', 'nothing recorded');
 });
 
 t('teardown', async () => {

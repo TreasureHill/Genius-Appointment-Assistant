@@ -964,7 +964,8 @@ function stubModels() {
     return { deletedCount: 1 };
   };
   BrandAsset.findOne = () => ({ select: () => ({ lean: async () => (routeState.asset ? { sha256: routeState.asset.sha256 } : null) }) });
-  AlarmContract.distinct = async () => routeState.inUse;
+  // inUse: the same list for every distinct() call, or (field, filter) => list.
+  AlarmContract.distinct = async (field, filter) => (typeof routeState.inUse === 'function' ? routeState.inUse(field, filter) : routeState.inUse);
   AlarmContract.exists = async () => (routeState.assigned ? { _id: 'x' } : null);
 }
 function restoreModels() {
@@ -1223,7 +1224,10 @@ t('PATCH /alarm/packages: 400 on bad rows, 400 when the signing form cannot offe
     assert.strictEqual(used.status, 409);
     assert.strictEqual(used.body.error, 'invalid_state');
     assert.deepStrictEqual(used.body.inUse, ['smart']);
-    assert.ok(/disable instead of removing/.test(used.body.message));
+    // Named by its label, with advice the owner can follow (the plan is in the list).
+    assert.deepStrictEqual(used.body.inUseLabels, ['S']);
+    assert.ok(/^“S” is still used by existing contracts, so it cannot be removed\. Switch it off instead/.test(used.body.message), used.body.message);
+    assert.ok(!/[!—]/.test(used.body.message), used.body.message);
     routeState.inUse = [];
     const ok = await quiet(() =>
       request('PATCH', '/api/settings/alarm/packages', {
@@ -1252,6 +1256,60 @@ t('PATCH /alarm/packages: 400 on bad rows, 400 when the signing form cannot offe
     assert.strictEqual(view.body.alarm.warnings.length, 1, view.body.alarm.warnings.join(' | '));
     assert.ok(/"Smart" must stay enabled/.test(view.body.alarm.warnings[0]), view.body.alarm.warnings[0]);
   } finally {
+    settingsRouter._deps.signableKeys = savedSignable;
+    pricing.resetToDefaults();
+  }
+});
+t('PATCH /alarm/packages: custom plans on contracts never block a save (R4-01); plans an open agreement still offers cannot be removed', async () => {
+  const savedSignable = settingsRouter._deps.signableKeys;
+  try {
+    settingsRouter._deps.signableKeys = () => null;
+    const catalog = [{ key: 'basic', label: 'Basic monitoring', unitCents: 2499 }, { key: 'smart', label: 'Smart home monitoring', unitCents: 3299 }];
+    // A client signed a custom plan (c_ key, no Settings entry): it shows up
+    // as a contract package, in open offers and in a sent price table.
+    const calls = [];
+    routeState.inUse = (field, filter) => {
+      calls.push({ field, filter });
+      if (field === 'package') return ['c_abc123'];
+      if (field === 'offer.key') return ['basic', 'c_abc123', 'c_def456'];
+      if (field === 'priceTable.package') return ['basic', 'c_zzz999'];
+      return [];
+    };
+    const same = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1300, taxLabel: 'HST' } }));
+    assert.strictEqual(same.status, 200, JSON.stringify(same.body));
+    // A tax-only change is saved too.
+    const tax = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(tax.status, 200, JSON.stringify(tax.body));
+    assert.strictEqual(routeState.doc.alarm.taxBps, 1500);
+    assert.strictEqual(pricing.getTax().taxBps, 1500);
+    // Adding a plan is saved too.
+    const added = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: [...catalog, { key: 'seasonal', label: 'Cottage seasonal', unitCents: 1999 }], taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(added.status, 200, JSON.stringify(added.body));
+    assert.deepStrictEqual(added.body.packages.map((p) => p.key), ['basic', 'smart', 'seasonal']);
+    // The offer and price-table checks only look at open agreements.
+    const offerCall = calls.find((c) => c.field === 'offer.key');
+    assert.deepStrictEqual(offerCall.filter.status, { $in: ['draft', 'sent'] });
+    assert.strictEqual(offerCall.filter.offer.$elemMatch.source, 'catalog');
+    assert.deepStrictEqual(calls.find((c) => c.field === 'priceTable.package').filter, { status: 'sent' });
+    // Removing a catalog plan a sent agreement still offers is refused, by name.
+    routeState.inUse = (field) => (field === 'priceTable.package' ? ['c_zzz999', 'seasonal'] : field === 'package' ? ['c_abc123'] : []);
+    const removed = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(removed.status, 409, JSON.stringify(removed.body));
+    assert.deepStrictEqual(removed.body.inUse, ['seasonal']);
+    assert.deepStrictEqual(removed.body.inUseLabels, ['Cottage seasonal']);
+    assert.ok(/^“Cottage seasonal” is still used by existing contracts/.test(removed.body.message), removed.body.message);
+    assert.deepStrictEqual(routeState.doc.alarm.packages.map((p) => p.key), ['basic', 'smart', 'seasonal'], 'nothing was saved');
+    // Switching it off instead is saved.
+    const off = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: [...catalog, { key: 'seasonal', label: 'Cottage seasonal', unitCents: 1999, enabled: false }], taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(off.status, 200, JSON.stringify(off.body));
+    // Two plans in use are listed together.
+    routeState.inUse = (field) => (field === 'package' ? ['smart', 'basic'] : []);
+    const both = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: [{ key: 'other', label: 'Other', unitCents: 1000 }] } }));
+    assert.strictEqual(both.status, 409);
+    assert.deepStrictEqual(both.body.inUse, ['basic', 'smart']);
+    assert.ok(/^“Basic monitoring” and “Smart home monitoring” are still used by existing contracts, so they cannot be removed\. Switch them off instead/.test(both.body.message), both.body.message);
+  } finally {
+    routeState.inUse = [];
     settingsRouter._deps.signableKeys = savedSignable;
     pricing.resetToDefaults();
   }

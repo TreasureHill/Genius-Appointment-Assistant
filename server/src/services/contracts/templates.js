@@ -347,14 +347,43 @@ function policyText(policy) {
   return `Your cancellation takes effect on the date you choose, which can be the same day. We do not charge you after that date. If you cancel part-way through a month you have paid for, we refund the unused days within ${AGREEMENT_LIMITS.refundDays} days.`;
 }
 
-// The refund promise in one line (cancel_requested): from a code
-// ('unused_days' / 'end_of_month' / 'none') or the caller's own sentence.
-function refundRuleText(rule, policy) {
+// The refund promise in one line (cancel_requested and the portal cancel
+// page, so both say the same): from a code (billing.customerCancelTerms) or
+// the caller's own sentence. cents = the amount, when known.
+//   statutory     an enforced statutory window was open at the notice
+//   review        a window the app does not enforce, or a late start nobody
+//                 has confirmed: staff decide, nothing is promised either way
+//   nothing_paid  cancelled before any payment
+//   period_end    service runs to the end of the period paid for
+//   unused_days / end_of_month / none   the agreement's refund rule
+function refundRuleText(rule, policy, { cents = 0 } = {}) {
   const r = S(rule).trim();
-  if (r === 'unused_days') return `Unused days you paid for are refunded within ${AGREEMENT_LIMITS.refundDays} days`;
-  if (r === 'end_of_month' || r === 'none') return 'The month you already paid for is not refunded; you are not charged again';
+  const amount = Number(cents) > 0 ? ` (${fmtCad(cents)})` : '';
+  if (r === 'statutory') return `Everything you paid${amount} is refunded within ${AGREEMENT_LIMITS.refundDays} days`;
+  if (r === 'review') return 'Our team checks your payments and confirms any refund by email';
+  if (r === 'nothing_paid') return 'You have not paid anything, so there is nothing to refund';
+  if (r === 'period_end') return 'Nothing is refunded: monitoring continues until the end of the period you paid for';
+  if (r === 'unused_days') return `Unused days you paid for${amount} are refunded within ${AGREEMENT_LIMITS.refundDays} days`;
+  if (r === 'end_of_month') return 'The rest of the month you already paid for is not refunded';
+  if (r === 'none') return 'Nothing is refunded';
   if (r) return r;
   return policy ? refundRuleText(policy) : '';
+}
+
+/**
+ * The sentence about further charges after a cancellation (pure; cancel
+ * emails and the portal cancel page): an overdue payment stays due (a
+ * cancellation never writes it off), otherwise nothing more is charged.
+ * @param {{openCents?: number, paid?: boolean, restart?: boolean}} [o]
+ *   paid false = nothing was ever paid; restart = a new agreement follows
+ * @returns {string}
+ */
+function chargeTextFor({ openCents = 0, paid = true, restart = false } = {}) {
+  const open = Math.round(Number(openCents) || 0);
+  if (open > 0) return `Your overdue payment of ${fmtCad(open)} is still due. Apart from it, you are not charged again.`;
+  if (restart) return '';
+  if (paid === false) return 'You have not paid anything, so nothing is charged or refunded.';
+  return 'You are not charged again.';
 }
 
 /**
@@ -362,9 +391,10 @@ function refundRuleText(rule, policy) {
  * @param {{refundKind?: string, refundCents?: number, refundStatus?: string, cardBrand?: string, cardLast4?: string}} cd
  */
 function refundTextFor(cd = {}) {
-  const kind = S(cd.refundKind);
+  // Any amount going back counts, whatever the kind: a charge taken after
+  // the client's notice is refunded even with "no refund".
   const cents = Math.round(Number(cd.refundCents) || 0);
-  if (!kind || kind === 'none' || cents <= 0) return '';
+  if (cents <= 0) return '';
   const amount = fmtCad(cents);
   const last4 = S(cd.cardLast4).trim();
   const brand = cap(S(cd.cardBrand).trim().toLowerCase());
@@ -536,6 +566,14 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
   const effectiveAt = fmtDate(effective, tz);
   const policy = cancelPolicyOf(c, alarmS);
   const endsAt = d.endsAt || b.endedAt || b.canceledAt || null;
+  // billing.cancelEmailData says whether anything was paid and whether
+  // monitoring ever ran; older callers fall back to the contract. When in
+  // doubt, assume it was (never claim "nothing paid" or skip the "your home
+  // will not be monitored" reminder on a guess).
+  const paidOnRecord =
+    Number(b.paidCount) > 0 || Boolean(b.firstPaidAt) || ['active', 'past_due', 'unpaid'].includes(S(b.status)) || ['active', 'past_due'].includes(S(c.status));
+  const cancelPaid = cd.paid != null ? Boolean(cd.paid) : paidOnRecord || Number(cd.refundCents) > 0;
+  const cancelMonitored = cd.monitored != null ? Boolean(cd.monitored) : Boolean(c.monitoringStartedAt) || cancelPaid;
 
   // Monitoring start (§8.6)
   const startedRaw = c.monitoringStartedAt || d.startedAt || null;
@@ -571,6 +609,10 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
   const setupStatus = S(alarm.setup && alarm.setup.status);
   const cr = c.cancelRequest || {};
   const what = S(d.what);
+  // The portal cancel request (cancel_requested): data from the portal route.
+  const requestToday = S(d.effective || cr.effective) === 'today';
+  const requestMonitored = d.monitored != null ? Boolean(d.monitored) : Boolean(c.monitoringStartedAt) || paidOnRecord;
+  const requestEffective = fmtDate(d.effectiveAt || cr.effectiveAt, tz);
 
   const ctx = {
     brand: { ...brand, logoUrl: `${env.appUrl}/api/brand/logo` },
@@ -700,9 +742,16 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
       isRestart: yes(cd.variant === 'restart' || d.variant === 'restart'),
       effectiveAt,
       whenText: effectiveAt ? `${scheduled ? 'Monitoring ends on' : 'Monitoring ended on'} ${effectiveAt}` : '',
-      refundAmount: Number(cd.refundCents) > 0 && S(cd.refundKind) !== 'none' ? fmtCad(cd.refundCents) : '',
+      refundAmount: Number(cd.refundCents) > 0 ? fmtCad(cd.refundCents) : '',
       refundText: refundTextFor({ ...cd, cardBrand: cd.cardBrand || b.pmBrand, cardLast4: cd.cardLast4 || b.pmLast4 }),
       initiatedBy: S(cd.initiatedBy || cc.initiatedBy),
+      // We end it (§3.1 initiatedBy 'company'): never "as requested".
+      byCompany: yes(S(cd.initiatedBy || cc.initiatedBy) === 'company'),
+      // Monitoring ever ran (else no "your home will not be monitored").
+      monitored: yes(cancelMonitored),
+      paid: yes(cancelPaid),
+      openAmount: Number(cd.openCents) > 0 ? fmtCad(cd.openCents) : '',
+      chargeText: chargeTextFor({ openCents: cd.openCents, paid: cancelPaid, restart: cd.variant === 'restart' || d.variant === 'restart' }),
     },
     privacy: { contact: S(alarmS.privacyContact).trim() || brand.email },
     billing: {
@@ -750,8 +799,14 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
       type: S(d.requestType),
       label: S(d.requestLabel).trim() || humanize(d.requestType),
       requestedAt: fmtDate(d.requestedAt || cr.requestedAt, tz),
-      effectiveAt: fmtDate(d.effectiveAt || cr.effectiveAt, tz),
-      refundRule: refundRuleText(d.refundRule, d.effectiveAt || cr.effectiveAt ? policy : ''),
+      effectiveAt: requestEffective,
+      refundRule: refundRuleText(d.refundRule, d.effectiveAt || cr.effectiveAt ? policy : '', { cents: d.refundCents }),
+      // Cancel today: monitoring has already stopped (no "before that date").
+      isToday: yes(requestToday),
+      endsText: requestToday ? 'Today' : requestEffective,
+      monitored: yes(requestMonitored),
+      openAmount: Number(d.openCents) > 0 ? fmtCad(d.openCents) : '',
+      chargeText: d.refundRule ? chargeTextFor({ openCents: d.openCents, paid: S(d.refundRule) !== 'nothing_paid' }) : '',
     },
     security: {
       what,
@@ -2066,6 +2121,9 @@ function sampleData(kind, { contract } = {}) {
           cardLast4: '4242',
           initiatedBy: 'customer',
           variant: '',
+          openCents: 0,
+          paid: true,
+          monitored: true,
         },
       };
     case 'admin_alert':
@@ -2083,7 +2141,15 @@ function sampleData(kind, { contract } = {}) {
     case 'request_received':
       return { requestType: 'question', requestLabel: 'A question about my account', requestedAt: new Date('2026-12-14T15:00:00Z') };
     case 'cancel_requested':
-      return { requestedAt: new Date('2026-12-14T15:00:00Z'), effectiveAt: new Date('2027-01-13T15:00:00Z'), refundRule: 'end_of_month' };
+      return {
+        requestedAt: new Date('2026-12-14T15:00:00Z'),
+        effectiveAt: new Date('2027-01-13T15:00:00Z'),
+        effective: 'period_end',
+        refundRule: 'period_end',
+        refundCents: 0,
+        openCents: 0,
+        monitored: true,
+      };
     case 'monitoring_started':
       return { startedAt: new Date('2026-12-13T15:00:00Z') };
     case 'payment_action':
@@ -2212,6 +2278,9 @@ const DESCRIPTIONS = {
   'cancel.policyText': 'The refund rule of this agreement',
   'cancel.effectiveAt': 'Date the cancellation takes effect (cancellation email)',
   'cancel.refundText': 'The refund sentence (cancellation email)',
+  'cancel.chargeText': 'What is still charged after the cancellation (cancellation email)',
+  'cancel.byCompany': 'We ended the agreement, not the client (use with {{#if}})',
+  'cancel.monitored': 'Monitoring ever ran for this agreement (use with {{#if}})',
   'privacy.contact': 'Privacy contact (Settings → Agreement & legal)',
   'billing.nextChargeDate': 'Next charge date',
   'billing.cardLast4': 'Last 4 digits of the card on file',
@@ -2420,6 +2489,7 @@ module.exports = {
   policyText,
   refundTextFor,
   refundRuleText,
+  chargeTextFor,
   scanTemplate,
   cleanPatch,
   parseVersion,

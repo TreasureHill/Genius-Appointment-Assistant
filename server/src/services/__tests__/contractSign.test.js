@@ -243,6 +243,17 @@ t('app delivery makes remote signers embedded (r<n>-<contractId>); in person is 
   );
 });
 
+t('signerName / signerEmail (R3-02): one value for the envelope, the company signer and every recipient view', () => {
+  assert.strictEqual(signers.signerName({ name: '  Jane\u00A0 \tExample ', email: 'J@Example.com' }), 'Jane Example');
+  assert.strictEqual(signers.signerName({ name: '   ', email: ' J@Example.com ' }), 'j@example.com');
+  assert.strictEqual(signers.signerEmail({ email: ' Jane@Example.COM ' }), 'jane@example.com');
+  assert.strictEqual(signers.signerEmail(null), '');
+  const built = signers.buildSigners([{ name: 'Jane\u00A0 Example', email: 'Jane@Example.com' }], { contractId: CID, embedded: true });
+  assert.deepStrictEqual([built[0].name, built[0].email], ['Jane Example', 'jane@example.com']);
+  const company = signers.companySignerSpec({ name: 'Sam  Staff', email: 'Sam@Example.com' }, { after: 1, contractId: CID });
+  assert.deepStrictEqual([company.name, company.email], ['Sam Staff', 'sam@example.com']);
+});
+
 // ===========================================================================
 group('delivery, turns and link states (pure)');
 
@@ -603,6 +614,16 @@ t('setup', async () => {
       return { url: 'https://demo.docusign.net/Signing/StartInSession.aspx?t=one-time' };
     },
     applyEnvelopeStatus: record('applyEnvelopeStatus'),
+    // In memory, the rule statusCheckFilter gives the database: nothing
+    // (Connect, poller, refresh, an earlier return) in the last 15 minutes.
+    claimStatusCheck: async (c, now) => {
+      const e = signState.contract.envelope;
+      const quietBefore = now.getTime() - signRouter.helpers.STATUS_CHECK_GAP_MS;
+      const due = String(e.id) === String(c.envelope.id) && [e.lastConnectAt, e.lastSyncedAt].every((d) => !d || new Date(d).getTime() < quietBefore);
+      signState.calls.push(['claimStatusCheck', due]);
+      if (due) e.lastSyncedAt = now;
+      return due;
+    },
     recordReview: record('recordReview'),
     requestCorrection: record('requestCorrection'),
     declineBySigner: record('declineBySigner'),
@@ -645,6 +666,22 @@ t('no-store on every answer; JSON only; a missing, forged or expired token answe
   const gone = await signCall('/review', { token: tokenFor(appContract(), 0) });
   assert.strictEqual(gone.status, 409);
   assert.strictEqual(gone.json.error, 'not_available');
+});
+
+t('a withdrawn agreement (R4-04): the link says the company withdrew it and how to reach us; other ended agreements keep the plain sentence plus the phone', async () => {
+  resetSign();
+  const c = appContract();
+  signState.contract = { ...appContract(), status: 'voided', envelope: { ...appContract().envelope, status: 'voided', voidedAt: NOW } };
+  for (const path of ['/review', '/view', '/document']) {
+    const r = await signCall(path, { token: tokenFor(c, 0) });
+    assert.deepStrictEqual([r.status, r.json.error], [409, 'not_available'], path);
+    assert.strictEqual(r.json.message, 'Acme Alarms withdrew this agreement, so it can no longer be signed. If you have a question, call us at 416-555-0100.', path);
+  }
+  const H = signRouter.helpers;
+  assert.strictEqual(H.unavailableMessage({ envelope: { status: 'declined' } }, { companyName: 'Acme Alarms', phone: '416-555-0100' }), 'This agreement can no longer be signed online. If you have a question, call us at 416-555-0100.');
+  assert.strictEqual(H.unavailableMessage({ envelope: { status: 'voided' } }, { email: 'hello@example.com' }), 'This agreement was withdrawn, so it can no longer be signed. If you have a question, email us at hello@example.com.');
+  assert.strictEqual(H.unavailableMessage({ envelope: { status: 'voided' } }, {}), 'This agreement was withdrawn, so it can no longer be signed.');
+  assert.ok(!/!/.test(H.unavailableMessage({ envelope: { status: 'voided' } }, { companyName: 'Acme Alarms', phone: '1' })));
 });
 
 t('/review: plans with price + HST = total, the plan choice for recipient 1 only, whose turn; never another signer\'s email or DocuSign ids', async () => {
@@ -738,7 +775,20 @@ t('/view: DocuSign says out of sequence → waiting; DocuSign not configured →
   };
 });
 
-t('/return: not finished; signed_pending within the 3-check budget (+0, +10, +30 s); then waiting_for_others / signed / declined', async () => {
+t('/view (R3-02): DocuSign gets exactly the name and email the envelope was created with, also for an envelope sent before the fix', async () => {
+  // Stored as typed: a non-breaking and a double space, a capitalised email
+  // with a stray space. The envelope has buildSigners' values.
+  const stored = appContract({ purchasers: [signer(1, 'Jane\u00A0 Example', ' Jane@Example.com'), signer(2, 'John\tExample', 'john@example.com')] });
+  const onEnvelope = signers.buildSigners(stored.purchasers, { contractId: CID, embedded: true });
+  resetSign(stored);
+  const ok = await signCall('/view', { token: tokenFor(stored, 0) });
+  assert.strictEqual(ok.status, 200, JSON.stringify(ok.json));
+  const [, , a] = callsOf('createRecipientView')[0];
+  assert.deepStrictEqual({ name: a.name, email: a.email, clientUserId: a.clientUserId }, { name: onEnvelope[0].name, email: onEnvelope[0].email, clientUserId: onEnvelope[0].clientUserId });
+  assert.deepStrictEqual([a.name, a.email], ['Jane Example', 'jane@example.com']);
+});
+
+t('/return: not finished; signed_pending re-read within the page budget (+0, +10, +30 s); DocuSign asked once at most; then waiting_for_others / signed / declined', async () => {
   const c = appContract();
   resetSign();
   const token = tokenFor(c, 0);
@@ -746,7 +796,8 @@ t('/return: not finished; signed_pending within the 3-check budget (+0, +10, +30
   assert.deepStrictEqual(cancel.json, { state: 'not_finished' });
   assert.strictEqual(callsOf('applyEnvelopeStatus').length, 0);
 
-  // Signed in DocuSign, not in the mirror yet: one check now, the next in 10 s.
+  // Signed in DocuSign, not in our copy yet, nothing has checked this
+  // envelope for 15 minutes: one check now, the page re-reads in 10 s.
   const first = await signCall('/return', { token, event: 'signing_complete' });
   assert.deepStrictEqual(first.json, { state: 'signed_pending', checksLeft: 2, retryAfter: 10 });
   assert.strictEqual(callsOf('applyEnvelopeStatus').length, 1);
@@ -756,16 +807,14 @@ t('/return: not finished; signed_pending within the 3-check budget (+0, +10, +30
   const early = await signCall('/return', { token, event: 'signing_complete' });
   assert.deepStrictEqual(early.json, { state: 'signed_pending', checksLeft: 2, retryAfter: 8 });
   assert.strictEqual(callsOf('applyEnvelopeStatus').length, 1);
-  // The second check finds Jane signed: John is next.
+  // Connect brings Jane's signature; the re-read at +10 s finds it (DocuSign
+  // is not asked again): John is next.
   signState.now = new Date(NOW.getTime() + 10000);
-  signRouter._deps.applyEnvelopeStatus = async (...args) => {
-    signState.calls.push(['applyEnvelopeStatus', ...args]);
-    signState.contract.purchasers[0].signStatus = 'completed';
-    return { ok: true };
-  };
+  signState.contract.purchasers[0].signStatus = 'completed';
+  signState.contract.envelope.lastConnectAt = new Date(NOW.getTime() + 6000);
   const later = await signCall('/return', { token, event: 'signing_complete' });
   assert.deepStrictEqual(later.json, { state: 'waiting_for_others', waitingFor: 'John' });
-  signRouter._deps.applyEnvelopeStatus = record('applyEnvelopeStatus');
+  assert.strictEqual(callsOf('applyEnvelopeStatus').length, 1);
 
   // The whole envelope completed: signed, without asking DocuSign.
   resetSign(appContract({ envelope: { ...c.envelope, status: 'completed' } }));
@@ -784,6 +833,62 @@ t('/return: not finished; signed_pending within the 3-check budget (+0, +10, +30
   // A decline DocuSign has not confirmed yet: not finished.
   resetSign();
   assert.deepStrictEqual((await signCall('/return', { token, event: 'decline' })).json, { state: 'not_finished' });
+});
+
+t('/return (R3-03): one DocuSign status request per envelope per 15 minutes, shared with Connect, the poller and the other signer; the page still re-reads our copy', async () => {
+  const c = appContract();
+  const at = (s) => new Date(NOW.getTime() + s * 1000);
+  const ask = async (i, s) => {
+    signState.now = at(s);
+    return (await signCall('/return', { token: tokenFor(c, i), event: 'signing_complete' })).json;
+  };
+  // Three returns within 40 s (+0, +10, +30 s), Connect quiet: DocuSign once.
+  resetSign();
+  for (const [s, left] of [[0, 2], [10, 1], [30, 0]]) assert.strictEqual((await ask(0, s)).checksLeft, left);
+  assert.strictEqual(callsOf('applyEnvelopeStatus').length, 1);
+  // A reload after the page budget's 10-minute window: a new re-read budget,
+  // still no DocuSign request inside the 15 minutes.
+  assert.strictEqual((await ask(0, 11 * 60)).checksLeft, 2);
+  assert.strictEqual(callsOf('applyEnvelopeStatus').length, 1);
+  // The other signer's return is the same envelope: no request either.
+  assert.strictEqual((await ask(1, 11 * 60 + 5)).state, 'signed_pending');
+  assert.strictEqual(callsOf('applyEnvelopeStatus').length, 1);
+  // 15 quiet minutes after the check: one more.
+  await ask(0, 15 * 60 + 1);
+  assert.strictEqual(callsOf('applyEnvelopeStatus').length, 2);
+
+  // Connect heard from DocuSign 2 minutes ago: never asked.
+  resetSign(appContract({ envelope: { ...c.envelope, lastConnectAt: at(-120) } }));
+  for (const s of [0, 10, 30]) assert.strictEqual((await ask(0, s)).state, 'signed_pending');
+  assert.strictEqual(callsOf('applyEnvelopeStatus').length, 0);
+  // The poller (or a staff refresh) checked 14 minutes ago: never asked.
+  resetSign(appContract({ envelope: { ...c.envelope, lastSyncedAt: at(-14 * 60) } }));
+  await ask(0, 0);
+  assert.strictEqual(callsOf('applyEnvelopeStatus').length, 0);
+  // Checked 16 minutes ago, Connect quiet as long: asked once.
+  resetSign(appContract({ envelope: { ...c.envelope, lastSyncedAt: at(-16 * 60), lastConnectAt: at(-20 * 60) } }));
+  await ask(0, 0);
+  await ask(0, 10);
+  assert.strictEqual(callsOf('applyEnvelopeStatus').length, 1);
+  // DocuSign not configured: never asked, never claimed.
+  resetSign();
+  signState.configured = false;
+  assert.strictEqual((await ask(0, 0)).state, 'signed_pending');
+  assert.strictEqual(callsOf('claimStatusCheck').length, 0);
+});
+
+t('statusCheckFilter: the poller\'s quiet rule as one compare-and-set on this envelope (15 minutes since Connect and since any check)', () => {
+  const f = signRouter.helpers.statusCheckFilter(appContract(), NOW);
+  const quietBefore = new Date(NOW.getTime() - 15 * 60 * 1000);
+  assert.deepStrictEqual(f, {
+    _id: CID,
+    'envelope.id': 'env-app-1',
+    $and: [
+      { $or: [{ 'envelope.lastConnectAt': null }, { 'envelope.lastConnectAt': { $lt: quietBefore } }] },
+      { $or: [{ 'envelope.lastSyncedAt': null }, { 'envelope.lastSyncedAt': { $lt: quietBefore } }] },
+    ],
+  });
+  assert.strictEqual(signRouter.helpers.STATUS_CHECK_GAP_MS, docusignPoller.QUIET_MS);
 });
 
 t('/correction: the text is required; 5 a day per agreement; otherwise a portal request', async () => {
@@ -1153,6 +1258,126 @@ t('countersign: only once every client has signed, only by the representative re
     current = directContract({ companySigner: undefined });
     assert.strictEqual((await post()).status, 409);
     assert.strictEqual(views.length, 1);
+  } finally {
+    docusign.createRecipientView = savedView;
+    Object.assign(d, saved);
+    if (server) await new Promise((r) => server.close(r));
+  }
+});
+
+t('change who countersigns (R3-04): administrators only; the service corrects DocuSign, then only the new representative can open the countersignature', async () => {
+  const d = contractsRouter._deps;
+  const saved = { ...d };
+  const changes = [];
+  const views = [];
+  let current = directContract();
+  let user = { id: 'u-1', username: 'sam', name: 'Sam Staff', role: 'member', admin: false };
+  const savedView = docusign.createRecipientView;
+  let server = null;
+  try {
+    Object.assign(d, {
+      AlarmContract: () => ({ findById: () => q(structuredClone(current)) }),
+      logContractEvent: async () => {},
+      detail: async () => ({ contract: structuredClone(current) }),
+      envelopeSync: () => ({
+        changeCompanySigner: async (id, o) => {
+          changes.push([String(id), o]);
+          current = directContract({ companySigner: { ...current.companySigner, name: 'Robin Example', email: 'robin@example.com', userId: 'u-9', title: o.title } });
+          return {};
+        },
+      }),
+    });
+    docusign.createRecipientView = async (envelopeId, a) => {
+      views.push([envelopeId, a]);
+      return { url: 'https://demo.docusign.net/Signing/countersign' };
+    };
+    const app = express();
+    app.use(express.json());
+    app.use((req, res, next) => {
+      req.user = user;
+      next();
+    });
+    app.use('/api/contracts', contractsRouter);
+    server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}/api/contracts/${DIRECT_ID}`;
+    const post = async (path, body = {}) => {
+      const res = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      return { status: res.status, json: await res.json() };
+    };
+
+    const staff = await post('/countersigner', { userId: 'u-9' });
+    assert.deepStrictEqual([staff.status, staff.json.error], [403, 'forbidden']);
+    assert.strictEqual(changes.length, 0);
+
+    user = { id: 'u-7', username: 'admin.example', name: 'Avery Admin', role: 'admin', admin: true };
+    const missing = await post('/countersigner', {});
+    assert.deepStrictEqual([missing.status, missing.json.error, missing.json.field], [400, 'validation_failed', 'userId']);
+    const changed = await post('/countersigner', { userId: 'u-9', title: 'Office manager' });
+    assert.strictEqual(changed.status, 200, JSON.stringify(changed.json));
+    assert.deepStrictEqual(changes, [[DIRECT_ID, { userId: 'u-9', title: 'Office manager', by: 'admin.example' }]]);
+    assert.strictEqual(changed.json.contract.companySigner.name, 'Robin Example');
+
+    // The identity rule is unchanged: the first representative is now refused,
+    // the new one opens the embedded signing.
+    user = { id: 'u-1', username: 'sam', name: 'Sam Staff', role: 'member', admin: false };
+    const old = await post('/countersign');
+    assert.strictEqual(old.status, 409);
+    assert.ok(/Only Robin Example can countersign/.test(old.json.message), old.json.message);
+    user = { id: 'u-9', username: 'robin', name: 'Robin Example', role: 'member', admin: false };
+    const now = await post('/countersign');
+    assert.strictEqual(now.status, 200, JSON.stringify(now.json));
+    assert.deepStrictEqual([views.length, views[0][1].name, views[0][1].email], [1, 'Robin Example', 'robin@example.com']);
+  } finally {
+    docusign.createRecipientView = savedView;
+    Object.assign(d, saved);
+    if (server) await new Promise((r) => server.close(r));
+  }
+});
+
+t('in-person signing view (R3-02): the staff screen opens DocuSign with the name and email on the envelope, also for one sent before the fix', async () => {
+  const d = contractsRouter._deps;
+  const saved = { ...d };
+  const views = [];
+  const savedView = docusign.createRecipientView;
+  const table = appContract({
+    _id: DIRECT_ID,
+    signingMode: 'in_person',
+    purchasers: [
+      signer(1, 'Jane\u00A0 Example', 'Jane@Example.com', { clientUserId: `${DIRECT_ID}-1` }),
+      signer(2, 'John Example', 'john@example.com', { clientUserId: `${DIRECT_ID}-2` }),
+    ],
+  });
+  let server = null;
+  try {
+    Object.assign(d, {
+      AlarmContract: () => ({ findById: () => q(structuredClone(table)) }),
+      logContractEvent: async () => {},
+    });
+    docusign.createRecipientView = async (envelopeId, a) => {
+      views.push([envelopeId, a]);
+      return { url: 'https://demo.docusign.net/Signing/table' };
+    };
+    const app = express();
+    app.use(express.json());
+    app.use((req, res, next) => {
+      req.user = { id: 'u-1', username: 'sam', name: 'Sam Staff', role: 'admin' };
+      next();
+    });
+    app.use('/api/contracts', contractsRouter);
+    server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/contracts/${DIRECT_ID}/signing-view`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    const json = await res.json();
+    assert.strictEqual(res.status, 200, JSON.stringify(json));
+    const onEnvelope = signers.buildSigners(table.purchasers, { mode: 'in_person', contractId: DIRECT_ID });
+    const [, a] = views[0];
+    assert.deepStrictEqual({ name: a.name, email: a.email }, { name: onEnvelope[0].name, email: onEnvelope[0].email });
+    assert.deepStrictEqual([a.name, a.email, a.authenticationMethod], ['Jane Example', 'jane@example.com', 'none']);
   } finally {
     docusign.createRecipientView = savedView;
     Object.assign(d, saved);

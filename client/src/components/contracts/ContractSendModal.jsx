@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { api } from '../../api';
 import { useAuth } from '../../auth.jsx';
 import OfferBuilder, { cleanOffer, initialOffer, offerFromContract, offerProblems, offerRowName, offerRowPrice } from './OfferBuilder.jsx';
+import { DETAIL_FIELDS, DETAIL_LIMITS, NOT_SOLICITED, contactedUsFirst, detailProblems, rememberTitle, rememberedTitle, withDetailDefaults } from './directDetails.js';
 import { Choice, Dialog, FieldError, Icon, Notice, fieldErrors, pdfBlobUrl } from './detail/parts.jsx';
 import { OFFICE_TZ, ROLE_LABEL, openAfter, priceLine, pricingFromAlarm, sentence, taxCentsFor, toDateInput } from './fmt.js';
 import { staffErr } from './detail/errors.js';
@@ -27,10 +28,13 @@ import { staffErr } from './detail/errors.js';
 // Shown before sending: the plans offered (OfferBuilder), how it is signed,
 // how the signing links go out and why (detail.signing.delivery, else
 // Settings signingEmailEffective / signingEmailNote), the details the law
-// asks for on agreements made in person (§7.4), and a preview of the
-// agreement PDF. A send that cannot work (DocuSign not set up, the new
-// agreement not published for a custom client) is disabled with the reason;
-// the server's answers are shown in plain words if it happens anyway.
+// asks for on agreements made in person (§7.4: all required before a send or
+// a paper record, the names and job title start from the signed-in user;
+// directDetails.js), and a preview of the agreement PDF. A paper copy is
+// recorded as signed for us by the person who completes the agreement. A
+// send that cannot work (DocuSign not set up, the new agreement not
+// published for a custom client) is disabled with the reason; the server's
+// answers are shown in plain words if it happens anyway.
 //
 // Props:
 //   lot       — the lot (buyers, model, address, closing, project) for a lot
@@ -48,18 +52,9 @@ const MAX_PEOPLE = 3;
 const MAX_PDF_BYTES = 15 * 1024 * 1024;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const POSTAL_RE = /^[A-Za-z]\d[A-Za-z][ -]?\d[A-Za-z]\d$/;
-const DETAIL_LIMITS = Object.freeze({ place: 120, solicitedBy: 80, negotiatedBy: 80, concludedBy: 80, representativeTitle: 80 });
 const EMPTY_DETAILS = Object.freeze({ place: '', solicitedBy: '', negotiatedBy: '', concludedBy: '', representativeTitle: '', negotiatedInPerson: false });
-// Same words as the New client wizard.
-const DETAIL_FIELDS = [
-  { key: 'place', label: 'Where it is signed', hint: 'For example, the client’s home in Toronto.' },
-  { key: 'solicitedBy', label: 'Who first contacted the client', hint: 'Leave empty if the client contacted us first.' },
-  { key: 'negotiatedBy', label: 'Who explained the agreement' },
-  { key: 'representativeTitle', label: 'Their job title' },
-  { key: 'concludedBy', label: 'Who completes the agreement for us', hint: 'Leave empty to use the name of the person who signs for the company.' },
-];
-// Who explained it and their title share a row; the others are full width.
-const WIDE_DETAILS = new Set(['place', 'solicitedBy', 'concludedBy']);
+// Who completes it and their job title share a row; the others are full width.
+const WIDE_DETAILS = new Set(['place', 'solicitedBy', 'negotiatedBy']);
 const MODE_META = {
   remote: { title: 'Remote', line: 'Each person signs on their own phone or computer, one after the other.' },
   in_person: { title: 'In person', line: 'Each person signs on this device with you. Then you sign for the company.' },
@@ -225,9 +220,10 @@ export default function ContractSendModal({ lot, contract, detail, alarm: alarmP
   const [form, setForm] = useState(null);
   const [loadErr, setLoadErr] = useState('');
   const [saveToLotChecked, setSaveToLot] = useState(true);
-  const [paper, setPaper] = useState(() => ({ file: null, plan: '', signedAt: officeDay(), copyOn: officeDay(), repSigned: false, repName: '', repTitle: '', note: '' }));
+  const [paper, setPaper] = useState(() => ({ file: null, plan: '', signedAt: officeDay(), copyOn: officeDay(), repSigned: false, note: '' }));
   const [busy, setBusy] = useState('');
-  const [tried, setTried] = useState(false);
+  // '' | 'draft' (save or preview: the agreement details may wait) | 'final' (send or record)
+  const [tried, setTried] = useState('');
   const [serverFields, setServerFields] = useState({});
   const [err, setErr] = useState(null); // {code, text, consentUrl}
   const savedRef = useRef(null);
@@ -270,19 +266,18 @@ export default function ContractSendModal({ lot, contract, detail, alarm: alarmP
     if (form || !alarm || !sourceReady) return;
     const c = det ? det.contract : null;
     const mode = c ? c.signingMode : alarm.defaultSigningMode;
-    const next = {
+    const stored = {
       people: peopleFrom(lot, c),
       property: propertyFrom(type, lot, c),
       offer: c ? offerFromContract(c, catalog) : initialOffer(catalog, alarm.offerDefaults),
       mode: MODES.includes(mode) ? mode : 'remote',
       details: { ...EMPTY_DETAILS, ...((c && c.signingDetails) || {}) },
     };
-    setForm(next);
-    savedRef.current = c ? snapshot(partsOf(next, type).parts) : null;
-    // The company's signer on a paper copy: the agreement details, else the
-    // signed-in user (what the server uses when these are left empty).
-    const sd = (c && c.signingDetails) || {};
-    setPaper((p) => ({ ...p, repName: p.repName || sd.concludedBy || (user && user.name) || '', repTitle: p.repTitle || sd.representativeTitle || '' }));
+    // What the draft holds now, so the defaults below count as a change.
+    savedRef.current = c ? snapshot(partsOf(stored, type).parts) : null;
+    // Agreement details the draft lacks start from the signed-in user (who
+    // explained it, who completes it, the job title they last used).
+    setForm({ ...stored, details: withDetailDefaults(stored.details, { staffName: user && user.name, title: rememberedTitle(user) }) });
   }, [alarm, sourceReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const today = officeDay();
@@ -292,12 +287,20 @@ export default function ContractSendModal({ lot, contract, detail, alarm: alarmP
   const { rows: bodyRows } = form ? partsOf(form, type) : { rows: [] };
   const offerRows = form ? form.offer : [];
   const planUid = paper.plan && offerRows.some((r) => r._uid === paper.plan) ? paper.plan : offerRows.length === 1 ? offerRows[0]._uid : '';
+  // The job title a user gives themself starts their next agreement.
+  const concludedBy = form ? form.details.concludedBy : '';
+  const repTitle = form ? form.details.representativeTitle : '';
+  useEffect(() => {
+    if (direct) rememberTitle(user, { concludedBy, representativeTitle: repTitle });
+  }, [direct, concludedBy, repTitle]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const localProblems = form ? formProblems(form, type, bodyRows) : [];
   const offerLocal = form ? offerProblems(form.offer, catalog) : [];
   const paperLocal = isPaper ? paperProblems(paper, planUid, today) : [];
+  // A direct agreement is sent or recorded only with every detail it prints.
+  const detailsLocal = direct ? detailProblems(form.details) : [];
   const shown = {};
-  if (tried) for (const p of [...localProblems, ...paperLocal]) if (!shown[p.field]) shown[p.field] = p.message;
+  if (tried) for (const p of [...localProblems, ...(tried === 'final' ? detailsLocal : []), ...paperLocal]) if (!shown[p.field]) shown[p.field] = p.message;
   for (const [k, v] of Object.entries(serverFields)) if (!k.startsWith('offer')) shown[k] = shown[k] || v;
   const offerServer = Object.entries(serverFields)
     .filter(([k]) => k === 'offer' || k.startsWith('offer.'))
@@ -421,8 +424,8 @@ export default function ContractSendModal({ lot, contract, detail, alarm: alarmP
     return { detail: out, offer: afterSave(out, parts) };
   }
 
-  function showProblems(list) {
-    setTried(true);
+  function showProblems(list, stage = 'draft') {
+    setTried((t) => (t === 'final' ? t : stage));
     if (list.length) {
       setErr({ code: 'local', text: list.length === 1 ? sentence(list[0].message) : 'Nothing was saved yet. Check the marked fields.' });
       setTimeout(() => focusField(list[0].field), 0);
@@ -486,7 +489,7 @@ export default function ContractSendModal({ lot, contract, detail, alarm: alarmP
   };
 
   const send = () => {
-    if (showProblems(draftProblems())) return;
+    if (showProblems([...draftProblems(), ...detailsLocal], 'final')) return;
     run('send', async () => {
       let out;
       if (!contractId) {
@@ -505,7 +508,7 @@ export default function ContractSendModal({ lot, contract, detail, alarm: alarmP
   };
 
   const recordPaper = () => {
-    if (showProblems([...draftProblems(), ...paperLocal])) return;
+    if (showProblems([...draftProblems(), ...detailsLocal, ...paperLocal], 'final')) return;
     run('paper', async () => {
       const saved = await saveDraft();
       const idx = form.offer.findIndex((r) => r._uid === planUid);
@@ -521,8 +524,9 @@ export default function ContractSendModal({ lot, contract, detail, alarm: alarmP
       fd.append('signedAt', paper.signedAt);
       fd.append('representativeSigned', 'true');
       fd.append('copyReceivedOn', paper.copyOn);
-      if (line(paper.repName)) fd.append('representativeName', line(paper.repName).slice(0, 120));
-      if (line(paper.repTitle)) fd.append('representativeTitle', line(paper.repTitle).slice(0, 80));
+      // Signed for us by the person who completes the agreement (details above).
+      fd.append('representativeName', line(form.details.concludedBy).slice(0, DETAIL_LIMITS.concludedBy));
+      fd.append('representativeTitle', line(form.details.representativeTitle).slice(0, DETAIL_LIMITS.representativeTitle));
       if (paper.note.trim()) fd.append('note', paper.note.trim().slice(0, 2000));
       let out;
       try {
@@ -738,7 +742,7 @@ export default function ContractSendModal({ lot, contract, detail, alarm: alarmP
                 taxBps={pricing.taxBps}
                 taxLabel={pricing.taxLabel}
                 problems={offerServer}
-                showErrors={tried}
+                showErrors={Boolean(tried)}
                 disabled={disabledAll}
                 heading="Plans to offer"
               />
@@ -780,31 +784,48 @@ export default function ContractSendModal({ lot, contract, detail, alarm: alarmP
                 <h3 className="cd-send-h" id={`${uid}-sd-h`}>
                   Agreement details
                 </h3>
-                <p className="cd-send-intro">The law asks for these on agreements made in person. They are printed on the agreement. Leave a field empty if it does not apply.</p>
+                <p className="cd-send-intro">
+                  The law asks for these on agreements made in person. They are printed on the agreement, so each one is needed before it is {isPaper ? 'recorded' : 'sent'}.
+                </p>
                 <div className="cd-edit-fields">
                   {DETAIL_FIELDS.map((d) => {
                     const field = `signingDetails.${d.key}`;
                     const hintId = d.hint ? `${fieldId(field)}-hint` : undefined;
+                    const firstContact = d.key === 'solicitedBy' && contactedUsFirst(form.details);
+                    const setDetail = (v) => {
+                      update((f) => ({ ...f, details: { ...f.details, [d.key]: v } }));
+                      clearField(field);
+                    };
                     return (
                       <div key={d.key} className={WIDE_DETAILS.has(d.key) ? 'is-wide' : undefined}>
-                        <label htmlFor={fieldId(field)}>{d.label} (optional)</label>
-                        <input
-                          id={fieldId(field)}
-                          value={form.details[d.key] || ''}
-                          maxLength={DETAIL_LIMITS[d.key]}
-                          autoComplete="off"
-                          aria-invalid={shown[field] ? 'true' : undefined}
-                          aria-describedby={[hintId, shown[field] ? `${fieldId(field)}-err` : ''].filter(Boolean).join(' ') || undefined}
-                          onChange={(e) => {
-                            const v = e.target.value;
-                            update((f) => ({ ...f, details: { ...f.details, [d.key]: v } }));
-                            clearField(field);
-                          }}
-                        />
-                        {d.hint && (
-                          <div className="cd-hint" id={hintId}>
-                            {d.hint}
-                          </div>
+                        {!firstContact && (
+                          <>
+                            <label htmlFor={fieldId(field)}>{d.label}</label>
+                            <input
+                              id={fieldId(field)}
+                              value={form.details[d.key] || ''}
+                              maxLength={DETAIL_LIMITS[d.key]}
+                              autoComplete="off"
+                              aria-required="true"
+                              aria-invalid={shown[field] ? 'true' : undefined}
+                              aria-describedby={[hintId, shown[field] ? `${fieldId(field)}-err` : ''].filter(Boolean).join(' ') || undefined}
+                              onChange={(e) => setDetail(e.target.value)}
+                            />
+                            {d.hint && (
+                              <div className="cd-hint" id={hintId}>
+                                {d.hint}
+                              </div>
+                            )}
+                          </>
+                        )}
+                        {d.key === 'solicitedBy' && (
+                          <label className="cd-check">
+                            <input type="checkbox" checked={firstContact} onChange={(e) => setDetail(e.target.checked ? NOT_SOLICITED : '')} />
+                            <span className="cd-check-text">
+                              The client contacted us first
+                              <span className="cd-hint">Nobody approached them about this service. The agreement then says “{NOT_SOLICITED}”.</span>
+                            </span>
+                          </label>
                         )}
                         <FieldError id={`${fieldId(field)}-err`}>{shown[field]}</FieldError>
                       </div>
@@ -884,19 +905,11 @@ export default function ContractSendModal({ lot, contract, detail, alarm: alarmP
                         onChange={(e) => (setPaper((p) => ({ ...p, repSigned: e.target.checked })), clearField('representativeSigned'))}
                       />
                       <span className="cd-check-text">
-                        Our representative signed the agreement
-                        <span className="cd-hint">Required. The paper copy must carry the company’s signature too.</span>
+                        {line(form.details.concludedBy) ? `${line(form.details.concludedBy)} signed it for us` : 'Our representative signed the agreement'}
+                        <span className="cd-hint">Required. The paper copy must carry the company’s signature too, from the person who completes the agreement for us.</span>
                       </span>
                     </label>
                     <FieldError id={`${fieldId('representativeSigned')}-err`}>{shown.representativeSigned}</FieldError>
-                  </div>
-                  <div>
-                    <label htmlFor={`${uid}-repName`}>Who signed for us (optional)</label>
-                    <input id={`${uid}-repName`} value={paper.repName} maxLength={120} autoComplete="off" onChange={(e) => setPaper((p) => ({ ...p, repName: e.target.value }))} />
-                  </div>
-                  <div>
-                    <label htmlFor={`${uid}-repTitle`}>Their job title (optional)</label>
-                    <input id={`${uid}-repTitle`} value={paper.repTitle} maxLength={80} autoComplete="off" onChange={(e) => setPaper((p) => ({ ...p, repTitle: e.target.value }))} />
                   </div>
                   <div className="is-wide">
                     <label htmlFor={`${uid}-note`}>Note (optional)</label>

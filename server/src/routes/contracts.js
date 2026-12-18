@@ -19,6 +19,7 @@ const metrics = require('../services/contracts/metrics');
 const envelopeSync = require('../services/contracts/envelopeSync');
 const agreementPdf = require('../services/contracts/agreementPdf');
 const docusign = require('../services/contracts/docusign');
+const signersLib = require('../services/contracts/signers');
 const billing = require('../services/contracts/billing');
 const stripeClient = require('../services/contracts/stripeClient');
 const portalTokens = require('../services/contracts/portalTokens');
@@ -155,6 +156,11 @@ const ALARM_DOCUMENT_ALIASES = {
 const ALARM_DOCUMENT_REF = { code_sheet: 'codeSheet', welcome_packet: 'welcomePacket' };
 
 const who = (req) => (req.user && req.user.username) || '';
+// Where a staff request came from, for the audit of contacts and codes.
+const clientMeta = (req) => ({ ip: String(req.ip || '').slice(0, 64), userAgent: String((req.get && req.get('user-agent')) || '').slice(0, 200) });
+// The setup routes' shared guards and audit (routes/contractSetup.js
+// router.setup), loaded lazily: that router is mounted next to this one.
+const setupRoutes = () => require('./contractSetup');
 const str = (v, max = 200) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').trim().slice(0, max);
 // Own-key lookup for request-controlled keys ('constructor', 'toString' must not resolve).
 const own = (obj, key) => (typeof key === 'string' && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined);
@@ -583,6 +589,47 @@ function portalUserView(u, now) {
   };
 }
 
+// Emergency contacts and responder notes on the contract page (§4.4): full
+// values come from the audited GET /:id/setup. The page edits the call list
+// of a draft or of an agreement out for signature on this payload
+// (AlarmAccountCard), so there the list stays whole and GET /:id audits the
+// read like /setup (contactsShownInFull); otherwise each contact is masked as
+// in the portal (name, relationship, last 4 digits, first letter of the
+// email, keys). The notes never come here: hasNotes says whether there are
+// any and notesMark (a keyed hash) changes when they do.
+function contactsShownInFull(c) {
+  const a = (c && c.alarm) || {};
+  const setup = a.setup || {};
+  return ['draft', 'sent'].includes(c && c.status) && !setup.purgedAt && Array.isArray(a.callList) && a.callList.length > 0;
+}
+
+/** The contract as the staff page gets it (pure): contacts masked unless editable here, no notes. */
+function staffAlarmView(contract) {
+  const a = contract && contract.alarm;
+  if (!a || typeof a !== 'object') return contract;
+  const setup = a.setup || {};
+  const list = Array.isArray(a.callList) ? a.callList : [];
+  const full = ['draft', 'sent'].includes(contract.status) && !setup.purgedAt;
+  const callList = full
+    ? list
+    : list.map((row) => {
+        const r = row || {};
+        return {
+          ...(r._id ? { _id: r._id } : {}),
+          name: String(r.name || ''),
+          relationship: String(r.relationship || ''),
+          phone: setupRules.maskPhone(r.phone),
+          email: setupRules.maskEmail(r.email),
+          hasKeys: r.hasKeys === true,
+          masked: true,
+        };
+      });
+  const notes = String(setup.notes || '');
+  const { notes: _hidden, ...setupRest } = setup;
+  const notesMark = notes ? crypto.createHmac('sha256', String(env.jwtSecret || 'notes')).update(notes).digest('hex').slice(0, 16) : '';
+  return { ...contract, alarm: { ...a, callList, setup: { ...setupRest, hasNotes: Boolean(notes.trim()), notesMark } } };
+}
+
 async function detail(id) {
   const now = new Date();
   const contract = await AlarmContract.findById(id)
@@ -611,7 +658,7 @@ async function detail(id) {
   const alarm = (setting && setting.alarm) || {};
   const statutoryNow = statutory.statutoryStatus(contract, { now });
   return {
-    contract,
+    contract: staffAlarmView(contract),
     // Words from the pricing snapshot (what the homeowner signed; configured
     // labels for legacy snapshots; a custom plan's own name) so the page
     // never hard-codes package names or "HST".
@@ -648,6 +695,10 @@ async function detail(id) {
     signing: {
       delivery: envelopeSync.effectiveDelivery(contract, alarm),
       ...metrics.envelopeCheckTimes(contract, now),
+      // A draft goes out with this agreement version (R4-10: the published
+      // one once Settings publish it, whatever the draft was stamped with);
+      // '' once sent (contract.termsVersion is then the version sent).
+      termsVersionAtSend: contract.status === 'draft' ? envelopeSync.sendSnapshot(contract, alarm).termsVersion || '' : '',
     },
     nextChargeAt: metrics.nextChargeFor(contract),
     monthsActive: metrics.monthsActiveFor(contract, now),
@@ -1112,9 +1163,15 @@ router.post(
 
 router.get(
   '/:id',
+  (req, res, next) => setupRoutes().setup.noCrossSite(req, res, next),
   handle(async (req, res) => {
     if (!mongoose.isValidObjectId(req.params.id)) throw contractError('not_found', 'Contract not found');
-    res.json(await detail(req.params.id));
+    const out = await deps.detail(req.params.id);
+    // The full call list of a draft or a sent agreement (editable here) is a
+    // contacts view like GET /:id/setup: audited the same way (who, IP,
+    // browser; at most every 15 minutes per user and contract).
+    if (contactsShownInFull(out.contract)) await setupRoutes().setup.auditStaffView(out.contract, req);
+    res.json(out);
   })
 );
 
@@ -1147,7 +1204,8 @@ const DROPPED_SETUP_SET = Object.freeze({
 // freezes the new plans). Any status: reminders, invoice emails, notes.
 // On a restart draft that kept the old household's setup, new signers (a
 // different set of signer emails) remove the copied contacts, PIN holders
-// and codes (event setup_dropped_new_household).
+// and codes (event setup_dropped_new_household) and the previous household's
+// Stripe customer (admin_action customer_not_shared).
 router.patch(
   '/:id',
   handle(async (req, res) => {
@@ -1160,6 +1218,7 @@ router.patch(
     const changes = [];
     let offerChanged = false;
     let dropSetup = false;
+    let dropCustomer = '';
 
     const signingMode = 'signingMode' in body ? cleanSigningMode(body.signingMode, c.signingMode) : c.signingMode;
     if ('signingMode' in body && signingMode !== c.signingMode) {
@@ -1172,7 +1231,13 @@ router.patch(
         throw contractError('validation_failed', 'At least one purchaser must sign', { field: 'purchasers' });
       }
       changes.push('purchasers');
-      if (hasCopiedSetup(c) && !sameSignerEmails(c.purchasers, draftSet.purchasers)) dropSetup = true;
+      const newSigners = !sameSignerEmails(c.purchasers, draftSet.purchasers);
+      if (hasCopiedSetup(c) && newSigners) dropSetup = true;
+      // The Stripe customer a restart draft kept is the previous household's
+      // (§3.6): new signers get their own at checkout (saved card, invoices).
+      if (c.regeneratedFrom && newSigners && c.billing && c.billing.customerId && !c.billing.subscriptionId) {
+        dropCustomer = String(c.billing.customerId);
+      }
     } else if (draftSet.signingMode) {
       // A switch away from paper makes emails required again.
       cleanPurchasers(c.purchasers, { signingMode });
@@ -1200,6 +1265,7 @@ router.patch(
       if (Object.keys(d).length) changes.push('signing details');
     }
     if (dropSetup) Object.assign(draftSet, DROPPED_SETUP_SET);
+    if (dropCustomer) draftSet['billing.customerId'] = '';
 
     const remindersEnabled = body.reminders && 'enabled' in body.reminders ? body.reminders.enabled : body.remindersEnabled;
     if (remindersEnabled != null) {
@@ -1243,6 +1309,16 @@ router.patch(
         meta: { contacts: Array.isArray(a.callList) ? a.callList.length : 0, users: Array.isArray(a.users) ? a.users.length : 0, codes: Number(a.codesVersion) > 0 },
       });
     }
+    if (dropCustomer) {
+      await deps.logContractEvent({
+        contract: c,
+        type: 'admin_action',
+        actor: 'user',
+        actorName: who(req),
+        message: "New signers: the previous agreement's saved payment details are not used; the new signers set up their own",
+        meta: { kind: 'customer_not_shared', previousCustomerId: dropCustomer },
+      });
+    }
     if (offerChanged) {
       const rows = draftSet.offer;
       const names = rows.map((o) => o.label || (pricing.getPackage(o.key) || {}).label || o.key);
@@ -1262,7 +1338,7 @@ router.patch(
         actor: 'user',
         actorName: who(req),
         message: `Updated ${changes.join(', ')}`,
-        meta: { fields: [...Object.keys(draftSet), ...Object.keys(anySet)].filter((f) => f !== 'offer' && !f.startsWith('alarm.')) },
+        meta: { fields: [...Object.keys(draftSet), ...Object.keys(anySet)].filter((f) => f !== 'offer' && !f.startsWith('alarm.') && !f.startsWith('billing.')) },
       });
     }
     res.json(await deps.detail(c._id));
@@ -1271,8 +1347,9 @@ router.patch(
 
 // Draft only. A restart draft (§3.6) gives everything back: the previous
 // agreement is current again (replacedBy cleared), gets its account number
-// back (when it is still free and is the number that moved), and the codes
-// copied to the draft are deleted.
+// back (when it is still free and is the number that moved), the codes
+// copied to the draft are deleted, and any payment rows on the draft go back
+// to the previous agreement.
 router.delete(
   '/:id',
   handle(async (req, res) => {
@@ -1325,8 +1402,24 @@ router.delete(
         });
       }
     }
+    // Payment rows the customer fallback attached to the draft (before this
+    // release) go back to the agreement it replaced, never orphaned (R1-06).
+    let paymentsMoved = 0;
+    if (c.regeneratedFrom) {
+      try {
+        paymentsMoved = await deps.billing().movePaymentsToReplaced(c, { user: who(req) });
+      } catch (err) {
+        console.warn('[contracts] payments of the deleted draft not moved', String(c._id), err.message);
+      }
+    }
     if (c.lot) await deps.Lot().updateOne({ _id: c.lot, alarmContract: c._id }, { $set: { alarmContract: restored } });
-    res.json({ ok: true, deleted: String(c._id), restored: restored ? String(restored) : null, accountNumberRestored: numberRestored || null });
+    res.json({
+      ok: true,
+      deleted: String(c._id),
+      restored: restored ? String(restored) : null,
+      accountNumberRestored: numberRestored || null,
+      ...(paymentsMoved ? { paymentsMoved } : {}),
+    });
   })
 );
 
@@ -1389,10 +1482,11 @@ function assertCompanySigner(c, req) {
 // ('password').
 async function signingViewFor(c, person, { company = false } = {}) {
   const returnUrl = `${env.appUrl}/contracts/${c._id}/signing-return?recipientId=${encodeURIComponent(person.recipientId)}`;
+  // Exactly the name and email the envelope was created with (R3-02).
   return docusign.createRecipientView(c.envelope.id, {
     recipientId: person.recipientId,
-    name: person.name || person.email,
-    email: person.email,
+    name: signersLib.signerName(person),
+    email: signersLib.signerEmail(person),
     clientUserId: person.clientUserId,
     returnUrl,
     authenticationMethod: company ? 'password' : 'none',
@@ -1476,6 +1570,26 @@ router.post(
       meta: { recipientId: String(cs.recipientId), kind: 'countersign' },
     });
     res.json({ url, recipientId: String(cs.recipientId), name: cs.name });
+  })
+);
+
+// Hand the company's countersignature to another staff user (R3-04), for
+// when the representative recorded at send has left or is away. Admins only;
+// body {userId, title?} → the contract detail. DocuSign is corrected first
+// (envelopeSync.changeCompanySigner); assertCompanySigner then lets the new
+// representative, and only them, open the countersignature.
+router.post(
+  '/:id/countersigner',
+  handle(async (req, res) => {
+    if (!(req.user && req.user.admin === true)) {
+      return res.status(403).json({ error: 'forbidden', message: 'Only an administrator can change who countersigns an agreement' });
+    }
+    const c = await loadContract(req.params.id);
+    const body = req.body || {};
+    const userId = str(body.userId, 64);
+    if (!userId) throw contractError('validation_failed', 'Choose who countersigns for the company', { field: 'userId' });
+    await deps.envelopeSync().changeCompanySigner(c._id, { userId, title: str(body.title, 120), by: who(req) });
+    res.json(await deps.detail(c._id));
   })
 );
 
@@ -1564,8 +1678,9 @@ const copyRows = (rows, pick) => (Array.isArray(rows) ? rows.map((r) => pick(pla
  * What the new draft copies from the replaced contract (§3.6; pure, exported
  * for tests): property, purchasers (signing fields reset), notes, signing
  * mode, offer, the alarm system and installation; for the SAME household
- * also the PIN holders and the Stripe customer (a new household never sees
- * the previous one's names or saved card). keepSetup (emergency contacts;
+ * (asked for, and the same signer emails) also the PIN holders and the
+ * Stripe customer (a new household never sees the previous one's names,
+ * saved card or invoices). keepSetup (emergency contacts;
  * the codes are copied by the caller) is honoured only for the same household
  * whose signer emails match, and never once the old contract's secrets were
  * purged (§4.7). The account number moves when keepAccountNumber and the old
@@ -1573,7 +1688,8 @@ const copyRows = (rows, pick) => (Array.isArray(rows) ? rows.map((r) => pick(pla
  * @param {object} old the replaced contract (lean)
  * @param {object} opts cleanRestartOptions()
  * @param {{termsVersion?: string, by?: string, now?: Date}} [ctx]
- * @returns {{fields: object, keepSetup: boolean, moveNumber: string, warnings: string[]}} fields lack `number`
+ * @returns {{fields: object, keepSetup: boolean, moveNumber: string, household: boolean, warnings: string[]}} fields lack `number`;
+ *   household = the same household (asked for, and the same signer emails)
  */
 function restartPlan(old, opts, { termsVersion = '', by = '', now = new Date() } = {}) {
   const a = (old && old.alarm) || {};
@@ -1587,10 +1703,23 @@ function restartPlan(old, opts, { termsVersion = '', by = '', now = new Date() }
       phone: p.phone || '',
       signs: p.signs !== false,
     }));
-  let keepSetup = Boolean(opts.keepSetup) && Boolean(opts.sameHousehold);
-  if (keepSetup && !sameSignerEmails(old.purchasers, purchasers)) {
-    keepSetup = false;
-    warnings.push('The signers changed, so the emergency contacts and codes were not copied');
+  // The same household is the same signers (§3.6): new signer emails are a
+  // new household whatever the option said, so nothing of the previous one's
+  // is carried over (contacts, codes, PIN holders, the Stripe customer with
+  // its saved card and invoices).
+  const sameSigners = sameSignerEmails(old.purchasers, purchasers);
+  const household = Boolean(opts.sameHousehold) && sameSigners;
+  let keepSetup = Boolean(opts.keepSetup) && household;
+  if (opts.sameHousehold && !sameSigners) {
+    const notCopied = [
+      ...(opts.keepSetup ? ['the emergency contacts', 'codes'] : []),
+      ...(Array.isArray(a.users) && a.users.length ? ['PIN holders'] : []),
+      ...(old.billing && old.billing.customerId ? ['saved payment details'] : []),
+    ];
+    if (notCopied.length) {
+      const list = notCopied.length > 1 ? `${notCopied.slice(0, -1).join(', ')} and ${notCopied[notCopied.length - 1]}` : notCopied[0];
+      warnings.push(`The signers changed, so ${list.startsWith('the ') ? list : `the ${list}`} were not copied`);
+    }
   } else if (keepSetup && a.setup && a.setup.purgedAt) {
     keepSetup = false;
     warnings.push("The previous agreement's contacts and codes were deleted after it ended, so there was nothing to copy");
@@ -1627,7 +1756,7 @@ function restartPlan(old, opts, { termsVersion = '', by = '', now = new Date() }
       installedOn: a.installedOn || null,
       installedBy: a.installedBy || '',
       installNotes: a.installNotes || '',
-      users: opts.sameHousehold
+      users: household
         ? copyRows(a.users, (u) => ({ name: u.name || '', type: u.type || 'user', purchaserIndex: u.purchaserIndex == null ? null : u.purchaserIndex }))
         : [],
       callList,
@@ -1637,8 +1766,8 @@ function restartPlan(old, opts, { termsVersion = '', by = '', now = new Date() }
   };
   // The homeowner confirms what was carried over (§4.1).
   if (callList.length) fields.alarm.setup = { status: 'needs_confirmation' };
-  if (opts.sameHousehold && old.billing && old.billing.customerId) fields.billing = { customerId: old.billing.customerId };
-  return { fields, keepSetup, moveNumber, warnings };
+  if (household && old.billing && old.billing.customerId) fields.billing = { customerId: old.billing.customerId };
+  return { fields, keepSetup, moveNumber, household, warnings };
 }
 
 /**
@@ -1727,7 +1856,7 @@ async function startAgain(old, opts, req) {
     users: plan.fields.alarm.users.length,
     codes: codesCopied,
   };
-  const kept = { keepAccountNumber: Boolean(moved), keepSetup: plan.keepSetup, sameHousehold: Boolean(opts.sameHousehold) };
+  const kept = { keepAccountNumber: Boolean(moved), keepSetup: plan.keepSetup, sameHousehold: plan.household };
 
   if (old.lot) await deps.Lot().updateOne({ _id: plan.fields.lot }, { $set: { alarmContract: fresh._id } });
   await deps.logContractEvent({
@@ -1744,7 +1873,7 @@ async function startAgain(old, opts, req) {
     actor: 'user',
     actorName: by,
     message: `Agreement ${fresh.number} prepared to replace ${old.number} (${String(old.status).replace(/_/g, ' ')})${
-      opts.sameHousehold ? '' : ' for a new household'
+      plan.household ? '' : ' for a new household'
     }`,
     toStatus: 'draft',
     meta: { regeneratedFrom: String(old._id), number: old.number, ...kept, contacts: setupCopied.contacts, codes: codesCopied },
@@ -1939,14 +2068,22 @@ router.post(
       required: true,
     });
     const sd = c.signingDetails || {};
+    // Who signed the paper copy for us: the person named here, else the
+    // agreement's "completed by" (never guessed from the signed-in user). A
+    // paper agreement is a direct agreement: refuse it while a detail it
+    // must state is missing (400 naming the field), before anything is written.
+    const repName = str(body.representativeName, 120) || str(sd.concludedBy, 120);
+    const repTitle = str(body.representativeTitle, 80) || str(sd.representativeTitle, 80);
+    const missing = envelopeSync.directDetailsProblems({ ...plainOf(c), signingMode: 'paper' }, { representative: { name: repName, title: repTitle } });
+    if (missing.length) throw contractError('validation_failed', missing[0].message, { field: missing[0].field, problems: missing });
     const AC = deps.AlarmContract();
     const before = { companySigner: plainOf(c.companySigner) || null, copyReceivedAt: (c.documents && c.documents.copyReceivedAt) || null };
     const recorded = await AC.updateOne(
       { _id: c._id, status: 'draft', 'envelope.sendClaimedAt': null },
       {
         $set: {
-          'companySigner.name': str(body.representativeName, 120) || sd.concludedBy || who(req),
-          'companySigner.title': str(body.representativeTitle, 80) || sd.representativeTitle || '',
+          'companySigner.name': repName,
+          'companySigner.title': repTitle,
           'companySigner.signStatus': 'signed',
           'companySigner.signedAt': signedAt,
           'documents.copyReceivedAt': copyReceivedAt,
@@ -2262,7 +2399,11 @@ router.post(
   '/:id/alarm/codes/reveal',
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
-    const r = await codes.revealCodes(c._id, { actor: 'user', actorName: who(req), via: 'reveal' });
+    // One from this user's hourly budget (shared with the code sheets; 429
+    // before anything is decrypted), then the audit with where from.
+    await setupRoutes().setup.guardStaffReveal(req, c);
+    const r = await deps.codes().revealCodes(c._id, { actor: 'user', actorName: who(req), via: 'reveal', audit: false });
+    await deps.codes().auditCodesViewed(c._id, { actor: 'user', actorName: who(req), via: 'reveal', version: r.version, meta: clientMeta(req) });
     res.json({
       codes: { passcode: r.passcode, duressPhrase: r.duressPhrase, duressPin: r.duressPin, pins: r.pins },
       version: r.version,
@@ -2322,20 +2463,35 @@ function sendPdfInline(res, pdf, filename) {
   res.end(pdf);
 }
 
-// Fresh renders for the browser (nothing stored unless ?store=1).
+// Fresh renders for the browser (nothing stored unless ?store=1). The code
+// sheet shows the codes: never from another site's link, one from the
+// user's hourly reveal budget, and the render is logged with where from.
 function previewRoute(kind) {
   const spec = contractDocuments.GENERATED_KINDS[kind];
   return handle(async (req, res) => {
     const c = await loadContract(req.params.id);
     const store = req.query.store === '1' || req.query.store === 'true';
     const actor = { actor: 'user', actorName: who(req) };
-    const pdf = store
-      ? (await contractDocuments.generateDocument(c._id, kind, { ...actor, store: true })).buffer
-      : await (kind === 'code_sheet' ? contractDocuments.renderCodeSheet(c._id, actor) : contractDocuments.renderWelcomePacket(c._id, actor));
+    if (kind === 'code_sheet') await setupRoutes().setup.guardStaffReveal(req, c);
+    let pdf;
+    if (store) {
+      pdf = (await contractDocuments.generateDocument(c._id, kind, { ...actor, store: true })).buffer;
+    } else if (kind === 'code_sheet') {
+      pdf = await contractDocuments.renderCodeSheet(c._id, { ...actor, log: false });
+      await deps.logContractEvent({
+        contract: c,
+        type: 'document_generated',
+        ...actor,
+        message: 'Code sheet generated (not stored)',
+        meta: { kind, stored: false, via: 'staff', ...clientMeta(req) },
+      });
+    } else {
+      pdf = await contractDocuments.renderWelcomePacket(c._id, actor);
+    }
     sendPdfInline(res, pdf, `${c.number}-${spec.suffix}.pdf`);
   });
 }
-router.get('/:id/documents/code-sheet.pdf', previewRoute('code_sheet'));
+router.get('/:id/documents/code-sheet.pdf', (req, res, next) => setupRoutes().setup.noCrossSite(req, res, next), previewRoute('code_sheet'));
 router.get('/:id/documents/welcome-packet.pdf', previewRoute('welcome_packet'));
 
 // Email the welcome packet now (staff asked: ignores the once-only claim).
@@ -2545,23 +2701,37 @@ router.post(
 // Billing
 // ---------------------------------------------------------------------------
 
+// The client's notice by phone or email (§3.3): the day staff enter
+// (YYYY-MM-DD, `noticeOn`), never in the future or before the signing.
+// Empty → null (the portal request, the recorded cancellation, else today).
+function noticeAtOf(value, c) {
+  if (value == null || value === '') return null;
+  return staffDay(value, { signedAt: c.signedAt, now: deps.now(), field: 'noticeOn', label: 'The day the client gave notice' });
+}
+
 // The Cancel dialog's numbers (§3.2): what each refund would pay, the
-// statutory window, the least the server accepts and the pre-selected
-// choice. ?initiatedBy=customer (default) | company.
+// statutory windows at the client's notice, the least the server accepts and
+// the pre-selected choice. ?initiatedBy=customer (default) | company,
+// ?noticeOn=YYYY-MM-DD (a phone or email notice).
 router.get(
   '/:id/cancel-preview',
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
-    const initiatedBy = req.query && req.query.initiatedBy === 'company' ? 'company' : 'customer';
-    res.json(await deps.billing().cancelPreview(c._id, { initiatedBy }));
+    const q = req.query || {};
+    const initiatedBy = q.initiatedBy === 'company' ? 'company' : 'customer';
+    const noticeAt = noticeAtOf(typeof q.noticeOn === 'string' ? q.noticeOn : '', c);
+    res.json(await deps.billing().cancelPreview(c._id, { initiatedBy, ...(noticeAt ? { noticeAt } : {}) }));
   })
 );
 
 // The Cancel dialog (§3.1). A sent agreement is withdrawn: the envelope is
 // voided with a fixed reason (the staff reason never goes to DocuSign; it is
 // kept on the contract and in its history). A signed one goes through
-// billing.cancelContract: when, refunds, legal minimums (409
-// statutory_refund_required / refund_below_agreement), the one cancel email.
+// billing.cancelContract: when, refunds, legal minimums judged at the
+// client's notice (noticeOn for a phone or email notice; 409
+// statutory_refund_required / refund_below_agreement), voidArrears (also
+// void unpaid invoices for service before the notice), includeOtherPayments
+// (also refund one-off charges), the one cancel email.
 // `restart` (true or the Start again options) prepares the household's new
 // agreement in the same step; the old one then ends now, and the single
 // cancel email says a new agreement is on its way when it was sent.
@@ -2576,6 +2746,7 @@ router.post(
     if (!reason) throw contractError('validation_failed', 'Enter the reason for cancelling (staff only, never sent to the client)', { field: 'reason' });
     const restartOpts = body.restart ? cleanRestartOptions(body.restart === true ? {} : body.restart, c) : null;
     if (restartOpts && c.isCurrent === false) throw contractError('invalid_state', 'This contract has already been replaced');
+    const noticeAt = noticeAtOf(body.noticeOn, c);
     const by = who(req);
     const out = { ok: true, voided: false, refund: null, email: null, voidedInvoices: [], warnings: [] };
 
@@ -2601,7 +2772,7 @@ router.post(
         throw contractError('validation_failed', 'Starting again ends this agreement now: choose "now"', { field: 'when' });
       }
       const input = restartOpts ? { ...body, when: 'now' } : body;
-      const r = await deps.billing().cancelContract(c._id, input, { user: by, sendEmail: !restartOpts });
+      const r = await deps.billing().cancelContract(c._id, input, { user: by, sendEmail: !restartOpts, ...(noticeAt ? { noticeAt } : {}) });
       Object.assign(out, { refund: r.refund, email: r.email, voidedInvoices: r.voidedInvoices || [], warnings: [...(r.warnings || [])] });
     }
 
@@ -2624,6 +2795,30 @@ router.post(
       }
     }
     res.json({ ...out, ...(await deps.detail(c._id)) });
+  })
+);
+
+// Send the cancellation email again (§3.4, R1-08): it failed, or the client
+// lost it. Once a cancellation is recorded (scheduled or done) or the
+// service ended; not while the Cancel dialog still has it to send with the
+// refund (finish the cancellation first). Re-sent even when it went out
+// before (force). → {email, ...detail}
+router.post(
+  '/:id/cancel-email',
+  handle(async (req, res) => {
+    const c = await loadContract(req.params.id);
+    const k = c.cancel || {};
+    const b = c.billing || {};
+    const revoked = k.when === 'period_end' && !b.cancelAtPeriodEnd && c.status !== 'canceled';
+    if (!(c.status === 'canceled' || (k.at && k.when && !revoked))) {
+      throw contractError('invalid_state', 'This agreement has no cancellation to confirm');
+    }
+    if (k.emailPending || (c.cancelRequest && c.cancelRequest.requestedAt && !c.cancelRequest.handledAt)) {
+      throw contractError('invalid_state', 'Finish the cancellation first: the email goes out with it');
+    }
+    const by = who(req);
+    const email = await deps.billing().sendCancelEmail(c._id, { force: true, variant: c.replacedBy ? 'restart' : '', actor: 'user', actorName: by });
+    res.json({ email, ...(await deps.detail(c._id)) });
   })
 );
 
@@ -2837,6 +3032,8 @@ module.exports.cleanRestartOptions = cleanRestartOptions;
 module.exports.restartPlan = restartPlan;
 module.exports.staffDay = staffDay;
 module.exports.EMPTY_SIGNING_DETAILS = EMPTY_SIGNING_DETAILS;
+module.exports.staffAlarmView = staffAlarmView;
+module.exports.contactsShownInFull = contactsShownInFull;
 module.exports._deps = deps;
 // S2 (§7.4, §9): the refresh planner and the countersigner of a send.
 module.exports.refreshPlan = refreshPlan;

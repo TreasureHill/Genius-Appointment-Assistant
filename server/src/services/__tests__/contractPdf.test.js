@@ -597,6 +597,46 @@ t('paper: "On paper", circles instead of radios, a card for every signer (email 
   assert.ok(runs.some((r) => r.text === ANCHORS.companySignHere));
 });
 
+// The "Agreement details" rows of agreementData blocks as {term: text}.
+const detailRows = (d) => {
+  const out = {};
+  for (const b of d.blocks) for (const r of b.rows || []) out[r.term] = r.text;
+  return out;
+};
+
+t('R6-02: a direct agreement never prints "Not recorded": a paper copy printed before its details are known gets lines to fill in by hand (also in the PDF)', async () => {
+  const blank = { place: '', solicitedBy: '', negotiatedBy: '', concludedBy: '', representativeTitle: '', negotiatedInPerson: false };
+  const d = pdf.agreementData(contract(two, { status: 'draft', signingMode: 'paper', signingDetails: blank }), { setting: SETTING });
+  const rows = detailRows(d);
+  for (const term of ['Place signed', 'First contacted you about this service', 'Explained this agreement to you', 'Completed this agreement with you for us']) {
+    assert.strictEqual(rows[term], pdf.FILL_IN, term);
+  }
+  assert.ok(!/Not recorded/.test(JSON.stringify(d.blocks)));
+  const { runs } = await render(d);
+  assert.ok(!/Not recorded/.test(allText(runs)));
+  assert.ok(allText(runs).includes('Place signed'));
+  // An internet agreement prints no details at all.
+  const online = pdf.agreementData(contract(two, { signingDetails: blank }), { setting: SETTING });
+  assert.strictEqual(detailRows(online)['Place signed'], undefined);
+});
+
+t('R6-02: the person who completes it for us carries the job title; empty "completed by" = the countersigner; the person who explained it gets the title only when it is the same person', () => {
+  const sd = { place: 'Example Heights sales centre', solicitedBy: 'Pat Builder', negotiatedBy: 'Lee Example', concludedBy: '', representativeTitle: 'Sales representative', negotiatedInPerson: false };
+  const withSigner = contract(two, { status: 'draft', signingMode: 'in_person', signingDetails: sd, companySigner: { name: 'Sam Staff', title: '' } });
+  let rows = detailRows(pdf.agreementData(withSigner, { setting: SETTING }));
+  assert.strictEqual(rows['Place signed'], 'Example Heights sales centre');
+  assert.strictEqual(rows['First contacted you about this service'], 'Pat Builder');
+  assert.strictEqual(rows['Explained this agreement to you'], 'Lee Example');
+  assert.strictEqual(rows['Completed this agreement with you for us'], 'Sam Staff, Sales representative');
+  // Named explicitly, and the same person explained it.
+  rows = detailRows(pdf.agreementData({ ...withSigner, signingDetails: { ...sd, negotiatedBy: 'Sam  Staff', concludedBy: 'sam staff' } }, { setting: SETTING }));
+  assert.strictEqual(rows['Explained this agreement to you'], 'Sam Staff, Sales representative');
+  assert.strictEqual(rows['Completed this agreement with you for us'], 'sam staff, Sales representative');
+  // The pure helper leaves an internet agreement alone.
+  const sg = { isDirect: '', placeText: 'x' };
+  assert.strictEqual(pdf.printedSigning(sg, {}), sg);
+});
+
 // The statement must start page 2 and be printed whole there (§8.3), at 10pt
 // or more, with page 1 holding the details and the plan box.
 async function assertStatementOnPage2(rows) {
@@ -686,6 +726,38 @@ t('renderAgreementForContract without a database: the contract terms version, th
   assert.strictEqual(buf.subarray(0, 4).toString(), '%PDF');
   const plain = await pdf.renderAgreementForContract({ ...contract(two), termsVersion: '2027-01' }, { setting: SETTING, template: null, freeze: false, logo: null });
   assert.strictEqual(plain.subarray(0, 4).toString(), '%PDF');
+});
+
+t('a draft prints the version it will be sent with (R4-10): the published agreement once Settings publish it; unpublished, its own; a sent contract keeps its own; the send\'s explicit version wins', async () => {
+  const zlib = require('zlib');
+  // renderAgreementForContract writes compressed streams: inflate each one.
+  const text = (buf) => {
+    const out = [];
+    for (const m of buf.toString('latin1').matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)) {
+      let raw = Buffer.from(m[1], 'latin1');
+      try {
+        raw = zlib.inflateSync(raw);
+      } catch {
+        /* not compressed */
+      }
+      out.push(...textRuns(raw));
+    }
+    return allText(out);
+  };
+  const published = {
+    alarm: { ...SETTING.alarm, termsVersion: '2026-11', agreementApproval: { publishedAt: new Date('2026-12-01T15:00:00Z'), termsVersion: '2026-12' } },
+  };
+  const opts = (setting) => ({ setting, freeze: false, logo: null });
+  const draft = text(await pdf.renderAgreementForContract({ ...contract(two), status: 'draft', termsVersion: '2026-11' }, opts(published)));
+  assert.ok(draft.includes('TERMS VERSION 2026-12') && !draft.includes('2026-11'), 'the published version, as the send will stamp');
+  const unpublished = text(await pdf.renderAgreementForContract({ ...contract(two), status: 'draft', termsVersion: '2026-11' }, opts({ alarm: { ...SETTING.alarm, termsVersion: '2026-10' } })));
+  assert.ok(unpublished.includes('TERMS VERSION 2026-11'), 'before publishing: the draft\'s own version');
+  const sent = text(await pdf.renderAgreementForContract(sentWith(ONE_ROW, { termsVersion: '2026-11' }), opts(published)));
+  assert.ok(sent.includes('TERMS VERSION 2026-11') && !sent.includes('2026-12'), 'a sent agreement prints what it was sent with');
+  const explicit = text(await pdf.renderAgreementForContract({ ...contract(two), status: 'draft', termsVersion: '2026-11' }, { ...opts(published), termsVersion: '2027-01' }));
+  assert.ok(explicit.includes('TERMS VERSION 2027-01'));
+  // The send freezes the same version (one rule: envelopeSync.sendSnapshot).
+  assert.strictEqual(require('../contracts/envelopeSync').sendSnapshot({ termsVersion: '2026-11' }, published.alarm).termsVersion, '2026-12');
 });
 
 // ===========================================================================

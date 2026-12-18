@@ -483,12 +483,48 @@ function paperSigners(purchasers) {
   return out;
 }
 
+// A line to write on: a direct agreement printed before one of its details
+// is known (a draft preview, a paper copy to fill in by hand) never says
+// "Not recorded".
+const FILL_IN = '______________________________';
+
+/**
+ * The agreement details a direct agreement prints (§7.4; CPA s. 42, O. Reg.
+ * 17/05 s. 35(1)) from the context's raw signing fields (pure). The company's
+ * representative (companySigner: the staff user who countersigns, set for the
+ * render at send, or who signed a paper copy for us) completes the agreement
+ * when "completed by" is empty, and the job title goes with the person who
+ * completes it (also with the person who explained it when that is the same
+ * person). A detail still unknown prints a line to fill in.
+ * @param {object} signing ctx.signing (templates.buildContext)
+ * @param {object} contract
+ * @returns {object} signing with placeText, solicitedByText, negotiatedByText, concludedByText
+ */
+function printedSigning(signing, contract) {
+  const sg = signing || {};
+  if (!sg.isDirect) return sg;
+  const cs = (contract && contract.companySigner) || {};
+  const text = (v) => S(v).replace(/\s+/g, ' ').trim();
+  const withTitle = (name, title) => [text(name), text(title)].filter(Boolean).join(', ');
+  const concluder = text(sg.concludedBy) || text(cs.name);
+  const title = text(sg.representativeTitle) || text(cs.title);
+  const negotiator = text(sg.negotiatedBy);
+  const same = negotiator && concluder && negotiator.toLowerCase() === concluder.toLowerCase();
+  return {
+    ...sg,
+    placeText: text(sg.place) || FILL_IN,
+    solicitedByText: text(sg.solicitedBy) || FILL_IN,
+    negotiatedByText: (same ? withTitle(negotiator, title) : negotiator) || FILL_IN,
+    concludedByText: concluder ? withTitle(concluder, title) : FILL_IN,
+  };
+}
+
 // The template context quoting exactly the rows printed.
 function contextFor(c, rows, opts) {
   const templates = require('./templates');
   const base = templates.buildContext({ contract: c, setting: opts.setting || {}, extra: { priceTable: rows, now: opts.generatedAt } });
-  if (!opts.ctx) return applyPriceTableToContext(base, rows);
-  return { ...applyPriceTableToContext(opts.ctx, rows), plan: base.plan };
+  const ctx = opts.ctx ? { ...applyPriceTableToContext(opts.ctx, rows), plan: base.plan } : applyPriceTableToContext(base, rows);
+  return ctx && ctx.signing ? { ...ctx, signing: printedSigning(ctx.signing, c) } : ctx;
 }
 
 const SIGNING_TEXT = { remote: 'Online', in_person: 'In person', paper: 'On paper' };
@@ -1337,10 +1373,11 @@ async function loadLogo(setting) {
 }
 
 /**
- * Convenience: agreementData(contract, {termsVersion: contract.termsVersion ||
- * Setting.alarm.termsVersion, template: the 'agreement' template, setting,
- * priceTable, logo}) → buildAgreementPdf. Used by the preview routes and
- * envelopeSync.sendContract.
+ * Convenience: agreementData(contract, {termsVersion: opts.termsVersion, else
+ * for a draft the version it will be sent with (envelopeSync.sendSnapshot),
+ * else contract.termsVersion || Setting.alarm.termsVersion, template: the
+ * 'agreement' template, setting, priceTable, logo}) → buildAgreementPdf. Used
+ * by the preview routes and envelopeSync.sendContract.
  *
  * Price table (see the header): a DRAFT prints its offer at today's prices
  * and freezes the rows on the contract (freezePriceTable, skipped with
@@ -1357,10 +1394,19 @@ async function loadLogo(setting) {
  * @throws statement_overflow (409), invalid_package, no_signer_email
  */
 async function renderAgreementForContract(contract, opts = {}) {
-  const c = plain(contract) || {};
-  let termsVersion = opts.termsVersion || c.termsVersion || '';
+  let c = plain(contract) || {};
   let setting = opts.setting || null;
   if (!setting) setting = (await loadSetting()) || {};
+  let termsVersion = opts.termsVersion || '';
+  if (!termsVersion && (!c.status || c.status === 'draft')) {
+    // A draft prints the version it will be sent with (R4-10): once the new
+    // agreement is published that is the published version, whatever the
+    // draft was stamped with when it was created (envelopeSync.sendSnapshot,
+    // the same rule the send and a recorded paper copy apply).
+    termsVersion = require('./envelopeSync').sendSnapshot(c, setting.alarm || {}).termsVersion || '';
+    if (termsVersion) c = { ...c, termsVersion };
+  }
+  if (!termsVersion) termsVersion = c.termsVersion || '';
   if (!termsVersion) termsVersion = (setting.alarm && setting.alarm.termsVersion) || '';
   const template = opts.template === undefined ? await loadAgreementTemplate() : opts.template;
   const table = priceTableFor(c, opts);
@@ -1394,5 +1440,8 @@ module.exports = {
   priceTableFor,
   applyPriceTableToContext,
   freezePriceTable,
+  // direct agreements: the details as printed (pure)
+  printedSigning,
+  FILL_IN,
   _deps: deps,
 };

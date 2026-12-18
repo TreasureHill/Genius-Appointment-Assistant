@@ -80,6 +80,13 @@ const deps = {
     const User = require('../../models/User');
     return User.findOne({ username: String(username).trim().toLowerCase() }).select('_id username name email').lean();
   },
+  // A staff user by id, with what access.can needs (changeCompanySigner).
+  findUserById: async (id) => {
+    const mongoose = require('mongoose');
+    if (!id || !mongoose.isValidObjectId(String(id))) return null;
+    const User = require('../../models/User');
+    return User.findById(String(id)).select('_id username name email role modules active').lean();
+  },
   now: () => new Date(),
 };
 
@@ -779,6 +786,53 @@ async function companyRepresentative(c, { user = '', staff = null, alarm = {} } 
   };
 }
 
+// What a direct agreement must state before it is sent or recorded (§7.4;
+// CPA s. 42, O. Reg. 17/05 s. 35(1); docs/legal/ontario-monitoring-clauses.md
+// §2): the place, who first contacted the client (or that nobody did), who
+// explained it, who completed it for the company and that person's job
+// title. "Completed by" and the title may come from the company's
+// representative (the staff user who countersigns, or the person recorded as
+// signing a paper copy for us).
+const DIRECT_DETAIL_RULES = Object.freeze([
+  { key: 'place', message: 'Enter where the agreement is signed, for example the client’s home in Toronto.' },
+  { key: 'solicitedBy', message: 'Enter who first contacted the client about this service, or tick “The client contacted us first”.' },
+  { key: 'negotiatedBy', message: 'Enter who explained the agreement to the client.' },
+  { key: 'concludedBy', message: 'Enter who completes the agreement for the company.' },
+  { key: 'representativeTitle', message: 'Enter the job title of the person who completes the agreement for the company.' },
+]);
+
+/**
+ * The agreement details a direct agreement still lacks (pure): [] for an
+ * internet agreement or a complete one, else [{field: 'signingDetails.<key>',
+ * message}] in form order.
+ * @param {object} contract
+ * @param {{representative?: {name?: string, title?: string}|null}} [opts]
+ * @returns {Array<{field: string, message: string}>}
+ */
+function directDetailsProblems(contract, { representative = null } = {}) {
+  const c = contract || {};
+  if (!statutory.isDirect(c)) return [];
+  const sd = c.signingDetails || {};
+  const rep = representative || {};
+  const text = (v) => String(v == null ? '' : v).trim();
+  const have = {
+    place: text(sd.place),
+    solicitedBy: text(sd.solicitedBy),
+    negotiatedBy: text(sd.negotiatedBy),
+    concludedBy: text(sd.concludedBy) || text(rep.name),
+    representativeTitle: text(sd.representativeTitle) || text(rep.title),
+  };
+  return DIRECT_DETAIL_RULES.filter((r) => !have[r.key]).map((r) => ({ field: `signingDetails.${r.key}`, message: r.message }));
+}
+
+// validation_failed naming the first missing detail (400), or nothing.
+function assertDirectDetails(contract, opts) {
+  const problems = directDetailsProblems(contract, opts);
+  if (problems.length) {
+    throw contractError('validation_failed', problems[0].message, { field: problems[0].field, problems });
+  }
+}
+
 /**
  * Send a draft for signature: claim (status draft + envelope.sendClaimedAt
  * null/stale) → buildSigners (embedded for app delivery, §7.2) → the
@@ -823,6 +877,8 @@ async function sendContract(contractId, { user = '', staff = null } = {}) {
   }
   const route = effectiveDelivery(current, alarm);
   const representative = statutory.isDirect(current) ? await companyRepresentative(current, { user, staff, alarm }) : null;
+  // A direct agreement goes out only with the details it must print.
+  assertDirectDetails(current, { representative });
 
   const now = new Date();
   const c = await AlarmContract.findOneAndUpdate(
@@ -861,12 +917,16 @@ async function sendContract(contractId, { user = '', staff = null } = {}) {
     let table = null;
     // The PDF is rendered with the snapshot this send freezes, so the refund
     // rule and terms it prints are the ones the contract will carry.
+    // A direct agreement prints its countersigner (who completes it for us,
+    // with their title) although companySigner is only recorded once
+    // DocuSign has the envelope.
     const forPdf = {
       ...c,
       termsVersion,
       legalRules: snap.legalRules,
       cancelPolicy: snap.cancelPolicy,
       alarm: { ...(c.alarm || {}), codesMode: snap.codesMode },
+      ...(representative ? { companySigner: { ...(c.companySigner || {}), name: representative.name, title: representative.title } } : {}),
     };
     pdf = await agreementPdf.renderAgreementForContract(forPdf, {
       signers,
@@ -941,6 +1001,10 @@ async function sendContract(contractId, { user = '', staff = null } = {}) {
   const signerIdx = new Set();
   for (const s of signers) {
     signerIdx.add(s.purchaserIndex);
+    // Store the name exactly as the envelope has it (R3-02): every recipient
+    // view later reuses it (signers.signerName gives the same value either way).
+    const stored = (c.purchasers || [])[s.purchaserIndex] || {};
+    if (String(stored.name || '').trim() && stored.name !== s.name) set[`purchasers.${s.purchaserIndex}.name`] = s.name;
     set[`purchasers.${s.purchaserIndex}.recipientId`] = s.recipientId;
     set[`purchasers.${s.purchaserIndex}.routingOrder`] = s.routingOrder;
     set[`purchasers.${s.purchaserIndex}.clientUserId`] = s.clientUserId || '';
@@ -1101,6 +1165,88 @@ async function voidContract(contractId, { reason, user = '' } = {}) {
 }
 
 /**
+ * Hand the company's countersignature of a direct agreement out for signature
+ * to another staff user (R3-04; §7.4), for when the representative recorded
+ * at send has left or is away: only they can open the embedded signing
+ * (routes/contracts assertCompanySigner), and DocuSign never emails an
+ * embedded signer. The route lets administrators only.
+ *
+ * DocuSign's recipient is corrected first (same recipientId and clientUserId,
+ * new name and email); the contract mirrors it only once DocuSign accepted,
+ * in a compare-and-set that still needs the company's signature open. The
+ * sent agreement printed the first representative as the person who
+ * completes it for the company; when that came from them (no "completed by"
+ * or title typed), it is written into signingDetails so the record keeps
+ * saying what the agreement says. One admin_action event names both people.
+ * @param {string} contractId
+ * @param {{userId: string, title?: string, by?: string}} o by = staff username for the event
+ * @returns {Promise<{from: {name: string, userId: string}, to: {name: string, email: string, userId: string, title: string}}>}
+ * @throws not_found | invalid_state | validation_failed | not_configured | envelope_failed
+ */
+async function changeCompanySigner(contractId, { userId = '', title = '', by = '' } = {}) {
+  const c = await loadLean(contractId);
+  const cs = c.companySigner || {};
+  const e = c.envelope || {};
+  if (c.status !== 'sent' || !e.id || !['sent', 'delivered'].includes(e.status)) {
+    throw contractError('invalid_state', 'Only an agreement out for signature can change who countersigns it');
+  }
+  if (!cs.recipientId || !cs.clientUserId) throw contractError('invalid_state', 'This agreement has no company countersignature');
+  if (['signed', 'completed', 'declined'].includes(cs.signStatus)) throw contractError('invalid_state', 'The agreement is already countersigned');
+  if (!env.docusign.dispatchable) throw contractError('not_configured', 'DocuSign is not configured (DOCUSIGN_* in .env)');
+  const user = await deps.findUserById(userId);
+  if (!user || user.active === false || !require('../access').can(user, 'monitoring')) {
+    throw contractError('validation_failed', 'Choose an active staff user who works in Alarm Monitoring', { field: 'userId' });
+  }
+  if (cs.userId && String(cs.userId) === String(user._id)) {
+    throw contractError('validation_failed', `${cs.name || 'This user'} already countersigns this agreement`, { field: 'userId' });
+  }
+  // As at send (companyRepresentative): an account without an email signs
+  // with the brand's address; DocuSign needs one but never writes to it.
+  const setting = await Setting.getSingleton();
+  const alarm = (setting && setting.alarm) || {};
+  const spec = signersLib.companySignerSpec(
+    {
+      name: String(user.name || user.username || '').trim(),
+      email: String(user.email || (alarm.brand && alarm.brand.email) || alarm.contractsCcEmail || '').trim(),
+    },
+    { after: Math.max(0, Number(cs.recipientId) - 1), contractId: String(c._id) }
+  );
+  const to = { name: spec.name, email: spec.email, userId: String(user._id), title: String(title || '').trim().slice(0, 120) };
+  await docusign.updateSigner(e.id, { recipientId: String(cs.recipientId), name: to.name, email: to.email, clientUserId: cs.clientUserId });
+
+  const sd = c.signingDetails || {};
+  const set = {
+    'companySigner.name': to.name,
+    'companySigner.email': to.email,
+    'companySigner.userId': to.userId,
+    'companySigner.title': to.title,
+  };
+  if (!String(sd.concludedBy || '').trim() && cs.name) set['signingDetails.concludedBy'] = cs.name;
+  if (!String(sd.representativeTitle || '').trim() && cs.title) set['signingDetails.representativeTitle'] = cs.title;
+  const r = await AlarmContract.updateOne(
+    {
+      _id: c._id,
+      status: 'sent',
+      'envelope.id': e.id,
+      'companySigner.recipientId': cs.recipientId,
+      'companySigner.signStatus': { $nin: ['signed', 'completed', 'declined'] },
+    },
+    { $set: set }
+  );
+  if (!r || !r.modifiedCount) throw contractError('invalid_state', 'This agreement changed meanwhile; reload the page and try again');
+  const from = { name: String(cs.name || ''), userId: String(cs.userId || '') };
+  await eventLogger.logContractEvent({
+    contract: c,
+    type: 'admin_action',
+    actor: 'user',
+    actorName: by,
+    message: `${to.name} now countersigns for the company instead of ${from.name || 'the representative named at sending'}`,
+    meta: { kind: 'countersigner_changed', recipientId: String(cs.recipientId), from, to: { name: to.name, userId: to.userId } },
+  });
+  return { from, to };
+}
+
+/**
  * Re-send the signing email(s) (remote mode). App delivery (§7.2): every
  * signer who has not signed gets a new link version (purchasers[i].
  * signLinkVersion + 1, so the links already out answer link_replaced) and
@@ -1211,6 +1357,11 @@ async function completePaperSigning(contractId, { pdf, filename, package: pkg, s
       { status: 409 }
     );
   }
+  // A paper agreement is a direct agreement: it is recorded only with the
+  // details it states (the person who signed it for us, recorded by the
+  // route as companySigner, completes it).
+  const paperRep = current.companySigner || {};
+  assertDirectDetails({ ...current, signingMode: 'paper' }, { representative: { name: paperRep.name, title: paperRep.title } });
 
   // Same claim as sending, so a paper upload and a DocuSign send can't race.
   const now = new Date();
@@ -1739,6 +1890,7 @@ module.exports = {
   sendContract,
   voidContract,
   resendContract,
+  changeCompanySigner,
   completePaperSigning,
   completeManualSigned,
   // signing (§7)
@@ -1755,6 +1907,8 @@ module.exports = {
   planEnvelopeSync,
   effectiveDelivery,
   sendSnapshot,
+  directDetailsProblems,
+  DIRECT_DETAIL_RULES,
   isAppDelivery,
   currentTurn,
   waitingFor,

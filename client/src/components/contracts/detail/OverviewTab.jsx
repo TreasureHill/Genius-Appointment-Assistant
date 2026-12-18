@@ -303,6 +303,10 @@ function ClientCard({ d, tz }) {
   const project = c.project && typeof c.project === 'object' ? c.project : null;
   const direct = c.signingMode === 'in_person' || c.signingMode === 'paper' || sd.negotiatedInPerson;
   const prev = c.regeneratedFrom ? (d.history || []).find((h) => String(h._id) === String(c.regeneratedFrom)) : null;
+  // A draft shows the version it will go out with (the published agreement
+  // once Settings publish it), not the one it was created under.
+  const atSend = c.status === 'draft' ? (d.signing && d.signing.termsVersionAtSend) || '' : '';
+  const version = atSend ? `Will be sent as ${atSend}` : c.termsVersion;
   return (
     <section className="card" aria-labelledby="cd-client-title">
       <CardHead icon="home" title={isCustom ? 'Client and address' : 'Client and lot'} id="cd-client-title" />
@@ -327,7 +331,7 @@ function ClientCard({ d, tz }) {
           { label: 'Model', value: p.model, hide: isCustom || !p.model },
           { label: 'Closing', value: fmtDay(p.closingDate), hide: !p.closingDate },
           { label: 'Created', value: `${dayText(c.createdAt, tz)}${c.createdBy ? ` by ${c.createdBy}` : ''}` },
-          { label: 'Agreement version', value: c.termsVersion, hide: !c.termsVersion },
+          { label: 'Agreement version', value: version, hide: !version },
           {
             label: 'Replaces',
             value: prev ? <Link to={`/contracts/${prev._id}`}>{prev.number}</Link> : 'An earlier agreement',

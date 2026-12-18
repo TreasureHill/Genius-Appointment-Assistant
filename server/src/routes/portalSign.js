@@ -34,7 +34,10 @@ const { resolveBrand } = require('../services/contracts/templateDefaults');
 //                the review (envelope.reviews) and logs sign_link_opened
 //   /return      after the ceremony: {state: 'signed' | 'waiting_for_others'
 //                | 'declined' | 'not_finished' | 'not_available' |
-//                'signed_pending'}; at most 3 DocuSign checks per return
+//                'signed_pending'}; the page re-reads our copy (Connect
+//                normally lands within seconds) at most 3 times per return;
+//                DocuSign itself is asked at most once per envelope per 15
+//                minutes, shared with Connect, the poller and staff refresh
 //   /correction  "Something is wrong": a portal request + staff alert
 //   /decline     voids the envelope ("Declined by the client")
 // Errors: {error, message} with invalid_token 400, link_expired 410,
@@ -47,11 +50,17 @@ const router = express.Router();
 
 const MS_MIN = 60 * 1000;
 const WINDOW_MS = 15 * MS_MIN;
-// "At most 3 DocuSign checks per return (+0, +10, +30 s)" (§7.2, §7.6).
+// The return page re-reads our copy at most 3 times per return (+0, +10,
+// +30 s; §7.2, §7.6). Re-reads are free; a DocuSign status request is not:
+// DocuSign allows one per envelope per 15 minutes, so the return page asks
+// only when neither Connect nor any other check (poller, staff refresh, an
+// earlier return) has touched the envelope for that long (claimed atomically
+// on envelope.lastSyncedAt, the poller's own stamp).
 const RETURN_CHECKS = 3;
 const RETURN_SCHEDULE_S = Object.freeze([0, 10, 30]);
 const RETURN_WINDOW_MS = 10 * MS_MIN;
 const RETURN_MIN_GAP_MS = 5 * 1000;
+const STATUS_CHECK_GAP_MS = 15 * MS_MIN;
 const MAX_CORRECTIONS_PER_DAY = 5;
 const MESSAGE_MAX = 1000;
 const SIGNED = new Set(['signed', 'completed']);
@@ -67,6 +76,11 @@ const deps = {
   getSetting: () => Setting.getSingleton(),
   createRecipientView: (envelopeId, a) => docusign.createRecipientView(envelopeId, a),
   applyEnvelopeStatus: (envelopeId, opts) => envelopeSync.applyEnvelopeStatus(envelopeId, opts),
+  // true when this return may ask DocuSign now (and has stamped the check).
+  claimStatusCheck: async (c, now) => {
+    const r = await AlarmContract.updateOne(statusCheckFilter(c, now), { $set: { 'envelope.lastSyncedAt': now } });
+    return Boolean(r && r.modifiedCount);
+  },
   recordReview: (c, index, opts) => envelopeSync.recordReview(c, index, opts),
   requestCorrection: (c, index, opts) => envelopeSync.requestCorrection(c, index, opts),
   declineBySigner: (contractId, opts) => envelopeSync.declineBySigner(contractId, opts),
@@ -100,6 +114,31 @@ function signError(code, extra = {}) {
   const [, message] = SIGN_ERRORS[code] || SIGN_ERRORS.not_available;
   return contractError(code, extra.message || message, extra);
 }
+
+/**
+ * The not_available answer with someone to ask (R4-04, pure): a withdrawn
+ * (voided) agreement says the company withdrew it; any other agreement past
+ * signing keeps the plain sentence. Both add the brand's phone (else its
+ * email) so the client knows how to reach us, since a withdrawal sent by the
+ * app's own email is not announced by DocuSign.
+ * @param {object} c contract (lean)
+ * @param {object} brand templateDefaults.resolveBrand(setting)
+ * @returns {string}
+ */
+function unavailableMessage(c, brand = {}) {
+  const company = String((brand && brand.companyName) || '').trim();
+  const phone = String((brand && brand.phone) || '').trim();
+  const email = String((brand && brand.email) || '').trim();
+  const withdrawn = Boolean(c && c.envelope && c.envelope.status === 'voided');
+  let first = SIGN_ERRORS.not_available[1];
+  if (withdrawn) first = company ? `${company} withdrew this agreement, so it can no longer be signed.` : 'This agreement was withdrawn, so it can no longer be signed.';
+  const reach = phone ? `call us at ${phone}` : email ? `email us at ${email}` : '';
+  return reach ? `${first} If you have a question, ${reach}.` : first;
+}
+
+// The error for a link state that cannot go on (state.message: openLink's
+// wording for not_available).
+const linkError = (state) => signError(state.error, state.message ? { message: state.message } : {});
 
 // "Jane signs first — we'll email you when it's your turn."
 function waitingError(waitingFor) {
@@ -230,14 +269,36 @@ function returnState(c, index, companyName = '') {
   return null;
 }
 
-// In-memory budget of DocuSign checks per return (one process serves the
-// app). Key: `${envelopeId}:${recipientId}`.
+/**
+ * The compare-and-set filter that lets a return ask DocuSign about this
+ * envelope (pure): nothing (Connect: lastConnectAt; poller, staff refresh,
+ * an earlier return: lastSyncedAt) in the last 15 minutes. Same rule as the
+ * poller's quiet envelopes.
+ * @param {object} c contract (lean)
+ * @param {Date} now
+ * @returns {object} AlarmContract filter
+ */
+function statusCheckFilter(c, now) {
+  const quietBefore = new Date(now.getTime() - STATUS_CHECK_GAP_MS);
+  return {
+    _id: c._id,
+    'envelope.id': String((c.envelope && c.envelope.id) || ''),
+    $and: [
+      { $or: [{ 'envelope.lastConnectAt': null }, { 'envelope.lastConnectAt': { $lt: quietBefore } }] },
+      { $or: [{ 'envelope.lastSyncedAt': null }, { 'envelope.lastSyncedAt': { $lt: quietBefore } }] },
+    ],
+  };
+}
+
+// In-memory budget of re-reads per return (one process serves the app).
+// Key: `${envelopeId}:${recipientId}`.
 const returnChecks = new Map();
 
 /**
- * Take one DocuSign check for a return, if the budget allows: at most
- * RETURN_CHECKS within RETURN_WINDOW_MS, at least RETURN_MIN_GAP_MS apart.
- * retryAfter (seconds) follows the +0, +10, +30 s schedule.
+ * Take one re-read for a return, if the budget allows: at most RETURN_CHECKS
+ * within RETURN_WINDOW_MS, at least RETURN_MIN_GAP_MS apart. retryAfter
+ * (seconds) follows the +0, +10, +30 s schedule. Whether DocuSign is asked
+ * is decided separately (statusCheckFilter).
  * @param {string} key
  * @param {Date} now
  * @returns {{ok: boolean, checksLeft: number, retryAfter?: number}}
@@ -288,7 +349,17 @@ async function openLink(req) {
     throw err;
   }
   if (!c) throw signError('not_available');
-  return { c, claims: v.claims, state: envelopeSync.signLinkState(c, v.claims) };
+  const state = envelopeSync.signLinkState(c, v.claims);
+  if (!state.ok && state.error === 'not_available') {
+    let brand = {};
+    try {
+      brand = resolveBrand(await deps.getSetting()) || {};
+    } catch {
+      /* no brand: the plain sentence */
+    }
+    state.message = unavailableMessage(c, brand);
+  }
+  return { c, claims: v.claims, state };
 }
 
 // ---------------------------------------------------------------------------
@@ -298,7 +369,7 @@ async function openLink(req) {
 router.post('/review', reviewLimits, async (req, res) => {
   try {
     const { c, state } = await openLink(req);
-    if (!state.ok) throw signError(state.error);
+    if (!state.ok) throw linkError(state);
     const [setting, document] = await Promise.all([
       deps.getSetting().catch(() => null),
       deps.unsignedMeta(c).catch(() => null),
@@ -313,7 +384,7 @@ router.post('/document', documentLimits, async (req, res) => {
   try {
     const { c, state } = await openLink(req);
     // The unsigned PDF stays downloadable once this signer has signed.
-    if (!state.ok && state.error !== 'already_signed') throw signError(state.error);
+    if (!state.ok && state.error !== 'already_signed') throw linkError(state);
     const doc = await deps.loadUnsigned(c);
     const buf = doc && doc.data ? contractDocuments.openDocumentData(doc) : null;
     if (!buf || !buf.length) throw contractError('not_found', 'The agreement document is not available yet');
@@ -331,7 +402,7 @@ router.post('/document', documentLimits, async (req, res) => {
 router.post('/view', viewLimits, async (req, res) => {
   try {
     const { c, state } = await openLink(req);
-    if (!state.ok) throw signError(state.error);
+    if (!state.ok) throw linkError(state);
     const index = state.index;
     const p = state.purchaser;
     if (!envelopeSync.currentTurn(c).indexes.includes(index)) throw waitingError(envelopeSync.waitingFor(c, index));
@@ -346,10 +417,11 @@ router.post('/view', viewLimits, async (req, res) => {
     }
     let view;
     try {
+      // Exactly the name and email the envelope was created with (R3-02).
       view = await deps.createRecipientView(c.envelope.id, {
         recipientId: p.recipientId,
-        name: p.name || p.email,
-        email: p.email,
+        name: signers.signerName(p),
+        email: signers.signerEmail(p),
         clientUserId: p.clientUserId,
         returnUrl: envelopeSync.signReturnUrl(c._id, p.recipientId),
         // We identified them by the personal link we emailed them.
@@ -379,7 +451,7 @@ router.post('/return', returnLimits, async (req, res) => {
     const { c, claims, state } = await openLink(req);
     // A newer link or a finished envelope still has an answer for the page
     // that comes back from DocuSign; another agreement has none.
-    if (!state.ok && !['already_signed', 'not_available', 'link_replaced'].includes(state.error)) throw signError(state.error);
+    if (!state.ok && !['already_signed', 'not_available', 'link_replaced'].includes(state.error)) throw linkError(state);
     const index = state.index;
     if (index == null || index < 0) throw signError('not_available');
     const p = c.purchasers[index];
@@ -402,10 +474,14 @@ router.post('/return', returnLimits, async (req, res) => {
     if (answer) return res.json(answer);
     if (event !== 'signing_complete' && event !== 'decline') return res.json({ state: 'not_finished' });
 
-    // Signed (or declined) in DocuSign, not in our mirror yet: ask DocuSign,
-    // within the per-return budget.
-    const take = takeReturnCheck(`${claims.eid}:${claims.rid}`, deps.now());
-    if (take.ok && deps.docusignConfigured()) {
+    // Signed (or declined) in DocuSign, not in our mirror yet. Connect
+    // normally brings it within seconds and the page asks again (re-reading
+    // our copy); DocuSign itself is asked only when nothing has checked this
+    // envelope for 15 minutes (one status request per envelope per 15
+    // minutes), otherwise Connect or the poller brings the news.
+    const now = deps.now();
+    const take = takeReturnCheck(`${claims.eid}:${claims.rid}`, now);
+    if (take.ok && deps.docusignConfigured() && (await deps.claimStatusCheck(c, now))) {
       try {
         await deps.applyEnvelopeStatus(c.envelope.id, { actor: 'homeowner', actorName: p.email || '' });
       } catch (err) {
@@ -427,7 +503,7 @@ router.post('/return', returnLimits, async (req, res) => {
 router.post('/correction', correctionLimits, async (req, res) => {
   try {
     const { c, state } = await openLink(req);
-    if (!state.ok) throw signError(state.error);
+    if (!state.ok) throw linkError(state);
     const message = req.body && typeof req.body.message === 'string' ? req.body.message : '';
     if (!message.trim()) throw contractError('validation_failed', 'Tell us what is wrong', { field: 'message' });
     if (message.length > MESSAGE_MAX * 4) throw contractError('validation_failed', `Keep it under ${MESSAGE_MAX} characters`, { field: 'message' });
@@ -445,7 +521,7 @@ router.post('/correction', correctionLimits, async (req, res) => {
 router.post('/decline', declineLimits, async (req, res) => {
   try {
     const { c, state } = await openLink(req);
-    if (!state.ok) throw signError(state.error);
+    if (!state.ok) throw linkError(state);
     if (!deps.docusignConfigured()) throw contractError('not_configured', 'Signing is not available right now. Please try again later.');
     const reason = req.body && typeof req.body.reason === 'string' ? req.body.reason : '';
     await deps.declineBySigner(c._id, { recipientId: state.purchaser.recipientId, reason });
@@ -460,9 +536,12 @@ router.helpers = {
   reviewData,
   returnState,
   takeReturnCheck,
+  statusCheckFilter,
+  unavailableMessage,
   resetReturnChecks: () => returnChecks.clear(),
   SIGN_ERRORS,
   RETURN_CHECKS,
+  STATUS_CHECK_GAP_MS,
   MAX_CORRECTIONS_PER_DAY,
 };
 

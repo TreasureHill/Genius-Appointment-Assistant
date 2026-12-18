@@ -106,6 +106,33 @@ t('assertPasswordOk: < 10 chars is weak_password, > 200 validation_failed', () =
   assert.throws(() => pt.assertPasswordOk('x'.repeat(201)), (e) => e.code === 'validation_failed');
   assert.strictEqual(pt.assertPasswordOk('long enough!'), 'long enough!');
 });
+t('assertPasswordOk (R2-05): repeats, runs, common passwords and "password" with digits are weak_password with a plain message', () => {
+  const weak = (pw, re) => assert.throws(() => pt.assertPasswordOk(pw), (e) => e.code === 'weak_password' && e.status === 400 && e.field === 'password' && re.test(e.message) && !/!/.test(e.message), pw);
+  for (const pw of ['aaaaaaaaaa', '          ', '1212121212', 'abcabcabcabc', 'passpasspass', 'zzzzzzzzzz!!']) weak(pw, /not one character or a short pattern repeated/);
+  for (const pw of ['1234567890', '0123456789', '9876543210', '0987654321', 'abcdefghij', 'ABCDEFGHIJK', 'qwertyuiop', 'poiuytrewq', 'qwertyuiop!', 'asdfghjkl;', '1234567890!!', '12345678901234567890']) {
+    weak(pw, /not a simple run of letters, numbers or keys/);
+  }
+  for (const pw of ['password12', 'Password123', 'Password123!', 'P@ssw0rd2027', 'passw0rd!!!', 'qwerty1234', 'Qwerty12345', 'iloveyou12', 'Welcome123', '1q2w3e4r5t', 'letmein123!']) {
+    weak(pw, /one of the most common passwords/);
+  }
+  // Good passwords (including every one the other suites use) still pass.
+  for (const pw of ['long enough!', 'a strong password', 'passwords are fun', 'correct horse battery', 'a-long-temp-pass', 'another-password-456', 'right-password-123', 'été à Montréal 2027']) {
+    assert.strictEqual(pt.assertPasswordOk(pw), pw);
+  }
+});
+t('assertPasswordOk (R2-05): not the account\'s email address, nor the part before the @ when it has 4+ letters and digits', () => {
+  const email = (pw, address) => assert.throws(() => pt.assertPasswordOk(pw, { email: address }), (e) => e.code === 'weak_password' && e.field === 'password' && /does not contain your email address/.test(e.message), pw);
+  email('robin@example.com', 'robin@example.com');
+  email('Robin@Example.com!!', ' ROBIN@example.com ');
+  email('robin-2027-x', 'robin@example.com');
+  email('Jane.Doe.2027', 'jane.doe@example.com');
+  email('janedoe2027!', 'jane.doe@example.com');
+  email('my jo@example.com pw', 'jo@example.com');
+  // A short local part only counts as the whole address; no email = no rule.
+  assert.strictEqual(pt.assertPasswordOk('jolly good fellow', { email: 'jo@example.com' }), 'jolly good fellow');
+  assert.strictEqual(pt.assertPasswordOk('robin-2027-x'), 'robin-2027-x');
+  assert.strictEqual(pt.assertPasswordOk('a strong password', { email: 'robin@example.com' }), 'a strong password');
+});
 t('portalAccountsFor: one account per unique email, shared inbox joins names', () => {
   const accounts = pt.portalAccountsFor({
     purchasers: [
@@ -232,6 +259,25 @@ t('consumeToken: weak password is refused before the token is touched', async ()
   const raw = await pt.issueToken(u, 'invite');
   await assert.rejects(() => pt.consumeToken(raw, 'invite', 'short'), (e) => e.code === 'weak_password');
   assert.strictEqual((await pt.peekToken(raw)).valid, true);
+});
+t('consumeToken (R2-05): a set-password link refuses a password with the account\'s email in it before the token is touched', async () => {
+  reset();
+  const u = PU.add({ email: 'robin@example.com' });
+  const raw = await pt.issueToken(u, 'invite');
+  await assert.rejects(() => pt.consumeToken(raw, ['invite', 'reset'], 'robin-2027-x'), (e) => e.code === 'weak_password' && /email address/.test(e.message));
+  await assert.rejects(() => pt.consumeToken(raw, 'invite', '1234567890'), (e) => e.code === 'weak_password');
+  assert.strictEqual((await pt.peekToken(raw)).valid, true, 'the link still works');
+  assert.strictEqual(PU.rows[0].tokenVersion, 0);
+  const after = await pt.consumeToken(raw, ['invite', 'reset'], 'a strong password');
+  assert.strictEqual(after.passwordSetVia, 'invite');
+  // An unknown link is still invalid_token (no owner to compare with), and a
+  // used one too.
+  await assert.rejects(() => pt.consumeToken(raw, 'invite', 'a strong password'), (e) => e.code === 'invalid_token');
+  await assert.rejects(() => pt.consumeToken('x'.repeat(43), 'invite', 'robin-2027-x'), (e) => e.code === 'invalid_token');
+});
+t('existing passwords keep working (R2-05): the rules apply to new passwords only, never at log-in', async () => {
+  const hash = await pt.hashPassword('1234567890');
+  assert.strictEqual(await pt.verifyPassword({ passwordHash: hash }, '1234567890'), true);
 });
 t('consumeToken: disabled users cannot use a link', async () => {
   reset();

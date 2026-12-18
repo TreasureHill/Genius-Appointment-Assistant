@@ -12,6 +12,13 @@
 // compensation. Statutory windows are ENFORCED only for agreements sent with
 // the published agreement (legalRules >= 2); older ones get warnings.
 //
+// The windows are judged on the client's NOTICE date (opts.at / noticeAt: the
+// portal request's requestedAt, or the day staff were told), never on the day
+// staff happen to finish (CPA s. 92: a notice counts from when it was given).
+// late_start needs evidence: a recorded monitoringStartedAt. Without one the
+// rule is only "unconfirmed" (a warning for staff), because a missed "Mark
+// monitoring live" click is not proof that monitoring never started.
+//
 // Not legal advice: the rules follow docs/legal/ontario-monitoring-clauses.md
 // §6 (CPA ss. 23, 40, 43; O. Reg. 17/05 s. 83) and must be reviewed by an
 // Ontario lawyer together with the agreement text.
@@ -101,48 +108,68 @@ function isEnforced(c) {
 }
 
 /**
- * Every statutory window that applies to a signed contract, open or not.
- * Unsigned contracts have none.
+ * Every statutory window that applies to a signed contract, open or not,
+ * judged at `at` (the notice date; default now). Unsigned contracts have none.
+ *
+ * Copy-based rules (direct_cooling_off / direct_no_copy / internet_no_copy)
+ * need copy records: a contract signed before `copyTrackedSince`
+ * (Setting.alarm.setupFeatureStartedAt) never recorded its copy, so they are
+ * left out unless a copy date is actually known.
+ *
+ * late_start: with a recorded monitoringStartedAt later than day 30 it is
+ * open from day 30 until that start. With none recorded it never opens; past
+ * day 30 it is marked `unconfirmed` (staff check and record the start).
  * @param {object} c contract
- * @param {{now?: Date}} [opts]
- * @returns {Array<{rule: string, label: string, open: boolean, endsAt: Date|null}>}
- *   endsAt null = open until monitoring starts (late_start)
+ * @param {{now?: Date, at?: Date, copyTrackedSince?: Date|null}} [opts]
+ * @returns {Array<{rule: string, label: string, open: boolean, endsAt: Date|null, unconfirmed?: boolean}>}
+ *   endsAt null = no fixed end (late_start with no start recorded)
  */
 function statutoryWindows(c, opts = {}) {
-  const now = nowOf(opts);
+  const at = toDate(opts.at) || nowOf(opts);
   const signedAt = toDate(c && c.signedAt);
   if (!signedAt) return [];
   const out = [];
-  const add = (rule, open, endsAt) => out.push({ rule, label: RULE_LABELS[rule], open: Boolean(open), endsAt });
+  const add = (rule, open, endsAt, extra = {}) => out.push({ rule, label: RULE_LABELS[rule], open: Boolean(open), endsAt, ...extra });
   const copy = copyAt(c);
-  if (isDirect(c)) {
+  const since = toDate(opts.copyTrackedSince);
+  const copyTracked = Boolean(copy) || !since || signedAt.getTime() >= since.getTime();
+  if (copyTracked && isDirect(c)) {
     if (copy) {
       const ends = addDays(copy, LIMITS.coolingOffDays);
-      add('direct_cooling_off', now < ends, ends);
+      add('direct_cooling_off', at < ends, ends);
     } else {
       const ends = addDays(signedAt, LIMITS.directNoCopyDays);
-      add('direct_no_copy', now < ends, ends);
+      add('direct_no_copy', at < ends, ends);
     }
-  } else {
+  } else if (copyTracked) {
     // Until the copy deadline passes nobody knows yet whether it is late.
     const due = addDays(signedAt, LIMITS.internetCopyDays);
     const ends = addDays(signedAt, LIMITS.internetCancelDays);
-    const late = copy ? copy > due : now > due;
-    add('internet_no_copy', late && now < ends, ends);
+    const late = copy ? copy > due : at > due;
+    add('internet_no_copy', late && at < ends, ends);
   }
-  if (!toDate(c.monitoringStartedAt)) {
-    add('late_start', now > addDays(signedAt, LIMITS.lateStartDays), null);
+  const lateAt = addDays(signedAt, LIMITS.lateStartDays);
+  const started = toDate(c.monitoringStartedAt);
+  if (started) {
+    // Started late: the client could cancel from day 30 until the start.
+    if (started > lateAt) add('late_start', at > lateAt && at < started, started);
+  } else {
+    add('late_start', false, null, { unconfirmed: at > lateAt });
   }
   return out;
 }
 
 /**
- * The open statutory windows, summarised for the preview and the checks.
+ * The open statutory windows at the notice date, summarised for the preview
+ * and the checks.
  * @param {object} c contract
- * @param {{now?: Date}} [opts]
- * @returns {{open: boolean, rule: string, rules: string[], label: string, endsAt: Date|null, enforced: boolean, windows: object[]}}
+ * @param {{now?: Date, at?: Date, copyTrackedSince?: Date|null}} [opts]
+ * @returns {{open: boolean, rule: string, rules: string[], label: string, endsAt: Date|null, enforced: boolean,
+ *   unconfirmed: string[], at: Date, windows: object[]}}
  *   rule = the first open rule (cooling-off first); endsAt = when the last
- *   open window closes (null while one is open-ended or none is open)
+ *   open window closes (null while one is open-ended or none is open);
+ *   unconfirmed = rules that depend on a record staff have not made yet
+ *   (late_start with no start date)
  */
 function statutoryStatus(c, opts = {}) {
   const windows = statutoryWindows(c, opts);
@@ -156,9 +183,15 @@ function statutoryStatus(c, opts = {}) {
     label: open.length ? open[0].label : '',
     endsAt,
     enforced: isEnforced(c),
+    unconfirmed: windows.filter((w) => w.unconfirmed).map((w) => w.rule),
+    at: toDate(opts.at) || nowOf(opts),
     windows,
   };
 }
+
+// The statutory status a cancel is judged by: at the notice date.
+const statusAtNotice = (c, opts = {}) =>
+  statutoryStatus(c, { now: opts.now, at: opts.noticeAt || opts.now, copyTrackedSince: opts.copyTrackedSince });
 
 /**
  * The refund rule frozen at send (Setting.alarm.cancelRefundPolicy then);
@@ -196,14 +229,15 @@ function agreementMinimum(c, { when = 'now', initiatedBy = 'customer' } = {}) {
 
 /**
  * The least the server accepts without an override, for the preview:
- * all payments now while an enforced statutory window is open and something
- * was paid, otherwise the agreement minimum for an immediate cancel.
+ * all payments now while an enforced statutory window was open at the notice
+ * and something was paid, otherwise the agreement minimum for an immediate
+ * cancel.
  * @param {object} c contract
- * @param {{initiatedBy?: string, now?: Date, paidCents?: number}} [opts]
+ * @param {{initiatedBy?: string, now?: Date, noticeAt?: Date|null, paidCents?: number, copyTrackedSince?: Date|null}} [opts]
  * @returns {{when: string, refund: string, reason: string}}
  */
-function minimumFor(c, { initiatedBy = 'customer', now, paidCents } = {}) {
-  const statutory = statutoryStatus(c, { now });
+function minimumFor(c, { initiatedBy = 'customer', now, noticeAt = null, paidCents, copyTrackedSince = null } = {}) {
+  const statutory = statusAtNotice(c, { now, noticeAt, copyTrackedSince });
   const paid = paidCents == null ? 1 : Number(paidCents) || 0;
   if (statutory.open && statutory.enforced && paid > 0) {
     return { when: 'now', refund: 'all_payments', reason: `${statutory.label}: the law requires a full refund` };
@@ -212,20 +246,31 @@ function minimumFor(c, { initiatedBy = 'customer', now, paidCents } = {}) {
 }
 
 /**
- * The choice the Cancel dialog pre-selects.
+ * The choice the Cancel dialog pre-selects. Only an ENFORCED window
+ * pre-selects a full refund (legacy agreements get a warning, never a
+ * pre-selected refund). An unpaid invoice (past due) or a charge taken after
+ * the notice ends it now: "the end of the paid period" would be a period
+ * nobody paid for, or one the client asked not to be charged for.
  * @param {object} c contract
- * @param {{initiatedBy?: string, now?: Date}} [opts]
+ * @param {{initiatedBy?: string, now?: Date, noticeAt?: Date|null, paidCents?: number, openCents?: number,
+ *   afterNoticeCents?: number, copyTrackedSince?: Date|null}} [opts]
  * @returns {{when: 'now'|'period_end', refund: string}}
  */
-function recommendedChoice(c, { initiatedBy = 'customer', now } = {}) {
-  const statutory = statutoryStatus(c, { now });
-  if (statutory.open) return { when: 'now', refund: 'all_payments' };
+function recommendedChoice(c, { initiatedBy = 'customer', now, noticeAt = null, paidCents, openCents = 0, afterNoticeCents = 0, copyTrackedSince = null } = {}) {
+  const statutory = statusAtNotice(c, { now, noticeAt, copyTrackedSince });
+  const paid = paidCents == null ? 1 : Number(paidCents) || 0;
+  if (statutory.open && statutory.enforced && paid > 0) return { when: 'now', refund: 'all_payments' };
   if (initiatedBy === 'company') return { when: 'now', refund: 'unused_days' };
+  const policy = effectivePolicy(c);
+  const nowRefund = policy === 'unused_days' ? 'unused_days' : 'none';
+  const billingStatus = (c && c.billing && c.billing.status) || '';
+  if (Number(openCents) > 0 || ['past_due', 'unpaid'].includes(billingStatus) || Number(afterNoticeCents) > 0) {
+    return { when: 'now', refund: nowRefund };
+  }
   // The client's own portal request says which date they chose (§3.5).
   const request = (c && c.cancelRequest) || {};
   const pending = request.requestedAt && !request.handledAt;
-  const policy = effectivePolicy(c);
-  if (pending && request.effective === 'today') return { when: 'now', refund: policy === 'unused_days' ? 'unused_days' : 'none' };
+  if (pending && request.effective === 'today') return { when: 'now', refund: nowRefund };
   if (pending && request.effective === 'period_end') return { when: 'period_end', refund: 'none' };
   return policy === 'unused_days' ? { when: 'now', refund: 'unused_days' } : { when: 'period_end', refund: 'none' };
 }
@@ -265,7 +310,30 @@ function s83Limit(c, opts = {}) {
 
 // Public part of the statutory status for an error body / response.
 function publicStatutory(s) {
-  return { open: s.open, rule: s.rule, rules: s.rules, label: s.label, endsAt: s.endsAt, enforced: s.enforced };
+  return {
+    open: s.open,
+    rule: s.rule,
+    rules: s.rules,
+    label: s.label,
+    endsAt: s.endsAt,
+    enforced: s.enforced,
+    unconfirmed: s.unconfirmed || [],
+    at: s.at || null,
+  };
+}
+
+/**
+ * Pure: the staff warning for a late start nobody can confirm (no monitoring
+ * start date recorded, more than 30 days after signing at the notice), or ''.
+ * @param {object} c contract
+ * @param {object} s statutoryStatus result
+ * @returns {string}
+ */
+function unconfirmedLateStartWarning(c, s) {
+  if (!s || !(s.unconfirmed || []).includes('late_start')) return '';
+  const signedAt = toDate(c && c.signedAt);
+  const by = signedAt ? ymd(addDays(signedAt, LIMITS.lateStartDays)) : '';
+  return `No monitoring start date is recorded. If monitoring did not start${by ? ` by ${by}` : ' within 30 days of signing'}, the client may cancel with a full refund (CPA s. 23): record the start date, or refund every payment.`;
 }
 
 /**
@@ -283,8 +351,11 @@ function publicStatutory(s) {
  * @param {{when?: string, refund?: string, initiatedBy?: string,
  *   customerAgreedToLess?: {note: string}, statutoryOverride?: {note: string},
  *   s83?: {customerAskedToStartAt: string|Date, keepCents: number, note: string}}} choice
- * @param {{now?: Date, by?: string, amounts?: Record<string, number>, paidCents?: number, noticeAt?: Date}} [opts]
- *   amounts = cents each refund kind pays (none/unused_days/last_payment/all_payments)
+ * @param {{now?: Date, by?: string, amounts?: Record<string, number>, paidCents?: number, noticeAt?: Date,
+ *   copyTrackedSince?: Date|null, recordedRule?: string}} [opts]
+ *   amounts = cents each refund kind pays (none/unused_days/last_payment/all_payments);
+ *   noticeAt = the client's notice (the windows are judged then; default now);
+ *   recordedRule = the window recorded when the notice came in (cancel.statutoryRule)
  * @returns {{statutory: object, minimum: object, statutoryRule: string, keepCents: number,
  *   override: {kind: string, note: string, by: string, at: Date}|null, warnings: string[]}}
  * @throws validation_failed | statutory_refund_required (409; err.statutory, err.required) |
@@ -304,16 +375,17 @@ function checkCancelChoice(c, choice = {}, opts = {}) {
   const amountOf = (k) => (amounts ? Number(amounts[k]) || 0 : 0);
   const meets = (min) => REFUND_RANK[refund] >= REFUND_RANK[min] || Boolean(amounts && amountOf(refund) >= amountOf(min));
 
-  const statutory = statutoryStatus(c, { now });
+  const statutory = statusAtNotice(c, { now, noticeAt: toDate(opts.noticeAt), copyTrackedSince: opts.copyTrackedSince });
   const overrides = [];
   const warnings = [];
   let keepCents = 0;
+  const fullNow = when === 'now' && meets('all_payments');
 
   if (choice.s83) {
     const s = validateS83(c, { when, refund, initiatedBy, s83: choice.s83 }, { now, statutory, noticeAt: opts.noticeAt, paid });
     keepCents = s.keepCents;
     overrides.push({ kind: 's83', note: s.note });
-  } else if (statutory.open && !nothingPaid && !(when === 'now' && meets('all_payments'))) {
+  } else if (statutory.open && !nothingPaid && !fullNow) {
     const note = noteOf(choice.statutoryOverride);
     if (note) {
       overrides.push({ kind: 'statutory_override', note });
@@ -325,6 +397,15 @@ function checkCancelChoice(c, choice = {}, opts = {}) {
         `${statutory.label}${statutory.endsAt ? ` (until ${ymd(statutory.endsAt)})` : ''}: cancel now with a refund of every payment, or record why not`,
         { statutory: publicStatutory(statutory), required: { when: 'now', refund: 'all_payments' } }
       );
+    }
+  }
+
+  if (!statutory.open && !nothingPaid && !fullNow) {
+    const late = unconfirmedLateStartWarning(c, statutory);
+    if (late) warnings.push(late);
+    const recorded = String(opts.recordedRule || '');
+    if (recorded && RULE_LABELS[recorded]) {
+      warnings.push(`When the client gave notice, the app recorded this window as open: ${RULE_LABELS[recorded]}. Check the dates before refunding less than every payment.`);
     }
   }
 
@@ -405,6 +486,9 @@ module.exports = {
   isEnforced,
   statutoryWindows,
   statutoryStatus,
+  statusAtNotice,
+  publicStatutory,
+  unconfirmedLateStartWarning,
   effectivePolicy,
   agreementMinimum,
   minimumFor,

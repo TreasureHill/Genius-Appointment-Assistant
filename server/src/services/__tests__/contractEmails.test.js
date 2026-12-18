@@ -520,6 +520,75 @@ t('stored copy has the token redacted; the sent email keeps it', async () => {
   assert.strictEqual(calls.events[0].type, 'invite_sent');
   assert.strictEqual(calls.sent[0].bcc, undefined);
 });
+t('R2-02: redactTokens finds a token in every form it can take (HTML-escaped "=", URL-encoded, inside href, &amp;t=, exact values, signed-token shape)', () => {
+  const jwtTok = 'eyJhbGciOiJIUzI1NiJ9.eyJjaWQiOiI2NGIwMDAwMSIsInJpZCI6IjEifQ.c2lnbmF0dXJlLXBhcnQtZXhhbXBsZQ';
+  const raw = 'Rnd0mBase64urlToken_abcdefghijklmnop';
+  const forms = [
+    `${env.appUrl}/portal/sign#t=${jwtTok}`,
+    `${env.appUrl}/portal/sign#t&#x3D;${jwtTok}`,
+    `${env.appUrl}/portal/sign#t&#X3d;${jwtTok}`,
+    `${env.appUrl}/portal/sign#t&#61;${jwtTok}`,
+    `${env.appUrl}/portal/sign#t&equals;${jwtTok}`,
+    `${env.appUrl}/portal/sign#t%3D${jwtTok}`,
+    encodeURIComponent(`${env.appUrl}/portal/sign#t=${jwtTok}`),
+    `<a href="${env.appUrl}/portal/pay?contract&#x3D;1#t&#x3D;${jwtTok}">Pay</a>`,
+    `https://x/y?a=1&amp;t=${jwtTok}`,
+    `https://x/y?a=1&amp;token&#x3D;${jwtTok}`,
+    `see ${jwtTok} here`,
+  ];
+  for (const f of forms) {
+    const out = emails.redactTokens(f);
+    assert.ok(!out.includes(jwtTok) && !out.includes('c2lnbmF0dXJl'), `left a token in ${f} → ${out}`);
+  }
+  // A random token (set-password, reset) with no "#t" in front: its exact
+  // value from the email's data, raw, URL-encoded or HTML-escaped.
+  for (const f of [`Code: ${raw}.`, `x=${encodeURIComponent(raw)}`, `<b>${raw}</b>`]) {
+    assert.ok(!emails.redactTokens(f, [raw]).includes(raw), f);
+  }
+  assert.deepStrictEqual(
+    emails.linkSecrets({ signUrl: emails.signUrl(jwtTok), actionUrl: emails.setPasswordUrl(raw, 'invite', { next: '/setup?contract=1' }), payLinkUrl: `${emails.payUrl('1')}#t=PAYTOKEN-abcdefghijk`, signToken: 'short', other: 3 }).sort(),
+    [jwtTok, raw, 'PAYTOKEN-abcdefghijk'].sort()
+  );
+  // Nothing else is touched.
+  const plain = `<a href="${emails.payUrl('1')}">Pay</a> lot=5 &amp; contract=6 https://x/?next=%2Fsetup%3Fcontract%3Dc`;
+  assert.strictEqual(emails.redactTokens(plain), plain);
+});
+
+t('R2-02: a template using {{links.sign}}, {{links.payNow}}, {{links.action}} and the button helper sends working links; the stored copy keeps none of them', async () => {
+  const templates = require('../contracts/templates');
+  const { defaultTemplate } = require('../contracts/templateDefaults');
+  const signTok = 'eyJhbGciOiJIUzI1NiJ9.eyJjaWQiOiI2NGIwMDAwMSIsInJpZCI6IjEifQ.c2lnbmF0dXJlLXNpZ24tbGluaw';
+  const payTok = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1LTEiLCJjaWQiOiI2NGIwIn0.c2lnbmF0dXJlLXBheS1saW5r';
+  const actionTok = 'Rnd0mBase64urlToken_abcdefghijklmnop';
+  const body = [
+    'Sign here: {{links.sign}}',
+    'Pay here: {{links.payNow}}',
+    'Your link: {{links.action}}',
+    '<a href="{{links.sign}}">Sign</a>',
+    '{{{button links.payNow "Set up your payment"}}}',
+  ].join('\n\n');
+  const calls = stub({
+    renderEmail: async (kind, args) => templates.renderEmailTemplate({ ...defaultTemplate(`email_${kind}`), subject: 'Your agreement {{links.sign}}', body, version: 0 }, args),
+  });
+  const data = {
+    signUrl: emails.signUrl(signTok),
+    payLinkUrl: `${emails.payUrl(contract._id)}#t=${payTok}`,
+    actionUrl: emails.setPasswordUrl(actionTok, 'invite'),
+    signerName: 'Jane Doe',
+    recipientName: 'Jane Doe',
+  };
+  const r = await emails.sendContractEmail({ contract, kind: 'sign_request', to: 'jane@example.com', data });
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  const sent = calls.sent[0].html;
+  // The email itself works: Handlebars wrote "=" as &#x3D;, which a mail
+  // client reads back as "=".
+  for (const tok of [signTok, payTok, actionTok]) assert.ok(sent.includes(tok), `the sent email has ${tok.slice(0, 12)}`);
+  assert.ok(/#t&#x3D;/.test(sent), 'the {{…}} form is HTML-escaped');
+  const stored = `${calls.logs[0].subject} ${calls.logs[0].body}`;
+  for (const tok of [signTok, payTok, actionTok, 'c2lnbmF0dXJl']) assert.ok(!stored.includes(tok), `stored copy keeps ${tok.slice(0, 12)}`);
+  assert.ok(!JSON.stringify(calls.events).includes(signTok));
+});
+
 t('gated kinds are skipped unless force', async () => {
   const calls = stub();
   const c = { ...contract, reminders: { enabled: false } };

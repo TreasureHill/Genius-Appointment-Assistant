@@ -678,8 +678,81 @@ const handle = (fn) => async (req, res) => {
 
 const viewAuditAt = new Map();
 
+// Requests another site started in a staff member's browser (a link or a
+// redirect: the staff cookie is SameSite=Lax, so it rides along on a
+// top-level GET) never reach a read that shows contacts or codes and writes
+// an audit entry in that person's name. Browsers say where a request came
+// from in Sec-Fetch-Site; same-origin, same-site, none (typed, bookmarked)
+// and an absent header (older browsers, scripts) pass.
+function noCrossSite(req, res, next) {
+  const site = S(req.get && req.get('sec-fetch-site')).toLowerCase();
+  if (site === 'cross-site') {
+    return res.status(403).json({ error: 'forbidden', message: 'Open this page from the app itself, not from a link on another site.' });
+  }
+  return next();
+}
+
+// Staff reveals of codes (the reveal and both staff code sheets) share one
+// budget per staff user: STAFF_REVEAL_MAX an hour, then 429 before anything
+// is decrypted. One user reaching the codes of more than
+// STAFF_REVEAL_ALERT_AFTER different agreements within the hour alerts the
+// admins (minimal, at most once an hour per user). In memory: one process.
+const STAFF_REVEAL_WINDOW_MS = 60 * 60 * 1000;
+const STAFF_REVEAL_MAX = 30;
+const STAFF_REVEAL_ALERT_AFTER = 5;
+const staffReveals = new Map();
+const staffRevealAlertAt = new Map();
+
+/**
+ * Take one staff reveal from the user's hourly budget.
+ * @param {string} user staff user id (else username)
+ * @param {string} contractId
+ * @param {Date} now
+ * @returns {{ok: boolean, retryAfter?: number, contracts: number, alert: boolean}}
+ */
+function takeStaffReveal(user, contractId, now) {
+  const t = now.getTime();
+  const key = S(user) || 'unknown';
+  const recent = (staffReveals.get(key) || []).filter((r) => t - r.at < STAFF_REVEAL_WINDOW_MS);
+  if (recent.length >= STAFF_REVEAL_MAX) {
+    rememberAt(staffReveals, key, recent);
+    const retryAfter = Math.max(1, Math.ceil((recent[0].at + STAFF_REVEAL_WINDOW_MS - t) / 1000));
+    return { ok: false, retryAfter, contracts: new Set(recent.map((r) => r.contract)).size, alert: false };
+  }
+  recent.push({ at: t, contract: S(contractId) });
+  rememberAt(staffReveals, key, recent);
+  const contracts = new Set(recent.map((r) => r.contract)).size;
+  const lastAlert = staffRevealAlertAt.get(key);
+  const alert = contracts > STAFF_REVEAL_ALERT_AFTER && !(lastAlert && t - lastAlert < STAFF_REVEAL_WINDOW_MS);
+  if (alert) rememberAt(staffRevealAlertAt, key, t);
+  return { ok: true, contracts, alert };
+}
+
+/**
+ * Before a staff reveal or code sheet: one from the user's hourly budget
+ * (rate_limited 429 with retryAfter once it is spent), and the admin alert
+ * when this user has now reached the codes of more than 5 agreements in the
+ * hour. Exported (router.setup) for the reveal in routes/contracts.js.
+ * @param {object} req
+ * @param {object} c the contract about to be revealed
+ */
+async function guardStaffReveal(req, c) {
+  const u = req.user || {};
+  const take = takeStaffReveal(S(u.id || u._id || u.username), idOf(c), deps.now());
+  if (!take.ok) {
+    const minutes = Math.max(1, Math.ceil(take.retryAfter / 60));
+    throw contractError('rate_limited', `You have opened alarm codes many times in the last hour. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`, {
+      retryAfter: take.retryAfter,
+    });
+  }
+  if (take.alert) {
+    await adminAlert(c, { alertKind: 'staff_code_reveals', title: `${who(req) || 'A staff user'} opened the alarm codes of ${take.contracts} agreements in the last hour` });
+  }
+}
+
 // Staff saw the full contacts: contacts_viewed (who, IP, browser), at most
-// every 15 minutes per staff user and contract.
+// every 15 minutes per staff user and contract. Also called by
+// routes/contracts.js when the contract page carries the full call list.
 async function auditStaffView(c, req) {
   const n = Array.isArray(alarmOf(c).callList) ? alarmOf(c).callList.length : 0;
   if (!n) return;
@@ -707,6 +780,7 @@ async function respondView(req, res, id) {
 // POST /:id/alarm/codes/reveal). Audited.
 router.get(
   '/:id/setup',
+  noCrossSite,
   handle(async (req, res) => {
     const [c, setting] = await Promise.all([loadContract(req.params.id), loadSetting()]);
     const view = await setupView(c, { setting, audience: 'staff' });
@@ -802,9 +876,11 @@ function sendPdf(res, pdf, filename) {
 // and whether the spoken words were left out (?verbal=0).
 router.get(
   '/:id/setup/code-sheet.pdf',
+  noCrossSite,
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
     if (setupOf(c).purgedAt) throw contractError('invalid_state', 'The codes of this agreement were deleted after it ended');
+    await guardStaffReveal(req, c);
     const verbal = !['0', 'false', 'no'].includes(S(req.query.verbal).toLowerCase());
     const pdf = await deps.contractDocuments().renderCodeSheet(c, { actor: 'user', actorName: who(req), verbal, log: false });
     await deps.logContractEvent({
@@ -900,6 +976,12 @@ router.post(
 
 router.setup = {
   SIGNED_LIVE,
+  STAFF_REVEAL_MAX,
+  STAFF_REVEAL_ALERT_AFTER,
+  noCrossSite,
+  takeStaffReveal,
+  guardStaffReveal,
+  auditStaffView,
   SETUP_STATUS_LABEL,
   MASKED_STATUSES,
   REMINDER_STATUSES,
@@ -930,6 +1012,8 @@ router._deps = deps;
 router._resetThrottles = () => {
   noticeSentAt.clear();
   viewAuditAt.clear();
+  staffReveals.clear();
+  staffRevealAlertAt.clear();
 };
 
 module.exports = router;

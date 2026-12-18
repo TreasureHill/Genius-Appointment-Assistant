@@ -35,15 +35,29 @@ const contract = (over = {}) => ({
   },
 });
 
-function stubDeps({ pages = [[]], secretsDeleted = 1, sheetsDeleted = 0, modified = 1, failOn = null } = {}) {
+// `pages` answer the first pass (ended agreements), `drafts` the second
+// (restart drafts, R2-07), `sources` the look-up of the agreements those
+// drafts were copied from.
+function stubDeps({ pages = [[]], drafts = [[]], sources = [], secretsDeleted = 1, sheetsDeleted = 0, modified = 1, failOn = null } = {}) {
   const saved = { ...retention._deps };
-  const h = { finds: [], secretDeletes: [], sheetDeletes: [], updates: [], events: [], warnings: [] };
+  const h = { finds: [], draftFinds: [], sourceFinds: [], secretDeletes: [], sheetDeletes: [], updates: [], events: [], warnings: [] };
   let call = 0;
+  let draftCall = 0;
   retention._deps.dbReady = () => true;
   retention._deps.AlarmContract = () => ({
     find: (filter) => {
       const q = { filter };
-      h.finds.push(q);
+      if (filter && filter._id && Array.isArray(filter._id.$in)) {
+        h.sourceFinds.push(q);
+        return {
+          select: (fields) => {
+            q.fields = fields;
+            return { lean: async () => sources.filter((row) => filter._id.$in.includes(String(row._id))) };
+          },
+        };
+      }
+      const isDraft = Boolean(filter && filter.regeneratedFrom);
+      (isDraft ? h.draftFinds : h.finds).push(q);
       return {
         select: (fields) => {
           q.fields = fields;
@@ -53,7 +67,7 @@ function stubDeps({ pages = [[]], secretsDeleted = 1, sheetsDeleted = 0, modifie
               return {
                 limit: (n) => {
                   q.limit = n;
-                  return { lean: async () => pages[call++] || [] };
+                  return { lean: async () => (isDraft ? drafts[draftCall++] : pages[call++]) || [] };
                 },
               };
             },
@@ -155,7 +169,7 @@ t('a due contract: secret and code sheets deleted first, then contacts and notes
   } finally {
     h.restore();
   }
-  assert.deepStrictEqual(r, { checked: 1, purged: 1, secrets: 1, codeSheets: 2, contacts: 2, notes: 1, failed: 0 });
+  assert.deepStrictEqual(r, { checked: 1, purged: 1, drafts: 0, secrets: 1, codeSheets: 2, contacts: 2, notes: 1, failed: 0 });
   assert.deepStrictEqual(h.finds[0].filter, { 'alarm.setup.purgedAt': null, $or: [{ isCurrent: false }, { status: { $in: ['canceled', 'voided', 'declined'] } }] });
   assert.deepStrictEqual(h.finds[0].sort, { _id: 1 });
   assert.ok(h.finds[0].fields.includes('alarm.callList') && h.finds[0].fields.includes('billing.endedAt'), h.finds[0].fields);
@@ -187,7 +201,7 @@ t('a due contract: secret and code sheets deleted first, then contacts and notes
   for (const secret of ['Jane Example', 'Sam Example', '416-555-0100', 'jane@example.com', 'Dog in the yard', 'Neighbour']) {
     assert.ok(!text.includes(secret), `leaked ${secret}`);
   }
-  assert.ok(logs.some((l) => l.startsWith('[retention] 1 agreement(s) purged')), logs.join('\n'));
+  assert.ok(logs.some((l) => l.startsWith('[retention] 1 agreement(s) purged, 0 unsigned restart draft(s) cleared')), logs.join('\n'));
 });
 t('not due yet, live, or a lost race: nothing deleted or nothing logged', async () => {
   const recent = contract({ _id: '64b000000000000000000042', billing: { endedAt: D('2026-08-10T12:00:00Z') } });
@@ -199,7 +213,7 @@ t('not due yet, live, or a lost race: nothing deleted or nothing logged', async 
   } finally {
     h.restore();
   }
-  assert.deepStrictEqual(r, { checked: 2, purged: 0, secrets: 0, codeSheets: 0, contacts: 0, notes: 0, failed: 0 });
+  assert.deepStrictEqual(r, { checked: 2, purged: 0, drafts: 0, secrets: 0, codeSheets: 0, contacts: 0, notes: 0, failed: 0 });
   assert.strictEqual(h.secretDeletes.length + h.sheetDeletes.length + h.updates.length + h.events.length, 0);
   // Another run marked it first: the deletes were harmless repeats, no second event.
   const raced = stubDeps({ pages: [[contract()]], modified: 0 });
@@ -220,7 +234,7 @@ t('a contract that never had codes or contacts is only marked, without an event'
   } finally {
     h.restore();
   }
-  assert.deepStrictEqual(r, { checked: 1, purged: 1, secrets: 0, codeSheets: 0, contacts: 0, notes: 0, failed: 0 });
+  assert.deepStrictEqual(r, { checked: 1, purged: 1, drafts: 0, secrets: 0, codeSheets: 0, contacts: 0, notes: 0, failed: 0 });
   assert.strictEqual(h.updates.length, 1, 'marked, so it is not read again tomorrow');
   assert.strictEqual(h.events.length, 0);
 });
@@ -239,7 +253,7 @@ t('pages through every candidate by _id; a failure on one contract is counted an
   assert.strictEqual(h.finds.length, 2);
   assert.deepStrictEqual(h.finds[1].filter._id, { $gt: page1[199]._id });
   assert.strictEqual(h.finds[0].limit, 200);
-  assert.deepStrictEqual(r, { checked: 202, purged: 1, secrets: 1, codeSheets: 0, contacts: 2, notes: 1, failed: 1 });
+  assert.deepStrictEqual(r, { checked: 202, purged: 1, drafts: 0, secrets: 1, codeSheets: 0, contacts: 2, notes: 1, failed: 1 });
   assert.deepStrictEqual(h.updates.map((u) => u.filter._id), [good._id], 'the failed one is not marked: it is tried again tomorrow');
   assert.ok(logs.some((l) => l.includes('[retention] purge failed') && l.includes(bad._id)), logs.join('\n'));
 });
@@ -262,6 +276,151 @@ t('one pass at a time', async () => {
     retention._deps.AlarmContract = realFind;
     h.restore();
   }
+});
+
+group('restart drafts holding a copied setup (R2-07)');
+const SOURCE = {
+  _id: '64b000000000000000000002',
+  number: 'GA-2026-00002',
+  status: 'canceled',
+  updatedAt: D('2026-05-12T12:00:00Z'),
+  billing: { endedAt: D('2026-05-10T12:00:00Z') },
+  cancel: { at: D('2026-05-10T12:00:00Z') },
+  envelope: {},
+};
+// Copied on 2026-05-20 (Start again, same household), never touched since.
+const restartDraft = (over = {}) =>
+  contract({
+    _id: '64b000000000000000000018',
+    number: 'GA-2026-00018',
+    status: 'draft',
+    isCurrent: true,
+    regeneratedFrom: SOURCE._id,
+    createdAt: D('2026-05-20T15:00:00Z'),
+    updatedAt: D('2026-05-20T15:00:00Z'),
+    billing: {},
+    cancel: {},
+    ...over,
+    alarm: { codesVersion: 1, documents: { codeSheet: null }, ...((over && over.alarm) || {}) },
+  });
+t('due once both the draft and the agreement it was copied from have been quiet for SECRET_RETENTION_DAYS + 30 days', () => {
+  assert.strictEqual(retention.RESTART_GRACE_DAYS, 30);
+  const d = restartDraft();
+  // NOW is 2026-08-20: source ended 102 days ago, draft untouched for 92 days.
+  assert.strictEqual(retention.isRestartCopyDue(d, SOURCE, NOW), true);
+  const at = (iso) => retention.isRestartCopyDue(d, SOURCE, D(iso));
+  assert.strictEqual(at('2026-07-19T15:00:00Z'), false, 'exactly 60 days after the last change: not yet');
+  assert.strictEqual(at('2026-07-19T15:00:01Z'), true);
+  assert.strictEqual(retention.isRestartCopyDue(restartDraft({ updatedAt: D('2026-08-10T09:00:00Z') }), SOURCE, NOW), false, 'staff changed it 10 days ago');
+  const lateEnd = { ...SOURCE, billing: { endedAt: D('2026-07-01T12:00:00Z') } };
+  assert.strictEqual(retention.isRestartCopyDue(d, lateEnd, NOW), false, 'the old agreement ran to 2026-07-01 (cancelled at period end): only 50 days');
+  assert.strictEqual(retention.isRestartCopyDue(restartDraft({ status: 'sent' }), SOURCE, NOW), true, 'sent but never signed (paper, or an envelope nobody touches)');
+  for (const status of ['awaiting_payment', 'active', 'canceled', 'voided']) {
+    assert.strictEqual(retention.isRestartCopyDue(restartDraft({ status }), SOURCE, NOW), false, `${status}: signed or ended, the first pass decides`);
+  }
+  assert.strictEqual(retention.isRestartCopyDue(restartDraft({ regeneratedFrom: null }), SOURCE, NOW), false, 'not a restart');
+  assert.strictEqual(retention.isRestartCopyDue(restartDraft({ alarm: { setup: { purgedAt: NOW } } }), SOURCE, NOW), false);
+  assert.strictEqual(retention.isRestartCopyDue(d, null, NOW), true, 'source gone: the draft creation date stands in for its end');
+  assert.strictEqual(retention.isRestartCopyDue(restartDraft({ createdAt: D('2026-08-01T00:00:00Z'), updatedAt: D('2026-05-20T15:00:00Z') }), null, NOW), false);
+  assert.strictEqual(retention.isRestartCopyDue(null, SOURCE, NOW), false);
+});
+t('runOnce clears an abandoned restart draft: copied codes and code sheets deleted, contacts, notes and codes markers emptied (compare-and-set), not marked purged, one event with counts only', async () => {
+  const d = restartDraft();
+  const h = stubDeps({ pages: [[]], drafts: [[d]], sources: [SOURCE], secretsDeleted: 1, sheetsDeleted: 1 });
+  const logs = [];
+  let r;
+  try {
+    r = await quietly(() => retention.runOnce({ now: NOW }), logs);
+  } finally {
+    h.restore();
+  }
+  assert.deepStrictEqual(r, { checked: 1, purged: 0, drafts: 1, secrets: 1, codeSheets: 1, contacts: 2, notes: 1, failed: 0 });
+  const quietBefore = D('2026-06-21T08:29:00Z'); // NOW - 60 days
+  assert.deepStrictEqual(h.draftFinds[0].filter, {
+    regeneratedFrom: { $ne: null },
+    status: { $in: ['draft', 'sent'] },
+    'alarm.setup.purgedAt': null,
+    updatedAt: { $lt: quietBefore },
+    $or: [
+      { 'alarm.callList.0': { $exists: true } },
+      { 'alarm.codesVersion': { $gt: 0 } },
+      { 'alarm.documents.codeSheet': { $ne: null } },
+      { 'alarm.setup.notes': { $nin: ['', null] } },
+    ],
+  });
+  assert.deepStrictEqual(h.sourceFinds.map((q) => q.filter), [{ _id: { $in: [SOURCE._id] } }], 'the sources are read once per page');
+  assert.ok(h.draftFinds[0].fields.includes('regeneratedFrom') && h.sourceFinds[0].fields.includes('billing.endedAt'));
+  assert.deepStrictEqual(h.secretDeletes, [{ contract: d._id }]);
+  assert.deepStrictEqual(h.sheetDeletes, [{ contract: d._id, kind: 'code_sheet' }]);
+  assert.deepStrictEqual(h.updates, [
+    {
+      filter: { _id: d._id, status: { $in: ['draft', 'sent'] }, 'alarm.setup.purgedAt': null, updatedAt: { $lt: quietBefore } },
+      update: {
+        $set: {
+          'alarm.callList': [],
+          'alarm.setup.notes': '',
+          'alarm.setup.pendingSync': false,
+          'alarm.setup.status': '',
+          'alarm.codesVersion': 0,
+          'alarm.codesGeneratedAt': null,
+          'alarm.codesSource': '',
+          'alarm.documents.codeSheet': null,
+          'alarm.documents.codeSheetGeneratedAt': null,
+        },
+      },
+    },
+  ]);
+  assert.ok(!('alarm.setup.purgedAt' in h.updates[0].update.$set), 'the draft stays usable: a signature later starts the setup afresh');
+  assert.strictEqual(h.events.length, 1);
+  const ev = h.events[0];
+  assert.strictEqual(ev.type, 'secrets_purged');
+  assert.strictEqual(ev.actor, 'system');
+  assert.deepStrictEqual(ev.contract, { _id: d._id, lot: 'l1', project: 'p1', number: 'GA-2026-00018' });
+  assert.strictEqual(
+    ev.message,
+    'Codes, code sheets, emergency contacts and notes copied from GA-2026-00002 deleted: this agreement was not signed or changed for 60 days, and GA-2026-00002 ended more than 60 days ago'
+  );
+  assert.deepStrictEqual(ev.meta, {
+    secrets: 1,
+    codeSheets: 1,
+    contacts: 2,
+    notes: 1,
+    retentionDays: 30,
+    graceDays: 30,
+    restartCopy: true,
+    copiedFrom: SOURCE._id,
+    copiedFromNumber: 'GA-2026-00002',
+    endedAt: D('2026-05-10T12:00:00Z'),
+  });
+  const text = JSON.stringify(ev) + logs.join('\n');
+  for (const secret of ['Jane Example', 'Sam Example', '416-555-0100', 'jane@example.com', 'Dog in the yard', 'Neighbour']) {
+    assert.ok(!text.includes(secret), `leaked ${secret}`);
+  }
+  assert.ok(logs.some((l) => l.startsWith('[retention] 0 agreement(s) purged, 1 unsigned restart draft(s) cleared')), logs.join('\n'));
+});
+t('a restart draft changed recently, copied from an agreement that ended late, or edited during the run keeps its setup', async () => {
+  const edited = restartDraft({ _id: '64b000000000000000000019', updatedAt: D('2026-08-01T09:00:00Z') });
+  const lateSource = { ...SOURCE, _id: '64b000000000000000000003', billing: { endedAt: D('2026-07-15T12:00:00Z') } };
+  const late = restartDraft({ _id: '64b000000000000000000020', regeneratedFrom: lateSource._id });
+  const h = stubDeps({ drafts: [[edited, late]], sources: [SOURCE, lateSource] });
+  let r;
+  try {
+    r = await quietly(() => retention.runOnce({ now: NOW }));
+  } finally {
+    h.restore();
+  }
+  assert.deepStrictEqual(r, { checked: 2, purged: 0, drafts: 0, secrets: 0, codeSheets: 0, contacts: 0, notes: 0, failed: 0 });
+  assert.strictEqual(h.secretDeletes.length + h.sheetDeletes.length + h.updates.length + h.events.length, 0);
+  // Staff saved the draft between the read and the write: the compare-and-set
+  // misses, nothing is counted and no event is logged.
+  const raced = stubDeps({ drafts: [[restartDraft()]], sources: [SOURCE], modified: 0 });
+  try {
+    r = await quietly(() => retention.runOnce({ now: NOW }));
+  } finally {
+    raced.restore();
+  }
+  assert.strictEqual(r.drafts, 0);
+  assert.strictEqual(raced.events.length, 0);
 });
 
 group('module shape');

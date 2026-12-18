@@ -640,6 +640,37 @@ async function resendEnvelope(envelopeId) {
 }
 
 /**
+ * Correct one recipient of a sent envelope who has not signed yet (PUT
+ * /recipients): the company's countersignature handed to another staff user
+ * (R3-04). Keeping the recipientId and clientUserId keeps it the same
+ * embedded signer of this app, now under the new name and email. DocuSign
+ * refuses the change once that recipient has signed, and reports a refusal
+ * either as an error status or as errorDetails in a 200 answer; both throw.
+ * @param {string} envelopeId
+ * @param {{recipientId: string, name: string, email: string, clientUserId: string}} r
+ * @returns {Promise<void>}
+ */
+async function updateSigner(envelopeId, { recipientId, name, email, clientUserId }) {
+  requireConfigured();
+  let d;
+  try {
+    d = await api('put', `/envelopes/${enc(envelopeId)}/recipients`, {
+      data: { signers: [{ recipientId: String(recipientId), name, email, clientUserId }] },
+    });
+  } catch (err) {
+    throw wrapApiError(err, 'recipient update');
+  }
+  const results = (d && Array.isArray(d.recipientUpdateResults) && d.recipientUpdateResults) || [];
+  const refused = results.find((r) => r && r.errorDetails && r.errorDetails.errorCode && r.errorDetails.errorCode !== 'SUCCESS');
+  if (refused) {
+    const det = refused.errorDetails;
+    const e = contractError('envelope_failed', `DocuSign recipient update failed (${det.errorCode}${det.message ? `: ${det.message}` : ''})`);
+    e.docusignErrorCode = det.errorCode;
+    throw e;
+  }
+}
+
+/**
  * Embedded signing URL (in person, app delivery, the company's
  * countersignature). Single use, ~5 min; always opened top-level (the app
  * sends X-Frame-Options DENY, so never in an iframe).
@@ -825,6 +856,7 @@ module.exports = {
   downloadCertificate,
   voidEnvelope,
   resendEnvelope,
+  updateSigner,
   createRecipientView,
   verifyConnectHmac,
   normaliseConnectPayload,

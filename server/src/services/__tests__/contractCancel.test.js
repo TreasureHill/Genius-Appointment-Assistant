@@ -55,17 +55,21 @@ t('refundOptions: last payment, its unused days, every payment (net of refunds),
     paymentRow('in_refunded', { amountRefundedCents: 3728, ...NOV }),
   ];
   const o = billing.refundOptions(rows, { now: NOW });
-  assert.deepStrictEqual(o.none, { cents: 0 });
-  assert.deepStrictEqual(o.last_payment, { cents: 3728, invoiceId: 'in_dec', number: 'INV-in_dec', paidAt: DEC.paidAt });
+  assert.deepStrictEqual(o.none, { cents: 0, more: 0 });
+  assert.deepStrictEqual(o.last_payment, { cents: 3728, more: 3728, invoiceId: 'in_dec', number: 'INV-in_dec', paidAt: DEC.paidAt });
   assert.strictEqual(o.unused_days.cents, Math.round((3728 * 14.5) / 31));
   assert.strictEqual(o.unused_days.cents, 1744);
   assert.strictEqual(o.unused_days.daysLeft, 15);
   assert.strictEqual(o.unused_days.totalDays, 31);
   assert.strictEqual(o.unused_days.invoiceId, 'in_dec');
-  assert.deepStrictEqual(o.all_payments, { cents: 7456, count: 2 });
-  assert.deepStrictEqual(o.afterNotice, { cents: 0, invoiceIds: [] });
+  assert.deepStrictEqual(o.all_payments, { cents: 7456, more: 7456, count: 2 });
+  assert.deepStrictEqual(o.afterNotice, { cents: 0, more: 0, invoiceIds: [], payments: [] });
+  assert.deepStrictEqual(o.alreadyRefunded, { cents: 0, invoiceIds: [] });
   const notice = billing.refundOptions(rows, { now: NOW, noticeAt: D('2026-11-20T00:00:00Z') });
-  assert.deepStrictEqual(notice.afterNotice, { cents: 3728, invoiceIds: ['in_dec'] });
+  assert.deepStrictEqual([notice.afterNotice.cents, notice.afterNotice.invoiceIds], [3728, ['in_dec']]);
+  assert.strictEqual(notice.afterNotice.payments[0].number, 'INV-in_dec');
+  // The after-notice charge is left out of the kinds (it is refunded in full anyway).
+  assert.deepStrictEqual([notice.last_payment.invoiceId, notice.all_payments.cents], ['in_nov', 3728]);
   // A partial refund already made counts against what is left.
   const partial = billing.refundOptions([paymentRow('in_dec', { ...DEC, amountRefundedCents: 3000 })], { now: NOW });
   assert.strictEqual(partial.last_payment.cents, 728);
@@ -128,8 +132,17 @@ t('cancelEmailData: the data.cancel every canceled email gets, whichever path se
     cardLast4: '4242',
     initiatedBy: 'customer',
     variant: '',
+    openCents: 0,
+    paid: true,
+    monitored: true,
   });
   assert.strictEqual(billing.cancelEmailData(ended, { now: NOW, variant: 'restart' }).variant, 'restart');
+  // Arrears left due, and a cancellation before any payment or monitoring.
+  assert.strictEqual(billing.cancelEmailData(ended, { now: NOW, openCents: 3728.4 }).openCents, 3728);
+  const never = billing.cancelEmailData({ cancel: { when: 'now' }, billing: { status: 'canceled', paidCount: 0 } }, { now: NOW, paid: false });
+  assert.deepStrictEqual([never.paid, never.monitored], [false, false]);
+  const startedUnpaid = billing.cancelEmailData({ monitoringStartedAt: NOW, cancel: { when: 'now' }, billing: { status: 'canceled' } }, { now: NOW, paid: false });
+  assert.deepStrictEqual([startedUnpaid.paid, startedUnpaid.monitored], [false, true]);
   assert.strictEqual(billing.cancelEmailData(ended, { now: NOW, variant: 'other' }).variant, '');
   const scheduled = billing.cancelEmailData(
     { cancel: { when: 'period_end', refundKind: 'none' }, billing: { status: 'active', cancelAtPeriodEnd: true, currentPeriodEnd: DEC.periodEnd } },
@@ -155,7 +168,19 @@ t('cancelChoiceFrom: the staff body to a clean choice (legacy atPeriodEnd kept)'
     }
     return null;
   };
-  assert.deepStrictEqual(choice({}), { when: 'period_end', refund: 'none', initiatedBy: 'customer', reason: '', customerAgreedToLess: null, statutoryOverride: null, s83: null });
+  assert.deepStrictEqual(choice({}), {
+    when: 'period_end',
+    refund: 'none',
+    initiatedBy: 'customer',
+    reason: '',
+    customerAgreedToLess: null,
+    statutoryOverride: null,
+    s83: null,
+    voidArrears: false,
+    includeOtherPayments: false,
+  });
+  assert.deepStrictEqual([choice({ voidArrears: true }).voidArrears, choice({ voidArrears: 'yes' }).voidArrears], [true, false]);
+  assert.strictEqual(choice({ includeOtherPayments: true }).includeOtherPayments, true);
   assert.strictEqual(choice({ atPeriodEnd: false }).when, 'now');
   assert.strictEqual(choice({ when: 'now', atPeriodEnd: true }).when, 'now');
   assert.strictEqual(fieldOf({ when: 'soon' }), 'when');
@@ -175,7 +200,9 @@ t('cancelChoiceFrom: the staff body to a clean choice (legacy atPeriodEnd kept)'
 // In-memory models + a recorded fake Stripe
 // ---------------------------------------------------------------------------
 
-const getPath = (o, p) => p.split('.').reduce((v, k) => (v == null ? undefined : v[k]), o);
+// Through arrays like Mongo: 'cancelRefunds.refundId' → every element's refundId.
+const getPath = (o, p) =>
+  p.split('.').reduce((v, k) => (v == null ? undefined : Array.isArray(v) && !/^\d+$/.test(k) ? v.map((x) => (x == null ? undefined : x[k])) : v[k]), o);
 const setPath = (o, p, val) => {
   const ks = p.split('.');
   let cur = o;
@@ -183,7 +210,7 @@ const setPath = (o, p, val) => {
   cur[ks[ks.length - 1]] = val;
 };
 const norm = (v) => (v instanceof mongoose.Types.ObjectId ? String(v) : v instanceof Date ? v.getTime() : v);
-const eq = (a, b) => (b === null ? a == null : norm(a) === norm(b));
+const eq = (a, b) => (Array.isArray(a) && !Array.isArray(b) ? a.some((x) => eq(x, b)) : b === null ? a == null : norm(a) === norm(b));
 function matchCond(val, cond) {
   if (cond && typeof cond === 'object' && !(cond instanceof Date) && !(cond instanceof mongoose.Types.ObjectId)) {
     return Object.entries(cond).every(([op, arg]) => {
@@ -219,6 +246,13 @@ const q = (v) => {
   const chain = { lean: () => p, select: () => chain, sort: () => chain, limit: () => chain, then: (a, b) => p.then(a, b) };
   return chain;
 };
+function applyUpdate(d, u) {
+  for (const [k, v] of Object.entries(u.$set || {})) setPath(d, k, clone(v));
+  for (const [k, v] of Object.entries(u.$push || {})) {
+    const list = getPath(d, k);
+    setPath(d, k, [...(Array.isArray(list) ? list : []), clone(v)]);
+  }
+}
 function fakeModel(Model, rows) {
   const originals = {};
   const patch = {
@@ -232,10 +266,16 @@ function fakeModel(Model, rows) {
       return d;
     },
     updateOne: async (f, u) => {
+      if (fakeModel.failNext && fakeModel.failNext(Model, f, u)) throw new Error('fake: database write failed');
       const d = rows.find((r) => matches(r, f));
       if (!d) return { matchedCount: 0, modifiedCount: 0 };
-      for (const [k, v] of Object.entries(u.$set || {})) setPath(d, k, clone(v));
+      applyUpdate(d, u);
       return { matchedCount: 1, modifiedCount: 1 };
+    },
+    updateMany: async (f, u) => {
+      const ds = rows.filter((r) => matches(r, f));
+      ds.forEach((d) => applyUpdate(d, u));
+      return { matchedCount: ds.length, modifiedCount: ds.length };
     },
   };
   for (const k of Object.keys(patch)) {
@@ -315,7 +355,7 @@ function fakeStripe(h) {
     subscriptions: { retrieve: rec('subscriptions.retrieve'), cancel: rec('subscriptions.cancel'), update: rec('subscriptions.update') },
     invoices: { list: rec('invoices.list'), voidInvoice: rec('invoices.voidInvoice') },
     invoicePayments: { list: rec('invoicePayments.list') },
-    refunds: { create: rec('refunds.create'), retrieve: rec('refunds.retrieve') },
+    refunds: { create: rec('refunds.create'), retrieve: rec('refunds.retrieve'), list: rec('refunds.list') },
   };
 }
 // A basil subscription in the state the fake keeps.
@@ -353,11 +393,26 @@ function useStripe(state) {
       'invoices.voidInvoice': async (invId) => ({ id: invId, status: 'void' }),
       'invoicePayments.list': async ({ invoice }) => ({ data: (state.invoicePayments || {})[invoice] || [] }),
       'refunds.create': async (params, opts) => state.refund(params, opts),
+      // Refunds made so far (by payment), as Stripe lists them.
+      'refunds.list': async (params) => ({
+        data: (state.made || []).filter((r) => (params.charge ? r.charge === params.charge : r.payment_intent === params.payment_intent)),
+      }),
       'sessions.expire': async (sid) => ({ id: sid, status: 'expired' }),
       ...(state.extra || {}),
     })
   );
 }
+// An open invoice as Stripe lists it: its subscription line's service period.
+const openInvoice = (id, periodStart, o = {}) => ({
+  id,
+  status: 'open',
+  number: `INV-${id}`,
+  amount_due: 3728,
+  amount_remaining: 3728,
+  created: unix(periodStart),
+  lines: { data: [{ parent: { type: 'subscription_item_details' }, period: { start: unix(periodStart), end: unix(new Date(periodStart.getTime() + 31 * DAY)) } }] },
+  ...o,
+});
 const paidBy = (type, ref, amount = 3728) => ({
   id: `inpay_${ref}`,
   status: 'paid',
@@ -395,8 +450,13 @@ t('preview: what each refund pays, the policy, the recommendation for the client
   assert.strictEqual(p.lastPayment.cents, 3728);
   assert.strictEqual(p.unusedDays.cents, 1744);
   assert.strictEqual(p.unusedDays.daysLeft, 15);
-  assert.deepStrictEqual(p.allPayments, { cents: 7456, count: 2 });
-  assert.deepStrictEqual(p.statutory, { open: false, rule: '', rules: [], label: '', endsAt: null, enforced: true });
+  assert.deepStrictEqual(p.allPayments, { cents: 7456, more: 7456, count: 2 });
+  assert.deepStrictEqual(p.statutory, { open: false, rule: '', rules: [], label: '', endsAt: null, enforced: true, unconfirmed: [], at: NOW, recordedRule: '' });
+  assert.deepStrictEqual(p.notice, { at: NOW, source: 'now' });
+  assert.strictEqual(p.finishing, false);
+  assert.deepStrictEqual([p.openInvoices.cents, p.openInvoices.count], [0, 0]);
+  assert.strictEqual(p.paidThrough.getTime(), DEC.periodEnd.getTime());
+  assert.deepStrictEqual(p.warnings, []);
   assert.deepStrictEqual(p.s83, { allowed: false });
   assert.deepStrictEqual(p.recommended, { when: 'period_end', refund: 'none' });
   assert.strictEqual(p.minimum.refund, 'none');
@@ -437,15 +497,25 @@ t('cancel now + unused days: no proration, open invoices voided, the refund keye
   pay(c, 'in_dec', DEC);
   const state = {
     sub: subscription('sub_now', { customer: 'cus_now' }),
-    openInvoices: [{ id: 'in_open', status: 'open' }, { id: 'in_paid_meanwhile', status: 'paid' }],
+    // Raised for the next period (after the notice: voided), an unpaid
+    // November (service given: arrears, kept and flagged), one paid meanwhile.
+    openInvoices: [
+      openInvoice('in_open', D('2026-12-20T00:00:00Z')),
+      openInvoice('in_arrears', D('2026-11-01T00:00:00Z'), { amount_remaining: 1000 }),
+      { id: 'in_paid_meanwhile', status: 'paid' },
+    ],
     invoicePayments: { in_dec: [paidBy('pi', 'pi_dec')] },
     refund: async (params) => ({ id: 're_now', amount: params.amount, status: 'succeeded' }),
   };
   useStripe(state);
+  pay(c, 'in_open', { status: 'open', amountPaidCents: 0, amountRemainingCents: 3728, stripeSubscriptionId: 'sub_now', periodStart: D('2026-12-20T00:00:00Z') });
+  pay(c, 'in_arrears', { status: 'open', amountPaidCents: 0, amountRemainingCents: 1000, stripeSubscriptionId: 'sub_now', ...NOV, paidAt: null });
   const out = await billing.cancelContract(c._id, { when: 'now', refund: 'unused_days', initiatedBy: 'customer', reason: 'Moved away' }, { user: 'staff.example', now: NOW });
   assert.deepStrictEqual(called('subscriptions.cancel')[0].args, ['sub_now', { prorate: false, invoice_now: false, cancellation_details: { comment: 'Moved away' } }]);
   assert.deepStrictEqual(called('invoices.list')[0].args[0], { subscription: 'sub_now', status: 'open', limit: 100 });
   assert.deepStrictEqual(called('invoices.voidInvoice').map((x) => x.args[0]), ['in_open']);
+  assert.strictEqual(db.payments.find((p) => p.stripeInvoiceId === 'in_open').status, 'void', 'the row follows at once');
+  assert.deepStrictEqual(out.arrearsKept.map((x) => [x.id, x.cents]), [['in_arrears', 1000]]);
   assert.deepStrictEqual(called('invoicePayments.list')[0].args[0], { invoice: 'in_dec', limit: 10 });
   assert.deepStrictEqual(called('refunds.create')[0].args, [
     { payment_intent: 'pi_dec', amount: 1744, reason: 'requested_by_customer', metadata: { contractId: id, invoiceId: 'in_dec', kind: 'unused_days' } },
@@ -453,7 +523,7 @@ t('cancel now + unused days: no proration, open invoices voided, the refund keye
   ]);
   assert.deepStrictEqual(out.refund, { ok: true, kind: 'unused_days', cents: 1744, status: 'succeeded', ids: ['re_now'], message: '' });
   assert.deepStrictEqual(out.voidedInvoices, ['in_open']);
-  assert.deepStrictEqual(out.warnings, []);
+  assert.deepStrictEqual(out.warnings, ['$10.00 for service before the notice is still due (INV-in_arrears).']);
   assert.strictEqual(out.email.ok, true);
   const after = out.contract;
   assert.strictEqual(after.status, 'canceled');
@@ -477,14 +547,26 @@ t('cancel now + unused days: no proration, open invoices voided, the refund keye
       by: 'staff.example',
     }
   );
-  // History: canceled (from the status change), the voided invoice, the refund.
+  // History: canceled (from the status change), the voided invoice, the
+  // arrears left due, the refund; staff are told about both.
   assert.strictEqual(eventsOf(c, 'canceled').length, 1);
-  assert.deepStrictEqual(eventsOf(c, 'admin_action')[0].meta, { invoiceIds: ['in_open'] });
+  assert.deepStrictEqual(
+    eventsOf(c, 'admin_action').map((e) => e.meta),
+    [
+      { kind: 'invoices_voided', invoiceIds: ['in_open'], cents: 3728 },
+      { kind: 'arrears_kept', invoiceIds: ['in_arrears'], cents: 1000 },
+    ]
+  );
   assert.deepStrictEqual(eventsOf(c, 'refund_issued')[0].meta, { invoiceId: 'in_dec', refundId: 're_now', cents: 1744, kind: 'unused_days', status: 'succeeded' });
-  assert.strictEqual(alerts.length, 1);
-  assert.strictEqual(alerts[0].alertKind, 'refund_issued');
-  assert.strictEqual(alerts[0].title, 'GA-2026-00077: $17.44 refunded (unused days)');
-  assert.ok(alerts[0].lines.some((l) => /by staff\.example/.test(l)));
+  assert.deepStrictEqual(alerts.map((a) => a.alertKind), ['cancel_invoices', 'refund_issued']);
+  assert.ok(alerts[0].lines.some((l) => /Still due .*INV-in_arrears \(\$10\.00\)/.test(l)), alerts[0].lines.join('\n'));
+  assert.strictEqual(alerts[1].title, 'GA-2026-00077: $17.44 refunded (unused days)');
+  assert.ok(alerts[1].lines.some((l) => /by staff\.example/.test(l)));
+  // The refund is recorded on its invoice as it is made (a finish nets it out).
+  assert.deepStrictEqual(
+    db.payments.find((p) => p.stripeInvoiceId === 'in_dec' && String(p.contract) === id).cancelRefunds.map((r) => [r.refundId, r.cents, r.status, r.kind]),
+    [['re_now', 1744, 'succeeded', 'unused_days']]
+  );
   // THE cancel email: once, after the refund, with what the client needs to know.
   assert.strictEqual(cancelEmails(c).length, 1);
   assert.deepStrictEqual(cancelEmails(c)[0].data.cancel, {
@@ -498,6 +580,9 @@ t('cancel now + unused days: no proration, open invoices voided, the refund keye
     cardLast4: '4242',
     initiatedBy: 'customer',
     variant: '',
+    openCents: 1000,
+    paid: true,
+    monitored: true,
   });
   assert.strictEqual(cancelEmails(c)[0].data.atPeriodEnd, false);
   assert.ok(!JSON.stringify(cancelEmails(c)[0].data).includes('Moved away'), 'the staff reason never reaches the client');
@@ -681,6 +766,7 @@ t('state and input: reason required, unsigned refused (void instead), no paid pe
 t('portal cancel at the end of the period: Stripe scheduled at once, request recorded, no email from billing; asking again returns the open request', async () => {
   reset();
   const c = makeContract({ billing: { status: 'active', subscriptionId: 'sub_portal', customerId: 'cus_portal', currentPeriodEnd: DEC.periodEnd } });
+  pay(c, 'in_dec', { ...DEC, stripeSubscriptionId: 'sub_portal' });
   const state = { sub: subscription('sub_portal', { customer: 'cus_portal' }) };
   useStripe(state);
   const requestedAt = D('2026-12-16T20:00:00Z');
@@ -688,7 +774,8 @@ t('portal cancel at the end of the period: Stripe scheduled at once, request rec
   assert.deepStrictEqual(called('subscriptions.update')[0].args, ['sub_portal', { cancel_at_period_end: true, cancellation_details: { comment: 'Cancelled by the client from the portal' } }]);
   assert.strictEqual(r.effective, 'period_end');
   assert.strictEqual(r.effectiveAt.getTime(), DEC.periodEnd.getTime());
-  assert.strictEqual(r.refundRule, 'end_of_month');
+  // The period runs to its end: nothing is left unused (the policy is end_of_month).
+  assert.deepStrictEqual([r.refundRule, r.refundCents, r.openCents, r.monitored, r.policy], ['period_end', 0, 0, true, 'end_of_month']);
   assert.strictEqual(r.alreadyRequested, false);
   const after = contractNow(c);
   assert.strictEqual(after.status, 'active');
@@ -697,7 +784,8 @@ t('portal cancel at the end of the period: Stripe scheduled at once, request rec
     { ...after.cancelRequest, requestedAt: after.cancelRequest.requestedAt.getTime(), effectiveAt: after.cancelRequest.effectiveAt.getTime() },
     { requestedAt: requestedAt.getTime(), effectiveAt: DEC.periodEnd.getTime(), effective: 'period_end', by: 'jane@example.com', handledAt: null, handledBy: '' }
   );
-  assert.deepStrictEqual(eventsOf(c, 'cancel_requested')[0].meta, { effective: 'period_end', refundRule: 'end_of_month' });
+  assert.deepStrictEqual(eventsOf(c, 'cancel_requested')[0].meta, { effective: 'period_end', refundRule: 'period_end' });
+  assert.strictEqual(after.cancel.statutoryRule, '', 'no window open at the notice (recorded for the finish)');
   assert.strictEqual(eventsOf(c, 'cancel_requested')[0].actor, 'homeowner');
   assert.strictEqual(sent.length, 0, 'the portal route sends cancel_requested, not billing');
   const again = await billing.scheduleCustomerCancel(c._id, { effective: 'today', by: 'jane@example.com' });
@@ -772,6 +860,536 @@ t('portal cancel: no subscription closes it today; a contract that is not runnin
   await assert.rejects(billing.scheduleCustomerCancel(notRunning._id, { effective: 'today' }), { code: 'invalid_state' });
   const replaced = makeContract({ isCurrent: false });
   await assert.rejects(billing.scheduleCustomerCancel(replaced._id, { effective: 'today' }), { code: 'invalid_state' });
+});
+
+group('the notice date, interrupted cancels, one-off charges, arrears, one email (review fixes)');
+
+// A direct (paper) agreement whose copy was handed over on Dec 2: the 10-day
+// cooling-off period closes on Dec 12, before NOW (Dec 17).
+const COPY_AT = D('2026-12-02T15:00:00Z');
+const DIRECT = { periodStart: D('2026-12-02T16:00:00Z'), periodEnd: D('2027-01-02T16:00:00Z'), paidAt: D('2026-12-02T16:00:00Z') };
+function coolingOffContract(sub, extra = {}) {
+  return makeContract({
+    signingMode: 'paper',
+    signedAt: D('2026-12-01T15:00:00Z'),
+    monitoringStartedAt: COPY_AT,
+    documents: { copyReceivedAt: COPY_AT },
+    billing: { status: 'active', subscriptionId: sub, customerId: `cus_${sub}`, currentPeriodEnd: DIRECT.periodEnd, pmBrand: 'visa', pmLast4: '4242' },
+    ...extra,
+  });
+}
+// Stripe answers refunds like the real one: each is listed afterwards by its payment.
+const recordingRefunds = (state, prefix) => async (params) => {
+  const r = { id: `${prefix}_${state.made.length + 1}`, amount: params.amount, status: 'succeeded', payment_intent: params.payment_intent, charge: params.charge, metadata: params.metadata };
+  state.made.push(r);
+  return r;
+};
+const failing = (pred) => {
+  fakeModel.failNext = pred;
+  return () => {
+    fakeModel.failNext = null;
+  };
+};
+
+t('R1-01: a portal notice given inside the cooling-off period is judged then; the finish a week later still owes every payment and keeps the window', async () => {
+  reset();
+  const c = coolingOffContract('sub_r101');
+  pay(c, 'in_r101', { ...DIRECT, stripeSubscriptionId: 'sub_r101' });
+  const state = {
+    sub: subscription('sub_r101', { customer: 'cus_sub_r101' }),
+    openInvoices: [],
+    invoicePayments: { in_r101: [paidBy('pi', 'pi_r101')] },
+    made: [],
+  };
+  state.refund = recordingRefunds(state, 're_r101');
+  useStripe(state);
+  const requestedAt = D('2026-12-10T12:00:00Z');
+  // While an enforced window is open the portal offers only "today", with everything back.
+  await assert.rejects(billing.scheduleCustomerCancel(c._id, { effective: 'period_end', requestedAt, by: 'jane@example.com' }), {
+    code: 'validation_failed',
+    message: 'Ending at the end of the paid period is not available for this agreement. Choose today, or call us.',
+  });
+  assert.strictEqual(calls.length, 0, 'nothing reached Stripe');
+  const r = await billing.scheduleCustomerCancel(c._id, { effective: 'today', requestedAt, by: 'jane@example.com' });
+  assert.deepStrictEqual([r.effective, r.refundRule, r.refundCents, r.openCents, r.monitored, r.alreadyRequested], ['today', 'statutory', 3728, 0, true, false]);
+  assert.strictEqual(contractNow(c).cancel.statutoryRule, 'direct_cooling_off', 'recorded at the notice');
+  assert.deepStrictEqual(eventsOf(c, 'cancel_requested')[0].meta, { effective: 'today', refundRule: 'statutory', refundCents: 3728, statutoryRule: 'direct_cooling_off' });
+  // Staff open the dialog on Dec 17, after the window closed: judged at the notice.
+  const preview = await billing.cancelPreview(c._id, { now: NOW });
+  assert.deepStrictEqual([preview.notice.at.getTime(), preview.notice.source], [requestedAt.getTime(), 'portal']);
+  assert.deepStrictEqual([preview.statutory.open, preview.statutory.rule, preview.statutory.recordedRule], [true, 'direct_cooling_off', 'direct_cooling_off']);
+  assert.strictEqual(preview.statutory.at.getTime(), requestedAt.getTime());
+  assert.deepStrictEqual(preview.recommended, { when: 'now', refund: 'all_payments' });
+  assert.strictEqual(preview.minimum.refund, 'all_payments');
+  // Less than every payment is refused before anything is written.
+  await assert.rejects(billing.cancelContract(c._id, { when: 'now', refund: 'none', reason: 'Client cancelled from the portal' }, { user: 'staff.example', now: NOW }), {
+    code: 'statutory_refund_required',
+  });
+  assert.strictEqual(called('refunds.create').length, 0);
+  assert.strictEqual(contractNow(c).cancel.statutoryRule, 'direct_cooling_off', 'a refused finish erases nothing');
+  const out = await billing.cancelContract(c._id, { when: 'now', refund: 'all_payments', reason: 'Client cancelled from the portal' }, { user: 'staff.example', now: NOW });
+  assert.deepStrictEqual(out.refund, { ok: true, kind: 'all_payments', cents: 3728, status: 'succeeded', ids: ['re_r101_1'], message: '' });
+  const after = contractNow(c);
+  assert.strictEqual(after.cancel.statutoryRule, 'direct_cooling_off', 'kept on the finish');
+  assert.strictEqual(after.cancelRequest.handledAt.getTime(), NOW.getTime());
+  assert.strictEqual(cancelEmails(c).length, 1);
+  assert.strictEqual(cancelEmails(c)[0].data.cancel.refundCents, 3728);
+});
+
+t('R1-01 + R1-03: a phone notice staff enter is judged then and kept; a cancel cut off after its refund is finished without refunding twice', async () => {
+  reset();
+  const c = coolingOffContract('sub_r103');
+  pay(c, 'in_r103', { ...DIRECT, stripeSubscriptionId: 'sub_r103' });
+  const state = {
+    sub: subscription('sub_r103', { customer: 'cus_sub_r103' }),
+    openInvoices: [],
+    invoicePayments: { in_r103: [paidBy('pi', 'pi_r103')] },
+    made: [],
+  };
+  state.refund = recordingRefunds(state, 're_r103');
+  useStripe(state);
+  const phoned = D('2026-12-11T14:00:00Z');
+  // Judged at the phone call the window was open: the end of the period without a refund is refused.
+  await assert.rejects(
+    billing.cancelContract(c._id, { when: 'period_end', refund: 'none', reason: 'Client phoned to cancel' }, { user: 'staff.example', now: NOW, noticeAt: phoned }),
+    { code: 'statutory_refund_required' }
+  );
+  // A notice date in the future is not a notice: judged today (window shut), so it goes through the agreement rules only.
+  assert.strictEqual(billing._internal.noticeFor(c, { noticeAt: D('2027-01-05T00:00:00Z'), now: NOW }).source, 'now');
+  // The run stops after the refund, before its totals are saved.
+  const restoreDb = failing((Model, f, u) => Model === AlarmContract && Boolean(u.$set && u.$set['cancel.refundIds']));
+  try {
+    await assert.rejects(
+      billing.cancelContract(c._id, { when: 'now', refund: 'all_payments', reason: 'Client phoned to cancel' }, { user: 'staff.example', now: NOW, noticeAt: phoned }),
+      /database write failed/
+    );
+  } finally {
+    restoreDb();
+  }
+  assert.strictEqual(called('refunds.create').length, 1);
+  const cut = contractNow(c);
+  assert.strictEqual(cut.status, 'canceled');
+  assert.strictEqual(cut.cancel.emailPending, true, 'still to finish');
+  assert.deepStrictEqual([cut.cancelRequest.requestedAt.getTime(), cut.cancelRequest.by, cut.cancelRequest.handledAt], [phoned.getTime(), '', null], 'the notice date is kept');
+  assert.deepStrictEqual(db.payments.find((p) => p.stripeInvoiceId === 'in_r103').cancelRefunds.map((x) => [x.refundId, x.cents, x.kind]), [['re_r103_1', 3728, 'all_payments']]);
+  assert.strictEqual(status.canPerform('cancel', cut), true);
+  assert.strictEqual(cancelEmails(c).length, 0);
+  // The dialog shows what was refunded already and nothing more to refund.
+  const preview = await billing.cancelPreview(c._id, { now: NOW });
+  assert.deepStrictEqual([preview.notice.at.getTime(), preview.notice.source], [phoned.getTime(), 'staff']);
+  assert.strictEqual(preview.statutory.open, true);
+  assert.deepStrictEqual(preview.alreadyRefunded, { cents: 3728, invoiceIds: ['in_r103'], kind: 'all_payments' });
+  assert.deepStrictEqual([preview.allPayments.cents, preview.allPayments.more], [3728, 0]);
+  assert.deepStrictEqual(preview.recommended, { when: 'now', refund: 'all_payments' });
+  // Finishing (no date entered this time; "none" is raised to what was refunded): nothing is refunded twice.
+  const out = await billing.cancelContract(c._id, { when: 'now', refund: 'none', reason: 'Finish the cancellation' }, { user: 'staff.example', now: NOW });
+  assert.strictEqual(called('refunds.create').length, 1, 'never refunded twice');
+  assert.deepStrictEqual(out.refund, { ok: true, kind: 'all_payments', cents: 3728, status: 'succeeded', ids: ['re_r103_1'], message: '' });
+  const done = contractNow(c);
+  assert.deepStrictEqual([done.cancel.refundKind, done.cancel.refundCents, done.cancel.refundStatus, done.cancel.refundIds], ['all_payments', 3728, 'succeeded', ['re_r103_1']]);
+  assert.strictEqual(done.cancel.statutoryRule, 'direct_cooling_off');
+  assert.strictEqual(done.cancelRequest.handledBy, 'staff.example');
+  // The refund the cut-off run never logged is logged once, and staff are told.
+  assert.deepStrictEqual(eventsOf(c, 'refund_issued').map((e) => e.meta.refundId), ['re_r103_1']);
+  assert.deepStrictEqual(alerts.filter((a) => a.alertKind === 'refund_issued').map((a) => a.title), ['GA-2026-00077: $37.28 refunded (all payments)']);
+  assert.strictEqual(cancelEmails(c).length, 1);
+  assert.strictEqual(cancelEmails(c)[0].data.cancel.refundCents, 3728);
+});
+
+t('R1-03: a refund whose record was lost is found at Stripe and counted; an idempotency answer means it exists, never that it failed', async () => {
+  reset();
+  // (a) The row write after the refund was lost as well: Stripe's own list of this cancel's refunds is the record.
+  const a = makeContract({ billing: { status: 'active', subscriptionId: 'sub_lost', customerId: 'cus_lost', currentPeriodEnd: DEC.periodEnd, pmBrand: 'visa', pmLast4: '4242' } });
+  pay(a, 'in_lost', { ...DEC, stripeSubscriptionId: 'sub_lost' });
+  const stateA = { sub: subscription('sub_lost', { customer: 'cus_lost' }), openInvoices: [], invoicePayments: { in_lost: [paidBy('pi', 'pi_lost')] }, made: [] };
+  stateA.refund = recordingRefunds(stateA, 're_lost');
+  useStripe(stateA);
+  const restoreDb = failing((Model, f, u) => (Model === ContractPayment && Boolean(u.$push)) || (Model === AlarmContract && Boolean(u.$set && u.$set['cancel.refundIds'])));
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    await assert.rejects(billing.cancelContract(a._id, { when: 'now', refund: 'unused_days', reason: 'Moved away' }, { user: 'staff.example', now: NOW }), /database write failed/);
+  } finally {
+    restoreDb();
+    console.warn = warn;
+  }
+  assert.strictEqual(called('refunds.create').length, 1);
+  assert.ok(!(db.payments.find((p) => p.stripeInvoiceId === 'in_lost').cancelRefunds || []).length, 'nothing recorded in the database');
+  const outA = await billing.cancelContract(a._id, { when: 'now', refund: 'unused_days', reason: 'Moved away' }, { user: 'staff.example', now: NOW });
+  assert.strictEqual(called('refunds.create').length, 1, 'found at Stripe, not repeated');
+  assert.deepStrictEqual(called('refunds.list').slice(-1)[0].args[0], { payment_intent: 'pi_lost', limit: 100 });
+  assert.deepStrictEqual(outA.refund, { ok: true, kind: 'unused_days', cents: 1744, status: 'succeeded', ids: ['re_lost_1'], message: '' });
+  assert.deepStrictEqual(db.payments.find((p) => p.stripeInvoiceId === 'in_lost').cancelRefunds.map((x) => [x.refundId, x.cents]), [['re_lost_1', 1744]]);
+  assert.strictEqual(cancelEmails(a).length, 1);
+
+  // (b) Stripe answers the retry with an idempotency error (same key, other
+  // amount): the refund exists. Its list lags, so it shows on the second look.
+  reset();
+  const b = makeContract({ billing: { status: 'active', subscriptionId: 'sub_idem', customerId: 'cus_idem', currentPeriodEnd: DEC.periodEnd, pmBrand: 'visa', pmLast4: '4242' } });
+  pay(b, 'in_idem', { ...DEC, stripeSubscriptionId: 'sub_idem' });
+  const existing = { id: 're_idem', amount: 1744, status: 'succeeded', payment_intent: 'pi_idem', metadata: { contractId: String(b._id), invoiceId: 'in_idem', kind: 'unused_days' } };
+  let looks = 0;
+  useStripe({
+    sub: subscription('sub_idem', { customer: 'cus_idem' }),
+    openInvoices: [],
+    invoicePayments: { in_idem: [paidBy('pi', 'pi_idem')] },
+    refund: async () => {
+      const err = new Error('Keys for idempotent requests can only be used with the same parameters they were first used with.');
+      err.type = 'StripeIdempotencyError';
+      err.rawType = 'idempotency_error';
+      throw err;
+    },
+    extra: { 'refunds.list': async () => ({ data: looks++ ? [existing] : [] }) },
+  });
+  const outB = await billing.cancelContract(b._id, { when: 'now', refund: 'unused_days', reason: 'Moved away' }, { user: 'staff.example', now: NOW });
+  assert.deepStrictEqual(outB.refund, { ok: true, kind: 'unused_days', cents: 1744, status: 'succeeded', ids: ['re_idem'], message: '' });
+  assert.strictEqual(eventsOf(b, 'refund_failed').length, 0);
+  assert.deepStrictEqual(eventsOf(b, 'refund_issued').map((e) => e.meta.refundId), ['re_idem']);
+  assert.deepStrictEqual([contractNow(b).cancel.refundStatus, contractNow(b).cancel.refundError], ['succeeded', '']);
+  assert.deepStrictEqual(alerts.map((x) => x.alertKind), ['refund_issued']);
+  assert.strictEqual(cancelEmails(b)[0].data.cancel.refundStatus, 'succeeded');
+});
+
+t('R1-05: a one-off charge (a false-alarm fee) is not a monitoring payment: listed apart, refunded only when staff add it', async () => {
+  reset();
+  const fee = {
+    billingReason: 'manual',
+    amountPaidCents: 16950,
+    totalCents: 16950,
+    paidAt: D('2026-12-15T00:00:00Z'),
+    invoiceCreatedAt: D('2026-12-15T00:00:00Z'),
+    periodStart: D('2026-12-15T00:00:00Z'),
+    periodEnd: D('2026-12-15T00:00:00Z'),
+  };
+  const rows = [paymentRow('in_nov', { ...NOV, stripeSubscriptionId: 'sub_fee' }), paymentRow('in_dec', { ...DEC, stripeSubscriptionId: 'sub_fee' }), paymentRow('in_fee', fee)];
+  const o = billing.refundOptions(rows, { now: NOW });
+  assert.strictEqual(o.last_payment.invoiceId, 'in_dec', 'never the fee');
+  assert.deepStrictEqual([o.unused_days.invoiceId, o.unused_days.cents, o.unused_days.totalDays], ['in_dec', 1744, 31]);
+  assert.strictEqual(o.all_payments.cents, 7456, 'monitoring payments only');
+  assert.deepStrictEqual([o.otherPayments.cents, o.otherPayments.count, o.otherPayments.payments.map((p) => p.invoiceId)], [16950, 1, ['in_fee']]);
+  // A fee raised after the client's notice is not refunded automatically either.
+  const notice = D('2026-12-10T00:00:00Z');
+  assert.strictEqual(billing.refundOptions(rows, { now: NOW, noticeAt: notice }).afterNotice.cents, 0);
+  assert.deepStrictEqual(billing.planRefunds(rows, 'none', { now: NOW, noticeAt: notice }), []);
+  assert.deepStrictEqual(billing.planRefunds(rows, 'unused_days', { now: NOW, includeOther: true }), [
+    { invoiceId: 'in_dec', cents: 1744 },
+    { invoiceId: 'in_fee', cents: 16950, other: true },
+  ]);
+  assert.deepStrictEqual([billing.isMonitoringRow(rows[2]), billing.isMonitoringRow(paymentRow('x', { billingReason: 'subscription_cycle' }))], [false, true]);
+  // The service period comes from the subscription line, whatever line is first.
+  const mixed = billing.paymentFromInvoice({
+    id: 'in_mixed',
+    status: 'paid',
+    subscription: 'sub_fee',
+    lines: {
+      data: [
+        { parent: { type: 'invoice_item_details' }, period: { start: unix(D('2026-12-15T00:00:00Z')), end: unix(D('2026-12-15T00:00:00Z')) } },
+        { parent: { type: 'subscription_item_details' }, period: { start: unix(DEC.periodStart), end: unix(DEC.periodEnd) } },
+      ],
+    },
+  });
+  assert.deepStrictEqual([mixed.periodStart.getTime(), mixed.periodEnd.getTime()], [DEC.periodStart.getTime(), DEC.periodEnd.getTime()]);
+
+  const c = makeContract({ billing: { status: 'active', subscriptionId: 'sub_fee', customerId: 'cus_fee', currentPeriodEnd: DEC.periodEnd, pmBrand: 'visa', pmLast4: '4242' } });
+  pay(c, 'in_nov', { ...NOV, stripeSubscriptionId: 'sub_fee' });
+  pay(c, 'in_dec', { ...DEC, stripeSubscriptionId: 'sub_fee' });
+  pay(c, 'in_fee', fee);
+  useStripe({
+    sub: subscription('sub_fee', { customer: 'cus_fee' }),
+    openInvoices: [],
+    invoicePayments: { in_dec: [paidBy('pi', 'pi_dec_fee')], in_fee: [paidBy('charge', 'ch_fee', 16950)] },
+    refund: async (params) => ({ id: `re_${params.metadata.invoiceId}`, amount: params.amount, status: 'succeeded' }),
+  });
+  const preview = await billing.cancelPreview(c._id, { now: NOW });
+  assert.deepStrictEqual(
+    [preview.lastPayment.invoiceId, preview.unusedDays.cents, preview.allPayments.cents, preview.otherPayments.cents],
+    ['in_dec', 1744, 7456, 16950]
+  );
+  const out = await billing.cancelContract(c._id, { when: 'now', refund: 'unused_days', includeOtherPayments: true, reason: 'Moved away' }, { user: 'staff.example', now: NOW });
+  assert.deepStrictEqual(
+    called('refunds.create').map((x) => [x.args[0].metadata.invoiceId, x.args[0].amount, x.args[0].charge || x.args[0].payment_intent]),
+    [['in_dec', 1744, 'pi_dec_fee'], ['in_fee', 16950, 'ch_fee']]
+  );
+  assert.strictEqual(out.refund.cents, 18694);
+  assert.strictEqual(contractNow(c).cancel.refundCents, 18694);
+});
+
+t('R4-02 / R5-02 / EXTRA-A1: a past-due account ends today only; the overdue month stays due, a later invoice is voided, both logged and flagged', async () => {
+  reset();
+  // November paid; December open after failed tries (service given: arrears);
+  // an invoice for a period that starts after the client's notice.
+  const c = makeContract({ billing: { status: 'past_due', subscriptionId: 'sub_due', customerId: 'cus_due', currentPeriodEnd: DEC.periodEnd, pmBrand: 'visa', pmLast4: '4242' } });
+  pay(c, 'in_nov', { ...NOV, stripeSubscriptionId: 'sub_due' });
+  pay(c, 'in_due', { ...DEC, paidAt: null, status: 'open', amountPaidCents: 0, amountRemainingCents: 3728, stripeSubscriptionId: 'sub_due', nextPaymentAttempt: D('2027-01-19T12:00:00Z') });
+  const laterStart = D('2026-12-16T00:00:00Z');
+  pay(c, 'in_later', { periodStart: laterStart, periodEnd: D('2027-01-16T00:00:00Z'), paidAt: null, status: 'open', amountPaidCents: 0, amountRemainingCents: 3728, stripeSubscriptionId: 'sub_due' });
+  const state = {
+    sub: subscription('sub_due', { customer: 'cus_due', status: 'past_due' }),
+    openInvoices: [openInvoice('in_due', DEC.periodStart), openInvoice('in_later', laterStart)],
+    invoicePayments: {},
+  };
+  useStripe(state);
+  // The staff dialog: end now (the period is unpaid), with the open invoices listed.
+  const preview = await billing.cancelPreview(c._id, { now: NOW });
+  assert.deepStrictEqual(preview.recommended, { when: 'now', refund: 'none' });
+  assert.deepStrictEqual([preview.openInvoices.cents, preview.openInvoices.count], [7456, 2]);
+  // The portal: only "today"; the end of the period is refused.
+  const requestedAt = D('2026-12-15T12:00:00Z');
+  const terms = billing.customerCancelTerms(contractNow(c), db.payments.filter((p) => String(p.contract) === String(c._id)), { now: requestedAt, noticeAt: requestedAt });
+  assert.deepStrictEqual([terms.options, terms.openCents, terms.terms.today.refundRule], [['today'], 3728, 'none']);
+  await assert.rejects(billing.scheduleCustomerCancel(c._id, { effective: 'period_end', requestedAt, by: 'jane@example.com' }), { code: 'validation_failed' });
+  const r = await billing.scheduleCustomerCancel(c._id, { effective: 'today', requestedAt, by: 'jane@example.com' });
+  assert.deepStrictEqual([r.effective, r.refundRule, r.openCents, r.monitored], ['today', 'none', 3728, true]);
+  // Only the invoice for after the notice is voided; the overdue December stays due.
+  assert.deepStrictEqual(called('invoices.voidInvoice').map((x) => x.args[0]), ['in_later']);
+  assert.deepStrictEqual(
+    db.payments.filter((p) => String(p.contract) === String(c._id)).map((p) => [p.stripeInvoiceId, p.status]),
+    [['in_nov', 'paid'], ['in_due', 'open'], ['in_later', 'void']]
+  );
+  assert.deepStrictEqual(
+    eventsOf(c, 'admin_action').map((e) => [e.meta.kind, e.meta.invoiceIds, e.actor]),
+    [['invoices_voided', ['in_later'], 'homeowner'], ['arrears_kept', ['in_due'], 'homeowner']]
+  );
+  assert.deepStrictEqual(alerts.map((a) => a.alertKind), ['cancel_invoices']);
+  assert.ok(alerts[0].lines.some((l) => l.startsWith('Still due (service before the cancellation): INV-in_due ($37.28)')), alerts[0].lines.join('\n'));
+  // Staff finish; they choose to void the overdue month too (logged, and the email says nothing is due).
+  state.openInvoices = [openInvoice('in_due', DEC.periodStart)];
+  const out = await billing.cancelContract(c._id, { when: 'now', refund: 'none', voidArrears: true, reason: 'Client cancelled from the portal' }, { user: 'staff.example', now: NOW });
+  assert.deepStrictEqual(out.voidedInvoices, ['in_due']);
+  assert.deepStrictEqual(out.arrearsKept, []);
+  assert.deepStrictEqual(eventsOf(c, 'admin_action').slice(-1)[0].meta, { kind: 'invoices_voided', invoiceIds: ['in_due'], cents: 3728 });
+  assert.match(eventsOf(c, 'admin_action').slice(-1)[0].message, /staff chose to void the arrears/);
+  assert.deepStrictEqual([cancelEmails(c).length, cancelEmails(c)[0].data.cancel.openCents], [1, 0]);
+});
+
+t('R4-02: a staff cancel that leaves the overdue month due says so in the email (never "not charged again" alone)', async () => {
+  reset();
+  const c = makeContract({ billing: { status: 'past_due', subscriptionId: 'sub_due2', customerId: 'cus_due2', currentPeriodEnd: DEC.periodEnd, pmBrand: 'visa', pmLast4: '4242' } });
+  pay(c, 'in_nov', { ...NOV, stripeSubscriptionId: 'sub_due2' });
+  pay(c, 'in_due2', { ...DEC, paidAt: null, status: 'open', amountPaidCents: 0, amountRemainingCents: 3728, stripeSubscriptionId: 'sub_due2' });
+  useStripe({ sub: subscription('sub_due2', { customer: 'cus_due2', status: 'past_due' }), openInvoices: [openInvoice('in_due2', DEC.periodStart)], invoicePayments: {} });
+  const out = await billing.cancelContract(c._id, { when: 'now', refund: 'none', reason: 'Client asked to stop' }, { user: 'staff.example', now: NOW });
+  assert.strictEqual(called('invoices.voidInvoice').length, 0, 'arrears are never written off silently');
+  assert.deepStrictEqual(out.warnings, ['$37.28 for service before the notice is still due (INV-in_due2).']);
+  const data = cancelEmails(c)[0].data;
+  assert.strictEqual(data.cancel.openCents, 3728);
+  const txt = emails.canceledEmail({ contract: contractNow(c), setting: {}, data }).text;
+  assert.ok(txt.includes('Your overdue payment of $37.28 is still due. Apart from it, you are not charged again.'), txt);
+});
+
+t('EXTRA-C3: a charge raised after the client\'s notice is shown, recommended against, and refunded in full on every finish (the end of the period too)', async () => {
+  reset();
+  const c = makeContract({ billing: { status: 'active', subscriptionId: 'sub_c3', customerId: 'cus_c3', currentPeriodEnd: DEC.periodEnd, pmBrand: 'visa', pmLast4: '4242' } });
+  pay(c, 'in_nov', { ...NOV, stripeSubscriptionId: 'sub_c3' });
+  pay(c, 'in_dec', { ...DEC, invoiceCreatedAt: DEC.periodStart, stripeSubscriptionId: 'sub_c3' });
+  const state = {
+    sub: subscription('sub_c3', { customer: 'cus_c3' }),
+    openInvoices: [],
+    invoicePayments: { in_dec: [paidBy('pi', 'pi_c3')] },
+    refund: async (params) => ({ id: 're_c3', amount: params.amount, status: 'succeeded' }),
+  };
+  useStripe(state);
+  const phoned = D('2026-11-28T15:00:00Z'); // before December was charged
+  const preview = await billing.cancelPreview(c._id, { now: NOW, noticeAt: phoned });
+  assert.deepStrictEqual([preview.afterNotice.cents, preview.afterNotice.invoiceIds], [3728, ['in_dec']]);
+  assert.deepStrictEqual(preview.recommended, { when: 'now', refund: 'none' });
+  assert.strictEqual(preview.allPayments.cents, 3728, 'November; December is refunded whatever the kind');
+  const out = await billing.cancelContract(c._id, { when: 'period_end', refund: 'none', reason: 'Client phoned to cancel' }, { user: 'staff.example', now: NOW, noticeAt: phoned });
+  assert.deepStrictEqual(called('refunds.create').map((x) => [x.args[0].metadata.invoiceId, x.args[0].amount]), [['in_dec', 3728]]);
+  assert.deepStrictEqual([out.refund.kind, out.refund.cents, out.refund.ok], ['none', 3728, true]);
+  const after = contractNow(c);
+  assert.strictEqual(after.billing.cancelAtPeriodEnd, true);
+  assert.deepStrictEqual([after.cancelRequest.requestedAt.getTime(), after.cancelRequest.effective, after.cancelRequest.handledBy], [phoned.getTime(), 'period_end', 'staff.example']);
+  assert.strictEqual(cancelEmails(c)[0].data.cancel.refundCents, 3728);
+});
+
+t('R1-09: two portal submits at once act once (one Stripe call, one request, one event)', async () => {
+  reset();
+  const c = makeContract({ billing: { status: 'active', subscriptionId: 'sub_twice', customerId: 'cus_twice', currentPeriodEnd: DEC.periodEnd } });
+  pay(c, 'in_dec', { ...DEC, stripeSubscriptionId: 'sub_twice' });
+  useStripe({ sub: subscription('sub_twice', { customer: 'cus_twice' }), openInvoices: [] });
+  const [a, b] = await Promise.all([
+    billing.scheduleCustomerCancel(c._id, { effective: 'today', by: 'jane@example.com' }),
+    billing.scheduleCustomerCancel(c._id, { effective: 'today', by: 'john@example.com' }),
+  ]);
+  assert.deepStrictEqual([a.alreadyRequested, b.alreadyRequested], [false, true]);
+  assert.strictEqual(called('subscriptions.cancel').length, 1);
+  assert.strictEqual(called('invoices.list').length, 1);
+  assert.strictEqual(eventsOf(c, 'cancel_requested').length, 1);
+  assert.strictEqual(contractNow(c).cancelRequest.by, 'jane@example.com');
+  assert.strictEqual(b.effective, 'today');
+});
+
+t('R1-04 / R5-01 / R5-04: what the portal promises follows what will happen (a statutory full refund, a review, nothing paid, the policy)', () => {
+  const base = {
+    status: 'active',
+    isCurrent: true,
+    signedAt: D('2026-10-01T15:00:00Z'),
+    legalRules: 2,
+    cancelPolicy: 'end_of_month',
+    signingMode: 'remote',
+    documents: { copySentAt: D('2026-10-01T15:05:00Z') },
+    monitoringStartedAt: D('2026-10-02T15:00:00Z'),
+    billing: { status: 'active', subscriptionId: 'sub_t', currentPeriodEnd: DEC.periodEnd },
+  };
+  const paidRowsT = [paymentRow('in_nov', { ...NOV, stripeSubscriptionId: 'sub_t' }), paymentRow('in_dec', { ...DEC, stripeSubscriptionId: 'sub_t' })];
+  const plain = billing.customerCancelTerms(base, paidRowsT, { now: NOW });
+  assert.deepStrictEqual(plain.options, ['period_end', 'today']);
+  assert.deepStrictEqual(plain.terms, { today: { refundRule: 'end_of_month', refundCents: 0 }, period_end: { refundRule: 'period_end', refundCents: 0 } });
+  assert.deepStrictEqual([plain.paid, plain.monitored, plain.openCents, plain.paidThrough.getTime()], [true, true, 0, DEC.periodEnd.getTime()]);
+  assert.deepStrictEqual(billing.customerCancelTerms({ ...base, cancelPolicy: 'unused_days' }, paidRowsT, { now: NOW }).terms.today, { refundRule: 'unused_days', refundCents: 1744 });
+  // An enforced window open at the notice: only today, everything back.
+  const cooling = { ...base, signingMode: 'paper', signedAt: D('2026-12-01T15:00:00Z'), monitoringStartedAt: COPY_AT, documents: { copyReceivedAt: D('2026-12-12T15:00:00Z') } };
+  const decOnly = [paymentRow('in_dec', { ...DEC, stripeSubscriptionId: 'sub_t' })];
+  const st = billing.customerCancelTerms(cooling, decOnly, { now: NOW });
+  assert.deepStrictEqual([st.options, st.terms.today], [['today'], { refundRule: 'statutory', refundCents: 3728 }]);
+  assert.deepStrictEqual([st.statutory.open, st.statutory.enforced, st.statutory.rule], [true, true, 'direct_cooling_off']);
+  // The same window on an older agreement (not enforced): staff review, nothing promised either way.
+  const legacy = billing.customerCancelTerms({ ...cooling, legalRules: 1 }, decOnly, { now: NOW });
+  assert.deepStrictEqual([legacy.options, legacy.terms.today.refundRule, legacy.terms.period_end.refundRule], [['period_end', 'today'], 'review', 'review']);
+  // A late start nobody recorded: a review too, never a promise.
+  assert.strictEqual(billing.customerCancelTerms({ ...base, monitoringStartedAt: null }, paidRowsT, { now: NOW }).terms.today.refundRule, 'review');
+  // Nothing paid (awaiting the first payment): nothing to refund; never monitored.
+  const unpaid = billing.customerCancelTerms({ ...base, status: 'awaiting_payment', monitoringStartedAt: null, billing: { status: 'checkout_open' } }, [], { now: NOW });
+  assert.deepStrictEqual([unpaid.options, unpaid.terms.today, unpaid.paid, unpaid.monitored], [['today'], { refundRule: 'nothing_paid', refundCents: 0 }, false, false]);
+  // Past due: only today; what is overdue stays due.
+  const dueRows = [paidRowsT[0], paymentRow('in_dec', { ...DEC, status: 'open', amountPaidCents: 0, amountRemainingCents: 3728, paidAt: null, stripeSubscriptionId: 'sub_t' })];
+  const due = billing.customerCancelTerms({ ...base, billing: { ...base.billing, status: 'past_due' } }, dueRows, { now: NOW });
+  assert.deepStrictEqual([due.options, due.openCents, due.terms.today.refundRule], [['today'], 3728, 'none']);
+});
+
+t('R4-11: the unused days shown match the amount (one fraction, whole days rounded)', () => {
+  const { unusedPart } = billing._internal;
+  const row = { periodStart: D('2026-12-09T00:00:00Z'), periodEnd: D('2027-01-08T00:00:00Z') };
+  const u = unusedPart({ row, paid: 5084, avail: 5084 }, D('2026-12-31T20:00:00Z')); // 7.17 days left
+  assert.deepStrictEqual([u.cents, u.daysLeft, u.totalDays], [1215, 7, 30]);
+  assert.ok(Math.abs(u.daysLeft * (5084 / 30) - u.cents) <= 5084 / 30 / 2, 'days × the daily amount is within half a day of the amount');
+  assert.strictEqual(unusedPart({ row, paid: 5084, avail: 5084 }, D('2026-12-31T05:00:00Z')).daysLeft, 8, '7.8 days → about 8');
+});
+
+t('R1-08: a cancel email that failed is retried (at most 3 tries, settled 10 minutes, for 7 days); one sent but not recorded is only marked', async () => {
+  reset();
+  const at = D('2027-02-01T12:00:00Z');
+  const ended = (minutesAgo, extra = {}) => {
+    const when = new Date(at.getTime() - minutesAgo * 60 * 1000);
+    return makeContract({
+      billing: { status: 'canceled', subscriptionId: 'sub_gone', customerId: 'cus_gone', endedAt: when, canceledAt: when },
+      cancel: { when: 'now', initiatedBy: 'customer', refundKind: 'none', refundCents: 0, refundStatus: '', emailPending: false, notified: false, at: when, by: 'staff.example' },
+      ...extra,
+    });
+  };
+  const failedTimes = (c, n, sentToo = false) => {
+    for (let i = 0; i < n; i += 1) db.events.push({ _id: oid(), contract: c._id, type: 'email_failed', meta: { kind: 'canceled' }, createdAt: new Date(c.cancel.at.getTime() + 1000) });
+    if (sentToo) db.events.push({ _id: oid(), contract: c._id, type: 'email_sent', meta: { kind: 'canceled' }, createdAt: new Date(c.cancel.at.getTime() + 2000) });
+  };
+  const retry = ended(60);
+  failedTimes(retry, 1);
+  const spent = ended(60);
+  failedTimes(spent, 3);
+  const wentOut = ended(60);
+  failedTimes(wentOut, 1, true);
+  const tooFresh = ended(5);
+  failedTimes(tooFresh, 1);
+  const tooOld = ended(8 * 24 * 60);
+  failedTimes(tooOld, 1);
+  const restart = ended(60, { replacedBy: oid() });
+  failedTimes(restart, 1);
+  const held = ended(60);
+  db.contracts.find((x) => x === held).cancel.emailPending = true; // staff still finishing it
+  const tried = await billing.retryCancelEmails({ now: at });
+  assert.strictEqual(tried, 2);
+  assert.deepStrictEqual(sent.map((s) => s.contractId).sort(), [String(retry._id), String(restart._id)].sort());
+  assert.strictEqual(sent.find((s) => s.contractId === String(restart._id)).data.cancel.variant, 'restart');
+  assert.deepStrictEqual(
+    [retry, spent, wentOut, tooFresh, tooOld, restart, held].map((c) => contractNow(c).cancel.notified),
+    [true, false, true, false, false, true, false]
+  );
+  // A second run finds nothing left to do.
+  reset();
+  assert.strictEqual(await billing.retryCancelEmails({ now: at }), 0);
+  assert.strictEqual(sent.length, 0);
+});
+
+t('R1-08: staff resend the cancel email (force): it goes out again even after it was sent; a failed resend keeps the earlier confirmation', async () => {
+  reset();
+  const c = makeContract({
+    billing: { status: 'canceled', subscriptionId: 'sub_resend', customerId: 'cus_resend', endedAt: NOW, canceledAt: NOW },
+    cancel: { when: 'now', initiatedBy: 'customer', refundKind: 'none', refundCents: 0, refundStatus: '', emailPending: false, notified: true, at: NOW, by: 'staff.example' },
+  });
+  assert.deepStrictEqual(await billing.sendCancelEmail(c._id), { ok: false, skipped: 'already_sent' });
+  const r = await billing.sendCancelEmail(c._id, { force: true, actorName: 'staff.example' });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(cancelEmails(c).length, 1);
+  // A failed resend does not undo the confirmation sent before.
+  emails.sendContractEmail = async () => ({ ok: false, error: 'provider down' });
+  try {
+    await billing.sendCancelEmail(c._id, { force: true });
+  } finally {
+    emails.sendContractEmail = async (a) => {
+      sent.push({ kind: a.kind, contractId: String(a.contract && a.contract._id), data: a.data });
+      return { ok: true, messageId: `m${sent.length}` };
+    };
+  }
+  assert.strictEqual(contractNow(c).cancel.notified, true);
+});
+
+t('R6-04 / R6-05 / R6-06 / R5-04: the cancel emails say what actually happens', () => {
+  const setting = {};
+  const textOf = (r) => r.text.replace(/\s+/g, ' ');
+  const canceled = (c, opts = {}) => {
+    const cancel = billing.cancelEmailData(c, { now: NOW, ...opts });
+    return textOf(emails.canceledEmail({ contract: c, setting, data: { cancel, atPeriodEnd: cancel.scheduled, endsAt: cancel.effectiveAt } }));
+  };
+  const live = {
+    _id: oid(),
+    number: 'GA-2026-00088',
+    status: 'active',
+    purchasers: [{ role: 'buyer', name: 'Jane Example', email: 'jane@example.com' }],
+    monitoringStartedAt: D('2026-10-02T15:00:00Z'),
+    billing: { status: 'active', cancelAtPeriodEnd: true, currentPeriodEnd: DEC.periodEnd, paidCount: 3, pmBrand: 'visa', pmLast4: '4242' },
+  };
+  // R6-04: we end it on notice → no "As requested".
+  const ours = canceled({ ...live, cancel: { when: 'period_end', initiatedBy: 'company', at: NOW } });
+  assert.ok(ours.includes('We are ending your') && !ours.includes('As requested'), ours);
+  assert.ok(ours.includes('If you have questions about this, reply to this email'), ours);
+  const theirs = canceled({ ...live, cancel: { when: 'period_end', initiatedBy: 'customer', at: NOW } });
+  assert.ok(theirs.includes('As requested'), theirs);
+  // R6-05: a restart says whether the home is monitored in between.
+  const ended = { ...live, status: 'canceled', billing: { ...live.billing, status: 'canceled', cancelAtPeriodEnd: false, endedAt: NOW } };
+  const restart = canceled({ ...ended, cancel: { when: 'now', initiatedBy: 'company', at: NOW } }, { variant: 'restart' });
+  assert.ok(restart.includes('Until you sign the new agreement and set up payment, alarms from your system are not monitored under an agreement with us.'), restart);
+  // R5-04: cancelled before anything was paid or monitored: no "paid month", no "will not be monitored".
+  const never = canceled(
+    { ...ended, monitoringStartedAt: null, billing: { status: 'canceled', endedAt: NOW, paidCount: 0 }, cancel: { when: 'now', initiatedBy: 'customer', at: NOW } },
+    { paid: false }
+  );
+  assert.ok(never.includes('You have not paid anything, so nothing is charged or refunded.'), never);
+  assert.ok(!never.includes('will not be monitored') && !never.includes('police'), never);
+  assert.ok(never.includes('monitoring agreement has been cancelled'), never);
+  // A charge refunded with "no refund" (after the notice) is still shown.
+  const refunded = canceled({ ...ended, cancel: { when: 'now', initiatedBy: 'customer', refundKind: 'none', refundCents: 3728, refundStatus: 'succeeded', at: NOW } });
+  assert.ok(refunded.includes('We refunded $37.28 to your Visa card ending in 4242.'), refunded);
+
+  // cancel_requested (portal): today vs the end of the period, statutory, overdue, nothing paid.
+  const requested = (data, c = live) => textOf(emails.cancelRequestedEmail({ contract: c, setting, data }));
+  const today = requested({ requestedAt: NOW, effectiveAt: NOW, effective: 'today', refundRule: 'statutory', refundCents: 3728, openCents: 0, monitored: true });
+  assert.ok(today.includes('Monitoring ends: Today') || today.includes('Monitoring ends Today'), today);
+  assert.ok(today.includes('Everything you paid ($37.28) is refunded within 15 days'), today);
+  assert.ok(today.includes('From now on, alarms from your system are not monitored'), today);
+  assert.ok(today.includes('If this was a mistake, call us right away') && !today.includes('before that date'), today);
+  const later = requested({ requestedAt: NOW, effectiveAt: DEC.periodEnd, effective: 'period_end', refundRule: 'period_end', refundCents: 0, openCents: 0, monitored: true });
+  assert.ok(later.includes('If you change your mind') && later.includes('before that date'), later);
+  assert.ok(later.includes('Nothing is refunded: monitoring continues until the end of the period you paid for'), later);
+  const overdue = requested({ requestedAt: NOW, effectiveAt: NOW, effective: 'today', refundRule: 'none', refundCents: 0, openCents: 3728, monitored: true });
+  assert.ok(overdue.includes('Your overdue payment of $37.28 is still due. Apart from it, you are not charged again.'), overdue);
+  assert.ok(!overdue.includes('You are not charged again.'), overdue);
+  const nothing = requested(
+    { requestedAt: NOW, effectiveAt: NOW, effective: 'today', refundRule: 'nothing_paid', refundCents: 0, openCents: 0, monitored: false },
+    { ...live, status: 'awaiting_payment', monitoringStartedAt: null, billing: { status: 'checkout_open' } }
+  );
+  assert.ok(nothing.includes('You have not paid anything, so there is nothing to refund'), nothing);
+  assert.ok(!nothing.includes('already paid') && !nothing.includes('police'), nothing);
+  assert.ok(nothing.includes('Your agreement ends'), nothing);
 });
 
 t('teardown', () => {
