@@ -13,7 +13,7 @@ const { resolveScheduleTimezone } = require('../services/sendWindow');
 const { contractError } = require('../services/contracts/errors');
 const offer = require('../services/contracts/offer');
 const { canPerform, CONTRACT_STATUS_META, LIVE_BILLING_STATUSES } = require('../services/contracts/status');
-const { clientTypeOf, propertyLabel } = require('../services/contracts/clientLabel');
+const { clientTypeOf, propertyLabel, pinsRequiredFor } = require('../services/contracts/clientLabel');
 const statutory = require('../services/contracts/statutory');
 const setupRules = require('../services/contracts/setupRules');
 const portalTokens = require('../services/contracts/portalTokens');
@@ -681,9 +681,11 @@ function publicContract(c, { payments = [], documents = [], setting = null, owne
     documents: documents
       .filter((d) => isPortalDocumentKind(d.kind, setting))
       .map((d) => ({ kind: d.kind, label: PORTAL_DOCUMENT_KINDS[d.kind].label, filename: d.filename, size: d.size, createdAt: d.createdAt })),
-    // Generated when asked, never stored (§4.6, §8.5).
+    // Generated when asked, never stored (§4.6, §8.5). Leaving out the
+    // spoken words is offered only when the sheet has keypad PINs: for a
+    // client whose keypad we do not program, the sheet would hold no codes.
     onDemand: {
-      codeSheet: { available: sheet.available, reason: sheet.reason, needsPassword: true, verbalOption: true },
+      codeSheet: { available: sheet.available, reason: sheet.reason, needsPassword: true, verbalOption: pinsRequiredFor(c, setting) },
       proofOfMonitoring: { available: proofAvailable(c) },
     },
     nextSteps: nextStepsFor(c, setting),

@@ -244,6 +244,9 @@ function DocRow({ icon, title, text, meta, badge, state, stateAction, action }) 
 // ---------------------------------------------------------------------------
 
 function CodeSheetDialog({ c, onClose, onDone }) {
+  // Without keypad PINs the spoken words are the whole sheet, so the choice
+  // to leave them out is only offered when the server says it applies.
+  const verbalOption = !(c.onDemand && c.onDemand.codeSheet && c.onDemand.codeSheet.verbalOption === false);
   const [password, setPassword] = useState('');
   const [verbal, setVerbal] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -261,7 +264,7 @@ function CodeSheetDialog({ c, onClose, onDone }) {
     try {
       const name = await savePdf(`/api/portal/contracts/${encodeURIComponent(c.id)}/documents/code_sheet`, {
         method: 'POST',
-        body: { password, verbal },
+        body: { password, verbal: verbalOption ? verbal : true },
         fallbackName: `${c.number || 'agreement'}-code-sheet.pdf`,
       });
       setPassword('');
@@ -304,15 +307,17 @@ function CodeSheetDialog({ c, onClose, onDone }) {
       <Notice tone="warn" icon="lock" quiet>
         <p>Anyone with this sheet can turn off your alarm. Print it or save it somewhere private, and do not email it.</p>
       </Notice>
-      <label className="pt-check">
-        <input type="checkbox" checked={verbal} onChange={(e) => setVerbal(e.target.checked)} disabled={busy} aria-describedby="pt-sheet-verbal-hint" />
-        <span className="pt-check-text">
-          <span className="pt-check-label">Include my disarm phrase and duress word</span>
-          <span className="pt-hint" id="pt-sheet-verbal-hint">
-            These are the words you say to the monitoring centre on the phone. Leave this off if the sheet stays near your alarm panel.
+      {verbalOption && (
+        <label className="pt-check">
+          <input type="checkbox" checked={verbal} onChange={(e) => setVerbal(e.target.checked)} disabled={busy} aria-describedby="pt-sheet-verbal-hint" />
+          <span className="pt-check-text">
+            <span className="pt-check-label">Include my disarm phrase and duress word</span>
+            <span className="pt-hint" id="pt-sheet-verbal-hint">
+              These are the words you say to the monitoring centre on the phone. Leave this off if the sheet stays near your alarm panel.
+            </span>
           </span>
-        </span>
-      </label>
+        </label>
+      )}
       <Field id="pt-sheet-password" label="Your portal password" hint="We ask every time, to keep your codes safe." error={pwError}>
         <PasswordInput
           id="pt-sheet-password"

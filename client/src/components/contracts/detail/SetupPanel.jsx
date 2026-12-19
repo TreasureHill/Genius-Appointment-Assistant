@@ -803,7 +803,14 @@ export default function SetupPanel({ d, tz, version, requests, onChanged, contac
   const sheet = view.codeSheet || {};
   const hasAccount = Boolean(c.alarm && c.alarm.accountNumber);
   // Staff rules (the staff route): codes and an account number.
-  const sheetReason = !(view.codes && view.codes.set) ? 'add the codes first.' : !hasAccount ? 'assign an account number first.' : '';
+  const sheetReason =
+    c.isCurrent === false
+      ? 'only for the current agreement.'
+      : !(view.codes && view.codes.set)
+        ? 'add the codes first.'
+        : !hasAccount
+          ? 'assign an account number first.'
+          : '';
   // The sheet without spoken words prints the keypad PINs only: nothing to
   // print for a client with no PINs (monitoring only, none stored).
   const sheetHasPins = view.pinsRequired !== false || Boolean(view.codes && view.codes.pins && view.codes.pins.length);

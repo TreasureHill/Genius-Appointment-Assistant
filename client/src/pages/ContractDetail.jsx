@@ -704,11 +704,15 @@ export default function ContractDetail() {
         const prev = c.regeneratedFrom ? (d.history || []).find((h) => String(h._id) === String(c.regeneratedFrom)) : null;
         const prevHint = prev && prev.monitoringStartedAt ? ` The previous agreement ${prev.number} was live from ${dayText(prev.monitoringStartedAt, tz)}; enter the day this agreement’s monitoring started.` : '';
         const range = signedDay ? `Between the signing day (${dayText(c.signedAt, tz)}) and ${ended && endAt ? `the end of the service (${dayText(endAt, tz)})` : 'today'}.` : 'Today or earlier.';
+        // A monitoring-only client's system counts as connected from that day
+        // too (the server marks it, ended or not).
+        const connectNote = ((d.client && d.client.type === 'custom') || c.clientType === 'custom') && (c.alarm || {}).installationStatus !== 'installed' ? ' The system is also marked connected on that day.' : '';
         return {
           title: ended ? 'Record when monitoring started' : 'Mark monitoring live',
-          intro: ended
-            ? 'Record the day the monitoring centre started watching this home. The cancellation checks it against the 30-day start rule. No email is sent: the service has ended.'
-            : 'Record the day the monitoring centre started watching this home. The clients get an email saying monitoring is live.',
+          intro:
+            (ended
+              ? 'Record the day the monitoring centre started watching this home. The cancellation checks it against the 30-day start rule. No email is sent: the service has ended.'
+              : 'Record the day the monitoring centre started watching this home. The clients get an email saying monitoring is live.') + connectNote,
           fields: [
             {
               key: 'startedOn',

@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api } from '../../api';
 import { useAuth } from '../../auth.jsx';
 import { emailProblemText } from './emailProblem.js';
@@ -560,6 +561,28 @@ export function CodesModal({ title, intro, codes, holders, version, account, num
   );
 }
 
+// The account number, or why there is none, in the same words as the page
+// header: a replaced agreement's number moved to the new agreement, an ended
+// one has none, anything else has none yet.
+const ENDED_STATUSES = new Set(['declined', 'voided', 'canceled']);
+
+function AccountNumber({ detail }) {
+  const c = detail.contract;
+  const alarm = c.alarm || {};
+  if (alarm.accountNumber) return <div className="ct-acct-number">{alarm.accountNumber}</div>;
+  const nextId = c.replacedBy ? String(c.replacedBy._id || c.replacedBy) : '';
+  if (nextId && alarm.previousAccountNumber) {
+    const next = (detail.history || []).find((h) => String(h._id) === nextId);
+    return (
+      <div className="ct-acct-number is-empty">
+        <span className="cd-mono">{alarm.previousAccountNumber}</span> moved to{' '}
+        <Link to={`/contracts/${nextId}`}>{next && next.number ? next.number : 'the new agreement'}</Link>
+      </div>
+    );
+  }
+  return <div className="ct-acct-number is-empty">{ENDED_STATUSES.has(c.status) ? 'No account number' : 'No account number yet'}</div>;
+}
+
 // ---------------------------------------------------------------------------
 // The card
 // ---------------------------------------------------------------------------
@@ -972,7 +995,7 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
           <div className="ct-acct-hero">
             <div style={{ minWidth: 0 }}>
               <div className="ct-label">Monitoring account</div>
-              {alarm.accountNumber ? <div className="ct-acct-number">{alarm.accountNumber}</div> : <div className="ct-acct-number is-empty">No account number yet</div>}
+              <AccountNumber detail={detail} />
               <div className="ct-acct-hero-meta">
                 {alarm.accountAssignedAt && <span>Assigned {whenText(alarm.accountAssignedAt, tz)}</span>}
                 {alarm.installedOn && (

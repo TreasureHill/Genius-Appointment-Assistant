@@ -789,6 +789,19 @@ t('the agreement view offers the on-demand documents, the cancel options and set
     for (const secret of SECRETS) assert.ok(!json.includes(secret), `leaked ${secret}`);
   }));
 
+t('the code sheet offers "leave out the spoken words" only when the sheet has keypad PINs', () =>
+  inWorld(async (w) => {
+    const verbalOption = (c, setting) => h.publicContract(c, { setting }).onDemand.codeSheet.verbalOption;
+    const lot = w.contracts[ID.mine];
+    const custom = { ...lot, clientType: 'custom' };
+    const panels = { ...w.setting, alarm: { ...w.setting.alarm, programCustomPanels: true } };
+    // A monitoring-only client has no keypad PINs: the spoken words are the sheet.
+    assert.deepStrictEqual(
+      [verbalOption(lot, w.setting), verbalOption(custom, w.setting), verbalOption(custom, panels)],
+      [true, false, true]
+    );
+  }));
+
 t('Update card only when this household alone uses the Stripe customer; another household, or a failed check, hides it', () =>
   inWorld(async (w) => {
     const env = require('../../config/env');
