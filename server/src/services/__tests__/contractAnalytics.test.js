@@ -185,10 +185,17 @@ t('packageMix, byProject, upcoming30d, aging', () => {
     { key: 'basic', label: 'Basic Monitoring', count: 2, mrrCents: 4998 },
   ]);
   const bp = a.byProject({ contracts, payments, projectNames });
+  // accounts = the billing accounts behind the MRR (A active + D past due on
+  // Sereno), the same statuses as the "Billing accounts" tile (V-07).
   assert.deepStrictEqual(bp, [
-    { projectId: P1, name: 'Sereno', active: 1, total: 5, mrrCents: 6598, collectedCents: 3728 + 3728 },
-    { projectId: P2, name: 'Union Village', active: 2, total: 2, mrrCents: 4998, collectedCents: 2824 + 2824 },
+    { projectId: P1, name: 'Sereno', accounts: 2, active: 1, total: 5, mrrCents: 6598, collectedCents: 3728 + 3728 },
+    { projectId: P2, name: 'Union Village', accounts: 2, active: 2, total: 2, mrrCents: 4998, collectedCents: 2824 + 2824 },
   ]);
+  assert.strictEqual(
+    bp.reduce((n, r) => n + r.accounts, 0),
+    a.computeKpis({ contracts, payments, now: NOW }).activeCount,
+    'the column adds up to the tile'
+  );
   const up = a.upcoming30d(contracts, NOW);
   assert.deepStrictEqual(up.map((u) => [u.number, u.totalCents, u.chargeDate.toISOString().slice(0, 10)]), [
     ['GA-2026-000a1', 3728, '2026-12-20'],
@@ -330,8 +337,12 @@ t('clientsSummary tiles', () => {
     total: 5,
     withAccount: 4,
     installed: 2,
+    // AK1: the cancelled AK5 is installed but no longer running.
+    installedRunning: 1,
     scheduled: 1,
     awaitingInstall: 3,
+    pendingInstall: 2,
+    scheduledInstall: 1,
     awaitingPayment: 1,
     active: 2,
     pastDue: 1,
@@ -341,6 +352,28 @@ t('clientsSummary tiles', () => {
   });
   // The "In progress" count (drafts + sent) is counted by clientsRows and passed in.
   assert.strictEqual(a.clientsSummary(rows, { inProgress: 3 }).inProgress, 3);
+});
+t('clientsSummary (V-04): a cancelled client never waits for an install or a connection; pending and scheduled are split; the installation tiles add up to the running agreements', () => {
+  const rows = [
+    { status: 'active', clientType: 'custom', alarm: { installationStatus: 'pending' } },
+    { status: 'unpaid', clientType: 'custom', alarm: {} },
+    { status: 'awaiting_payment', clientType: 'custom', alarm: { installationStatus: 'scheduled' } },
+    { status: 'active', clientType: 'custom', alarm: { installationStatus: 'installed' } },
+    { status: 'past_due', clientType: 'lot', alarm: { installationStatus: 'installed' } },
+    // Cancelled: not waiting, whatever its status says (like #2 of the harness),
+    // and not counted as installed or connected either.
+    { status: 'canceled', clientType: 'custom', alarm: { installationStatus: 'pending' } },
+    { status: 'canceled', clientType: 'custom', alarm: { installationStatus: 'scheduled' } },
+    { status: 'canceled', clientType: 'custom', alarm: { installationStatus: 'installed' } },
+  ];
+  const s = a.clientsSummary(rows);
+  assert.deepStrictEqual([s.total, s.awaitingInstall, s.pendingInstall, s.scheduledInstall], [8, 3, 2, 1]);
+  assert.strictEqual(s.scheduled, 2, 'scheduled still counts every status (older pages)');
+  assert.deepStrictEqual([s.installed, s.installedRunning], [3, 2], 'installed still counts every status (older pages)');
+  const running = rows.filter((r) => a.INSTALL_WAIT_STATUSES.includes(r.status)).length;
+  assert.strictEqual(s.installedRunning + s.pendingInstall + s.scheduledInstall, running, 'Installed + Awaiting (+ scheduled) = Accounts');
+  assert.strictEqual(running, s.awaitingPayment + s.active + s.pastDue, 'the Accounts tile counts the same agreements');
+  assert.deepStrictEqual(a.INSTALL_WAIT_STATUSES, ['awaiting_payment', 'active', 'past_due', 'unpaid']);
 });
 t('clientsSummary: a missing code sheet never counts as a missing document (made on demand, never stored, §4.6)', () => {
   const rows = [
@@ -407,7 +440,7 @@ t('custom clients: one "Custom clients" project bucket, custom plans as one "Cus
   assert.deepStrictEqual(mix.find((r) => r.key === 'custom'), { key: 'custom', label: 'Custom plan', count: 2, mrrCents: 6000 });
   assert.ok(!mix.some((r) => /^c_/.test(r.key)), 'no row per one-off plan');
   const bp = a.byProject({ contracts: fleet, payments, projectNames });
-  assert.deepStrictEqual(bp.find((r) => r.projectId === 'custom'), { projectId: 'custom', name: 'Custom clients', active: 2, total: 3, mrrCents: 6000, collectedCents: 0 });
+  assert.deepStrictEqual(bp.find((r) => r.projectId === 'custom'), { projectId: 'custom', name: 'Custom clients', accounts: 2, active: 2, total: 3, mrrCents: 6000, collectedCents: 0 });
   const row = a.toClientRow(fleet[fleet.length - 3], { now: NOW });
   assert.strictEqual(row.packageLabel, 'Cottage plan');
   assert.strictEqual(row.clientType, 'custom');

@@ -282,7 +282,7 @@ function MessageCard() {
           </label>
           <p className="pt-codes-warning" id={`${uid}-warning`}>
             <Icon name="lock" size={16} />
-            <span>Never type your codes, PINs or passcode here.</span>
+            <span>Never type your codes, PINs or disarm phrase here.</span>
           </p>
           <textarea
             id={`${uid}-message`}
@@ -362,7 +362,7 @@ function ContactCard({ contract }) {
             <Icon name="mail" size={18} />
             <div>
               <a href={`mailto:${brand.email}`}>{brand.email}</a>
-              <p className="pt-hint">Never email your codes, PINs or passcode.</p>
+              <p className="pt-hint">Never email your codes, PINs or disarm phrase.</p>
             </div>
           </li>
         )}

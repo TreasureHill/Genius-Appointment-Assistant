@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api } from '../../../api';
 import { EMAIL_RE, ConfirmPanel, Field, Help, Msg, Switch, Unavailable, fmtWhen, isUnavailable, listOf, putJson, useBeforeUnload, useReportDirty } from './shared.jsx';
 import { errText } from '../fmt.js';
@@ -115,12 +116,19 @@ function issueOf(e) {
 // "Missing helper: \"foo\"", "The partial x could not be found").
 const FIELD_WORDS = { body: 'the body', subject: 'the subject', title: 'the title', subtitle: 'the subtitle', headerNote: 'the header note' };
 
-// Placeholders the server does not know print blank. The preview and save
-// answers list them as [{ path, field }] (JSON "warnings"; the PDF preview
-// sends them in the X-Template-Warnings header as encoded paths).
+// What the server warns about, before saving (the preview) and after (the
+// save answer); saving is still allowed. Placeholders it does not know print
+// blank: [{ path, field }] (JSON "warnings"; the PDF preview sends them in
+// the X-Template-Warnings header as encoded paths). An email body's {{{x}}}
+// or {{& x}} prints the value without HTML protection: [{ path, field,
+// type: 'raw', text, message }] (emails only, so never in the header).
 function warningsOf(list) {
   return (Array.isArray(list) ? list : [])
-    .map((w) => (w && typeof w === 'object' ? { path: String(w.path || ''), field: String(w.field || '') } : { path: String(w || ''), field: '' }))
+    .map((w) =>
+      w && typeof w === 'object'
+        ? { path: String(w.path || ''), field: String(w.field || ''), type: w.type === 'raw' ? 'raw' : 'unknown', text: String(w.text || ''), message: String(w.message || '') }
+        : { path: String(w || ''), field: '', type: 'unknown', text: '', message: '' }
+    )
     .filter((w) => w.path);
 }
 function warningsFromHeader(value) {
@@ -136,41 +144,82 @@ function warningsFromHeader(value) {
       })
   );
 }
+const isRaw = (w) => w.type === 'raw';
 const placeholderText = (w) => `{{${w.path}}}`;
-function unknownSentence(list) {
-  const names = list.map(placeholderText);
-  const shown = names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
-  return list.length === 1 ? `${shown} is not a known placeholder, so it prints blank.` : `${shown} are not known placeholders, so they print blank.`;
+const rawText = (w) => w.text || `{{{${w.path}}}}`;
+// "{{{x}}}" → "{{x}}", "{{& x}}" → "{{x}}" (the ~ marks stay), as the server's message says.
+function escapedForm(text) {
+  const t = String(text || '');
+  const m = /^\{\{(~?)\{([\s\S]*)\}(~?)\}\}$/.exec(t) || /^\{\{(~?)&([\s\S]*?)(~?)\}\}$/.exec(t);
+  return m ? `{{${m[1]}${m[2].trim()}${m[3]}}}` : t;
+}
+const someOf = (names) => (names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', '));
+function warningSentence(list) {
+  const unknownList = list.filter((w) => !isRaw(w));
+  const raw = list.filter(isRaw);
+  const parts = [];
+  if (unknownList.length === 1) parts.push(`${placeholderText(unknownList[0])} is not a known placeholder, so it prints blank.`);
+  else if (unknownList.length > 1) parts.push(`${someOf(unknownList.map(placeholderText))} are not known placeholders, so they print blank.`);
+  if (raw.length === 1) parts.push(raw[0].message || `${rawText(raw[0])} prints the text without HTML protection: use ${escapedForm(rawText(raw[0]))}.`);
+  else if (raw.length > 1) parts.push(`${someOf(raw.map(rawText))} print the text without HTML protection: use two braces, {{...}}.`);
+  return parts.join(' ');
 }
 
-function UnknownPlaceholders({ list }) {
-  if (!list.length) return null;
+function TemplateWarnings({ list }) {
+  const unknownList = list.filter((w) => !isRaw(w));
+  const raw = list.filter(isRaw);
+  if (!unknownList.length && !raw.length) return null;
   const where = (w) => (w.field && w.field !== 'body' && FIELD_WORDS[w.field] ? ` (in ${FIELD_WORDS[w.field]})` : '');
   return (
-    <div className="cts-note warn cts-unknown" role="status">
-      {list.length === 1 ? (
-        <>
-          <strong>
-            Unknown placeholder <code>{placeholderText(list[0])}</code>
-            {where(list[0])}: it prints blank.
-          </strong>{' '}
-          Check the spelling, or pick it from the placeholder list.
-        </>
-      ) : (
-        <>
-          <strong>These placeholders are not known, so they print blank:</strong>
-          <ul>
-            {list.map((w) => (
-              <li key={`${w.field}:${w.path}`}>
-                <code>{placeholderText(w)}</code>
-                {where(w)}
-              </li>
-            ))}
-          </ul>
-          Check the spelling, or pick them from the placeholder list.
-        </>
+    <>
+      {unknownList.length > 0 && (
+        <div className="cts-note warn cts-unknown" role="status">
+          {unknownList.length === 1 ? (
+            <>
+              <strong>
+                Unknown placeholder <code>{placeholderText(unknownList[0])}</code>
+                {where(unknownList[0])}: it prints blank.
+              </strong>{' '}
+              Check the spelling, or pick it from the placeholder list.
+            </>
+          ) : (
+            <>
+              <strong>These placeholders are not known, so they print blank:</strong>
+              <ul>
+                {unknownList.map((w) => (
+                  <li key={`${w.field}:${w.path}`}>
+                    <code>{placeholderText(w)}</code>
+                    {where(w)}
+                  </li>
+                ))}
+              </ul>
+              Check the spelling, or pick them from the placeholder list.
+            </>
+          )}
+        </div>
       )}
-    </div>
+      {raw.length > 0 && (
+        <div className="cts-note warn cts-unknown" role="status">
+          {raw.length === 1 ? (
+            <strong>
+              <code>{rawText(raw[0])}</code> prints the text without HTML protection: use <code>{escapedForm(rawText(raw[0]))}</code>.
+            </strong>
+          ) : (
+            <>
+              <strong>These print the text without HTML protection:</strong>
+              <ul>
+                {raw.map((w) => (
+                  <li key={`raw:${rawText(w)}`}>
+                    <code>{rawText(w)}</code>: use <code>{escapedForm(rawText(w))}</code>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}{' '}
+          Two braces print the value as text. Three braces are only for the button, fact and divider helpers.
+        </div>
+      )}
+    </>
   );
 }
 function plainTemplateError(message, field) {
@@ -648,7 +697,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
       setIssue(null);
       const left = warningsOf(saved && saved.warnings);
       const done = isEmail ? 'Saved. The next email of this kind uses this version.' : 'Saved. The next document of this kind uses this version.';
-      setMsg(left.length ? `${done} ${unknownSentence(left)}` : done);
+      setMsg(left.length ? `${done} ${warningSentence(left)}` : done);
     } catch (e) {
       const found = issueOf(e);
       if (found) {
@@ -835,6 +884,11 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
 
   const history = [...(tpl.history || [])].sort((a, b) => (b.version || 0) - (a.version || 0));
   const def = tpl.default == null ? null : typeof tpl.default === 'string' ? { body: tpl.default } : tpl.default;
+  // The agreement before Publish new agreement (H-1): its new default text
+  // comes in with the publish, so Reset and "Use the new default" are not
+  // offered (the server answers 409 agreement_not_published anyway). An
+  // unknown state (null, an older server) leaves the buttons.
+  const agreementWaits = tpl.key === 'agreement' && tpl.agreementPublished === false;
   const focus = (name) => () => {
     activeField.current = name;
   };
@@ -913,9 +967,11 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
               Compare with default
             </button>
           )}
-          <button type="button" className="secondary" onClick={() => setConfirm(confirm === 'reset' ? '' : 'reset')} disabled={!!busy}>
-            Reset to default
-          </button>
+          {!agreementWaits && (
+            <button type="button" className="secondary" onClick={() => setConfirm(confirm === 'reset' ? '' : 'reset')} disabled={!!busy}>
+              Reset to default
+            </button>
+          )}
           {isEmail && (
             <div className="cts-test-send">
               <label htmlFor="te-test-to">Send a test to</label>
@@ -931,11 +987,19 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
           <Msg msg={msg} style={{ marginTop: 8 }} />
           <Msg msg={testMsg} style={{ marginTop: 6 }} />
         </div>
+        {agreementWaits && (
+          <div className="cts-note" role="note" style={{ marginTop: 10 }}>
+            The new default text comes in when you publish the new agreement. Until then, new contracts use the older agreement and this text cannot be reset here.{' '}
+            <Link to="/contracts/settings?tab=agreement">Publish new agreement (Settings, Agreement &amp; legal)</Link>
+          </div>
+        )}
         {tpl.upgradeAvailable && (
           <div className="cts-note warn" role="note" style={{ marginTop: 10 }}>
             <strong>A newer default wording is available.</strong>{' '}
             {tpl.key === 'agreement'
-              ? 'The agreement is never changed for you. To switch new contracts to the new agreement, publish it in Agreement & legal.'
+              ? agreementWaits
+                ? 'The agreement is never changed for you. It changes when you publish the new agreement in Agreement & legal.'
+                : 'The agreement is never changed for you. To switch new contracts to the new agreement, publish it in Agreement & legal.'
               : 'Your text was kept because you edited it. Compare the two, then choose.'}
             <div className="ct-actions" style={{ marginTop: 8 }}>
               {def && (
@@ -943,9 +1007,11 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
                   Compare with the new default
                 </button>
               )}
-              <button type="button" className="small" onClick={() => setConfirm('use-default')} disabled={!!busy}>
-                Use the new default
-              </button>
+              {!agreementWaits && (
+                <button type="button" className="small" onClick={() => setConfirm('use-default')} disabled={!!busy}>
+                  Use the new default
+                </button>
+              )}
               <button type="button" className="secondary small" onClick={() => upgradeAction('dismiss-upgrade')} disabled={!!busy}>
                 {busy === 'dismiss-upgrade' ? 'Saving…' : 'Keep my version'}
               </button>
@@ -963,7 +1029,7 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
         )}
         {confirm === 'unknown' && unknown.list.length > 0 && (
           <ConfirmPanel
-            text={`${unknownSentence(unknown.list)} Save anyway?`}
+            text={`${warningSentence(unknown.list)} Save anyway?`}
             confirmLabel="Save anyway"
             cancelLabel="Keep editing"
             busy={busy === 'save'}
@@ -1096,13 +1162,13 @@ export default function TemplateEditor({ templateKey, kind: kindHint, onBack, on
             )}
             <Help>
               {isEmail
-                ? 'HTML with Handlebars placeholders. Values are escaped; use triple braces for helpers that return HTML (the button). The body is wrapped in the branded header and footer when sent.'
+                ? 'HTML with Handlebars placeholders. Values are escaped; three braces are only for the helpers that return HTML (button, fact, divider). The body is wrapped in the branded header and footer when sent.'
                 : 'Plain-text markup (see the cheat-sheet on the right) with Handlebars placeholders and [[block]] tags on their own line. Rendered to a Letter-size PDF with the brand header and footer.'}{' '}
               <span className={form.body.length > MAX_BODY_CHARS ? 'error' : 'muted'} style={{ margin: 0 }}>
                 {form.body.length.toLocaleString()} / {MAX_BODY_CHARS.toLocaleString()} characters
               </span>
             </Help>
-            <UnknownPlaceholders list={unknown.input === previewInput ? unknown.list : []} />
+            <TemplateWarnings list={unknown.input === previewInput ? unknown.list : []} />
           </div>
 
           <div className="card">

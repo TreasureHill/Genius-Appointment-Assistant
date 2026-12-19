@@ -963,10 +963,20 @@ function listRowExtras(c, last) {
   };
 }
 
+// Reads kept for the audit change nothing on the agreement: staff opening
+// the emergency contacts or revealing the codes, a PDF made on demand and
+// never stored (code sheet, welcome packet or proof letter preview), a
+// homeowner signing in to the portal. The list's "Updated" line skips them
+// (V-05); the Activity tab still shows every one.
+const READ_ONLY_EVENT_TYPES = Object.freeze(['codes_viewed', 'contacts_viewed', 'portal_login']);
+const LIST_EVENT_NOT_READS = Object.freeze([{ type: { $in: READ_ONLY_EVENT_TYPES } }, { type: 'document_generated', 'meta.stored': false }]);
+
 /**
  * metrics.listRows output → the same with listRowExtras merged into each
- * row (two small reads for the page's ids). A failed read leaves the rows as
- * they are: the list still loads, without the extra facts.
+ * row (two small reads for the page's ids). The newest event is the newest
+ * change: read-only audit events (READ_ONLY_EVENT_TYPES, on-demand PDFs) are
+ * left out. A failed read leaves the rows as they are: the list still loads,
+ * without the extra facts.
  */
 async function withListExtras(out) {
   const items = out && Array.isArray(out.items) ? out.items : [];
@@ -976,7 +986,7 @@ async function withListExtras(out) {
     const [docs, lasts] = await Promise.all([
       deps.AlarmContract().find({ _id: { $in: ids } }).select(LIST_EXTRA_FIELDS).lean(),
       deps.ContractEvent().aggregate([
-        { $match: { contract: { $in: ids } } },
+        { $match: { contract: { $in: ids }, $nor: LIST_EVENT_NOT_READS } },
         { $sort: { contract: 1, createdAt: -1 } },
         { $group: { _id: '$contract', type: { $first: '$type' }, createdAt: { $first: '$createdAt' } } },
       ]),
@@ -2629,18 +2639,23 @@ router.post(
 // Generate (or, with { regenerate: true }, replace) the panel codes
 // (codes.generateAndSave: the regenerate gate, the PIN holders, the stale
 // code sheet withdrawn). The values are returned ONCE here; afterwards only
-// the audited reveal shows them.
+// the audited reveal shows them. A client with no keypad PINs
+// (clientLabel.pinsRequiredFor: a custom client whose panel we do not
+// program) gets the disarm phrase and duress word only: pins [] and
+// duressPin '', with pinsRequired false in the answer.
 router.post(
   '/:id/alarm/codes/generate',
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
     assertAlarmCan('generate_codes', c);
     const regenerate = Boolean(req.body && req.body.regenerate === true);
-    const { codes: generated, version } = await codes.generateAndSave(c._id, { regenerate, actor: 'user', actorName: who(req) });
+    const setting = await deps.Setting().getSingleton();
+    const { codes: generated, version, pinsRequired } = await deps.codes().generateAndSave(c._id, { regenerate, actor: 'user', actorName: who(req), setting });
     res.json({
       codes: { passcode: generated.passcode, duressPhrase: generated.duressPhrase, duressPin: generated.duressPin, pins: generated.pins },
       version,
-      ...(await detail(c._id)),
+      pinsRequired: pinsRequired !== false,
+      ...(await deps.detail(c._id)),
     });
   })
 );
@@ -2663,28 +2678,37 @@ router.post(
   })
 );
 
-// 'both' renders the welcome packet FIRST (it needs no codes), then the code
-// sheet, so a contract without codes yet still gets its packet.
-const GENERATE_ORDER = ['welcome_packet', 'code_sheet'];
+// What POST /:id/documents/generate may make: the welcome packet. The code
+// sheet is made on demand and never stored (docs/clients-portal-design.md
+// §4.6): staff open it from GET /:id/setup/code-sheet.pdf, which spends the
+// reveal budget and records who opened it. 'both' (older pages) = the packet.
+const GENERATE_ORDER = ['welcome_packet'];
 
 /** body.kind → the kinds to render, in order, or null when invalid (pure; exported for tests). */
 function generateKindsFor(kind) {
   if (kind === 'both') return GENERATE_ORDER.slice();
-  return own(contractDocuments.GENERATED_KINDS, kind) ? [kind] : null;
+  return kind !== 'code_sheet' && own(contractDocuments.GENERATED_KINDS, kind) ? [kind] : null;
 }
 
-// { kind: 'code_sheet' | 'welcome_packet' | 'both', store: true } → renders
-// (and stores unless store === false) → { generated: [...] } + detail. For
-// 'both' each kind is reported on its own ({ kind, ok, stored, documentId,
-// size } or { kind, ok:false, error, message }) and the answer is 200 as long
-// as one of them worked; a single kind keeps its error status.
+// { kind: 'welcome_packet' | 'both', store: true } → renders (and stores
+// unless store === false) → { generated: [...] } + detail. Each kind is
+// reported on its own ({ kind, ok, stored, documentId, size }); a single
+// kind keeps its error status. kind 'code_sheet' is refused (400, H-3): the
+// code sheet is opened on demand, never generated here.
 router.post(
   '/:id/documents/generate',
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
     const body = req.body || {};
+    if (body.kind === 'code_sheet') {
+      throw contractError(
+        'validation_failed',
+        `The code sheet is made on demand and never stored. Open it with Code sheet on the Monitoring setup tab (GET /api/contracts/${c._id}/setup/code-sheet.pdf). Each opening is recorded.`,
+        { field: 'kind' }
+      );
+    }
     const kinds = generateKindsFor(body.kind);
-    if (!kinds) throw contractError('validation_failed', 'kind must be code_sheet, welcome_packet or both', { field: 'kind' });
+    if (!kinds) throw contractError('validation_failed', 'kind must be welcome_packet (or both)', { field: 'kind' });
     const store = body.store !== false;
     const generated = [];
     let firstError = null;
@@ -3128,6 +3152,12 @@ function serviceEndOf(c) {
 // get its real start date too (R1-07: the late-start check of that cancel
 // reads it): a day is then required, it cannot be after the service ended,
 // and no email goes out (email: null).
+// A custom client's own system is connected by the time monitoring starts
+// (V-03): when it is not marked connected yet, the same once-only write marks
+// it (alarm.installationStatus installed, installedOn = the start day when
+// blank) and one `installed` event says so. A lot client is left alone: its
+// installation is a separate job whose real date and installer print on its
+// documents, so staff record it on the Alarm account card.
 // → {email, ...detail}; email.reason when it did not go out (R4-05)
 router.post(
   '/:id/monitoring-live',
@@ -3136,10 +3166,11 @@ router.post(
     assertCan('monitoring_live', c);
     const body = req.body || {};
     const by = who(req);
+    const now = deps.now();
     const ended = c.status === 'canceled';
     const startedAt = staffDay(body.startedOn, {
       signedAt: c.signedAt,
-      now: deps.now(),
+      now,
       field: 'startedOn',
       label: 'The start date',
       required: ended,
@@ -3148,10 +3179,34 @@ router.post(
     if (end && startedAt.getTime() > end.getTime() + DAY_MS) {
       throw contractError('validation_failed', `The start date cannot be after the service ended (${end.toISOString().slice(0, 10)})`, { field: 'startedOn' });
     }
-    const r = await deps
-      .AlarmContract()
-      .updateOne({ _id: c._id, monitoringStartedAt: null }, { $set: { monitoringStartedAt: startedAt, monitoringStartedBy: by } });
+    const cur = c.alarm || {};
+    const connect = clientLabel.isCustomClient(c) && cur.installationStatus !== 'installed';
+    const set = { monitoringStartedAt: startedAt, monitoringStartedBy: by };
+    let connectedOn = cur.installedOn || null;
+    if (connect) {
+      set['alarm.installationStatus'] = 'installed';
+      if (!connectedOn) {
+        // The start day as staff entered it, else that day where the business is.
+        const typed = typeof body.startedOn === 'string' ? body.startedOn.trim() : '';
+        const dayText = /^\d{4}-\d{2}-\d{2}$/.test(typed) ? typed : dayKeyIn(startedAt, resolveScheduleTimezone(await deps.Setting().getSingleton()));
+        connectedOn = metrics.parseDateOnly(dayText);
+        set['alarm.installedOn'] = connectedOn;
+      }
+    }
+    const r = await deps.AlarmContract().updateOne({ _id: c._id, monitoringStartedAt: null }, { $set: set });
     if (!r.modifiedCount) throw contractError('invalid_state', 'Monitoring is already marked live for this agreement');
+    if (connect) {
+      const on = contractDocuments.fmtDateOnly(connectedOn);
+      await deps.logContractEvent({
+        contract: c,
+        type: 'installed',
+        actor: 'user',
+        actorName: by,
+        message: `System connected${on ? ` on ${on}` : ''} (recorded with the monitoring start)`,
+        meta: { installedOn: connectedOn, installedBy: cur.installedBy || '', connected: true, via: 'monitoring_live' },
+        mirror: true,
+      });
+    }
     const day = startedAt.toISOString().slice(0, 10);
     await deps.logContractEvent({
       contract: c,
@@ -3338,4 +3393,5 @@ module.exports.staffOf = staffOf;
 // §10 Contracts list: the extra facts of each row ("Updated", "Next step").
 module.exports.listRowExtras = listRowExtras;
 module.exports.withListExtras = withListExtras;
+module.exports.READ_ONLY_EVENT_TYPES = READ_ONLY_EVENT_TYPES;
 module.exports.LIST_EXTRA_FIELDS = LIST_EXTRA_FIELDS;

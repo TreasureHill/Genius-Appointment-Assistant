@@ -141,7 +141,7 @@ t('code sheet: account rows exactly as the printed sheet (two grid rows: who, wh
 t('code sheet: code words, user codes with the duress row, numbered call list with keys, emergency bar', () => {
   const b = contractDocuments.buildCodeSheetBlocks({ contract: sampleContract(), setting: SETTING, codes: CODES });
   assert.deepStrictEqual(b.codewords.items, [
-    { label: 'Passcode (disarm phrase)', value: 'Blue Kettle', note: 'Give this when the monitoring centre calls you.' },
+    { label: 'Disarm phrase', value: 'Blue Kettle', note: 'Give this when the monitoring centre calls you.' },
     { label: 'Duress word', value: 'Paper Lantern', note: 'Say this instead only if you are being forced.' },
   ]);
   assert.deepStrictEqual(b.usercodes.columns, ['User', 'PIN', 'Type']);
@@ -1432,7 +1432,7 @@ t('"today" for an install marked done is the business day, not the UTC day', () 
 t('route constants exported for the client', () => {
   assert.deepStrictEqual(routes.CANDIDATE_FILTERS, ['closed', 'appointment', 'all']);
   assert.deepStrictEqual(routes.INSTALLATION_STATUSES, ['pending', 'scheduled', 'installed']);
-  assert.deepStrictEqual(routes.GENERATE_ORDER, ['welcome_packet', 'code_sheet']);
+  assert.deepStrictEqual(routes.GENERATE_ORDER, ['welcome_packet'], 'the code sheet is made on demand, never here (H-3)');
 });
 
 // ===========================================================================
@@ -1478,9 +1478,9 @@ t('resolveStoredDocumentRef: aliases → kind + the contract\'s pointer; ids pas
   assert.strictEqual(routes.resolveStoredDocumentRef(c, 'constructor'), null);
   assert.strictEqual(routes.resolveStoredDocumentRef(c, ''), null);
 });
-t('generateKindsFor: both = welcome packet first; single kinds; junk → null', () => {
-  assert.deepStrictEqual(routes.generateKindsFor('both'), ['welcome_packet', 'code_sheet']);
-  assert.deepStrictEqual(routes.generateKindsFor('code_sheet'), ['code_sheet']);
+t('generateKindsFor: both = the welcome packet only; the code sheet is never generated here (H-3); junk → null', () => {
+  assert.deepStrictEqual(routes.generateKindsFor('both'), ['welcome_packet']);
+  assert.strictEqual(routes.generateKindsFor('code_sheet'), null);
   assert.deepStrictEqual(routes.generateKindsFor('welcome_packet'), ['welcome_packet']);
   for (const bad of ['poster', '', undefined, null, 1, ['code_sheet'], 'toString']) assert.strictEqual(routes.generateKindsFor(bad), null, String(bad));
 });

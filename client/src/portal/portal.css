@@ -209,6 +209,9 @@
   left: 16px;
   top: -120px;
   z-index: 300;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
   padding: 8px 16px;
   border-radius: var(--pt-radius-sm);
   background: #fff;
@@ -1266,26 +1269,30 @@ a.pt-link .pt-ext-icon {
 .pt-password .pt-input {
   padding-right: 92px;
 }
+/* The whole height of the field is the button (a 44px target); the 4px
+   transparent border keeps the visible pill inset inside the field. */
 .pt-password-toggle {
   position: absolute !important;
-  top: 4px;
-  right: 4px;
-  bottom: 4px;
+  top: 0;
+  right: 0;
+  bottom: 0;
   display: inline-flex !important;
   align-items: center;
   gap: 6px;
   padding: 0 12px !important;
-  border-radius: 6px !important;
+  border: 4px solid transparent !important;
+  border-radius: 10px !important;
+  background-clip: padding-box !important;
   color: var(--pt-text-2) !important;
   font-size: 14px;
   font-weight: 600 !important;
 }
 .pt-password-toggle:hover {
-  background: var(--pt-surface-2) !important;
+  background-color: var(--pt-surface-2) !important;
   color: var(--pt-text) !important;
 }
 .pt-password-toggle:focus-visible {
-  outline-offset: -2px;
+  outline-offset: -6px;
 }
 .pt-rule {
   display: flex;
@@ -1428,12 +1435,13 @@ a.pt-link .pt-ext-icon {
   height: 24px;
   flex-shrink: 0;
 }
+/* The invisible input is the target: 44px tall around the 24px track. */
 .pt-switch input {
   position: absolute;
-  inset: 0;
+  inset: -10px 0;
   z-index: 1;
   width: 100% !important;
-  height: 100%;
+  height: auto;
   margin: 0;
   padding: 0;
   opacity: 0;
@@ -1773,6 +1781,10 @@ a.pt-link .pt-ext-icon {
   .pt-logo {
     max-width: 132px;
   }
+  /* The logo link: 44px tall, the logo stays centred in the header. */
+  .pt-brand {
+    min-height: 44px;
+  }
   .pt-user-chip {
     height: 44px;
     padding: 0 6px;
@@ -1787,8 +1799,42 @@ a.pt-link .pt-ext-icon {
     min-height: 44px;
   }
   .pt-btn-sm {
-    min-height: 40px;
+    min-height: 44px;
     min-width: 44px;
+  }
+  /* Links that stand on their own (not inside a sentence): a 44px tap area
+     around the text that moves nothing. The link is positioned, so the text
+     next to it does not cover the extra room. */
+  .pt-back,
+  .pt-link-strong,
+  .pt-footer-links a,
+  .pt-label-link {
+    position: relative;
+  }
+  .pt-back::after,
+  .pt-link-strong::after,
+  .pt-footer-links a::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: 44px;
+    transform: translateY(-50%);
+  }
+  /* If the phone and email links wrap, their tap areas do not overlap. */
+  .pt-footer-links {
+    row-gap: 24px;
+  }
+  /* "Forgot your password?" grows up into the gap above the field, and down
+     only as far as the field itself. */
+  .pt-label-link::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: -16px;
+    bottom: -8px;
   }
   .pt-icon-btn {
     width: 44px;

@@ -19,9 +19,12 @@ const { requireModule } = require('../middleware/auth');
 //                                 leaves those groups out), block tags, lockedBlocks (the
 //                                 agreement's required {{> block}} chips, §8.2), helpers, markup
 //   GET    /:key                  full template + upgradeAvailable + `default` (the code copy, for
-//                                 Compare with default) (+ lockedBlocks for the agreement)
+//                                 Compare with default) (+ lockedBlocks and agreementPublished, true /
+//                                 false / null when unknown, for the agreement)
 //   PUT    /:key                  { subject?, title?, subtitle?, headerNote?, cover?, body?, enabled?, version? } → template
-//                                 + warnings [{ path, field }]: placeholders that print blank (saved anyway)
+//                                 + warnings (saved anyway): [{ path, field }] placeholders that print blank,
+//                                 then [{ path, field, type: 'raw', text, message }] for an email body's
+//                                 {{{x}}} / {{& x}}, which prints the value without HTML protection
 //                                 version = the version the editor loaded; 409 invalid_state when the stored
 //                                 template moved on since (reload), so two editors never overwrite each other
 //   POST   /:key/reset            { version? } → default restored (previous version kept in history)
@@ -173,12 +176,15 @@ async function previewSetting() {
 }
 
 // The sample household, optionally as a direct (in person / paper) agreement
-// or a custom client. Unknown values fall back to the defaults.
-function sampleContractFor(body) {
+// or a custom client. Unknown values fall back to the defaults. With the
+// preview's Settings, its agreement and account numbers follow the owner's
+// formats (V-13: numberPrefix, accountPrefix, accountDigits).
+function sampleContractFor(body, setting = null) {
   const b = body || {};
   const opts = {};
   if (SAMPLE_MODES.has(b.signingMode)) opts.signingMode = b.signingMode;
   if (SAMPLE_CLIENT_TYPES.has(b.clientType)) opts.clientType = b.clientType;
+  if (setting) opts.setting = setting;
   return templates.sampleContract(opts);
 }
 
@@ -244,15 +250,24 @@ async function agreementPreviewPdf(contract, setting, template) {
   return agreementPdf.buildAgreementPdf(agreementPdf.agreementData(c, { termsVersion, template, setting, logo }));
 }
 
-// Placeholders the edited fields name that print nothing (R4-13): the
-// editor warns, the save still goes through.
+// What the editor warns about; the save still goes through. Placeholders
+// the edited fields name that print nothing (R4-13: { path, field }), then
+// the values an email body prints without HTML protection, {{{x}}} or
+// {{& x}} ({ path, field, type: 'raw', text, message }).
 function warningsFor(key, fields) {
+  const kind = DEFAULTS[key].kind;
+  let out = [];
   try {
-    return templates.unknownPaths(DEFAULTS[key].kind, fields || {});
+    out = templates.unknownPaths(kind, fields || {});
   } catch (err) {
     console.warn('[contracts] template check: unknown placeholders not checked', err.message);
-    return [];
   }
+  try {
+    out = out.concat(templates.unescapedPaths(kind, fields || {}));
+  } catch (err) {
+    console.warn('[contracts] template check: unescaped placeholders not checked', err.message);
+  }
+  return out;
 }
 
 function wantsPdf(req) {
@@ -297,7 +312,12 @@ router.get(
       upgradeAvailable: Boolean(t.upgradeAvailable),
       default: { subject: d.subject, title: d.title, subtitle: d.subtitle, headerNote: d.headerNote, cover: d.cover, body: d.body },
     };
-    if (key === 'agreement') out.lockedBlocks = templates.lockedBlocks();
+    if (key === 'agreement') {
+      out.lockedBlocks = templates.lockedBlocks();
+      // The new agreement text comes in with Publish new agreement (Settings,
+      // Agreement & legal); until then the editor offers no reset (H-1).
+      out.agreementPublished = await templates.agreementPublishedState();
+    }
     res.json(out);
   })
 );
@@ -347,12 +367,12 @@ router.post(
     const body = bodyOf(req);
     const tpl = await previewTemplate(key, body);
     const real = await loadContract(body.contractId);
-    const contract = real || sampleContractFor(body);
     const setting = await previewSetting();
+    const contract = real || sampleContractFor(body, setting);
     const kind = emailKindOf(key);
 
     if (kind) {
-      const data = templates.sampleData(kind, { contract });
+      const data = templates.sampleData(kind, { contract, setting });
       const payment = real && (kind === 'receipt' || kind === 'payment_failed') ? (await latestPayment(real)) || data.payment : data.payment || null;
       if (payment) data.payment = payment;
       const logo = await previewEmailLogo();
@@ -396,8 +416,10 @@ router.post(
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     // The same warnings as the JSON previews, for a PDF answer: the unknown
-    // paths, URI-encoded and comma-separated.
-    if (warnings.length) res.setHeader('X-Template-Warnings', warnings.map((w) => encodeURIComponent(w.path)).join(','));
+    // paths, URI-encoded and comma-separated (a PDF never escapes, so it has
+    // no 'raw' warnings).
+    const unknown = warnings.filter((w) => w.type !== 'raw');
+    if (unknown.length) res.setHeader('X-Template-Warnings', unknown.map((w) => encodeURIComponent(w.path)).join(','));
     res.send(pdf);
   })
 );
@@ -430,11 +452,12 @@ router.post(
       draft = { subject: tpl.subject, body: tpl.body };
     }
     const real = await loadContract(body.contractId);
+    const sampleSettings = real ? null : await previewSetting();
     // A sample send has no contract id: it is logged like an admin alert
     // (sendGroup contract:none:<kind>:test) and writes no contract event. A
     // real contract gets a plain 'email_sent' event flagged as a test.
-    const contract = real || { ...sampleContractFor(body), _id: undefined };
-    const data = templates.sampleData(kind, { contract });
+    const contract = real || { ...sampleContractFor(body, sampleSettings), _id: undefined };
+    const data = templates.sampleData(kind, { contract, setting: sampleSettings });
     if (real && (kind === 'receipt' || kind === 'payment_failed')) {
       const p = await latestPayment(real);
       if (p) data.payment = p;
@@ -505,6 +528,6 @@ function requireTemplateEditor(req, res, next) {
 }
 
 router.requireTemplateEditor = requireTemplateEditor;
-router.helpers = { isStaffTemplateRequest, catalogKind, LOCAL_ERROR_HTTP, previewTermsVersion, warningsFor };
+router.helpers = { isStaffTemplateRequest, catalogKind, LOCAL_ERROR_HTTP, previewTermsVersion, warningsFor, sampleContractFor };
 
 module.exports = router;

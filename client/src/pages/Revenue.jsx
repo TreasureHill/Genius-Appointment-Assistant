@@ -152,7 +152,11 @@ export default function Revenue() {
 
   const series = useMemo(() => (data && Array.isArray(data.months) ? data.months : []), [data]);
   const k = (data && data.kpis) || {};
-  const byProject = (data && Array.isArray(data.byProject) ? data.byProject : []).slice().sort((a, b) => (b.mrrCents || 0) - (a.mrrCents || 0) || (b.active || 0) - (a.active || 0));
+  // Accounts per project = billing accounts (active, past due, unpaid), the
+  // statuses the MRR column and the "Billing accounts" tile count. An older
+  // server without `accounts` sends active only.
+  const accountsOf = (p) => Number(p.accounts != null ? p.accounts : p.active) || 0;
+  const byProject = (data && Array.isArray(data.byProject) ? data.byProject : []).slice().sort((a, b) => (b.mrrCents || 0) - (a.mrrCents || 0) || accountsOf(b) - accountsOf(a));
   const upcoming = (data && Array.isArray(data.upcoming30d) ? data.upcoming30d : []).slice().sort((a, b) => new Date(a.chargeDate) - new Date(b.chargeDate));
   const upcomingTotal = upcoming.reduce((n, u) => n + (Number(u.totalCents) || 0), 0);
   const aging = AGING.map((b) => ({ ...b, ...agingBucket(data && data.aging, b.key) }));
@@ -167,8 +171,8 @@ export default function Revenue() {
   const selectedProjects = project ? project.split(',') : [];
   const unavailable = err && apiUnavailable(err);
   const projectTotals = byProject.reduce(
-    (t, p) => ({ active: t.active + (Number(p.active) || 0), mrr: t.mrr + (Number(p.mrrCents) || 0), collected: t.collected + (Number(p.collectedCents) || 0) }),
-    { active: 0, mrr: 0, collected: 0 }
+    (t, p) => ({ accounts: t.accounts + accountsOf(p), mrr: t.mrr + (Number(p.mrrCents) || 0), collected: t.collected + (Number(p.collectedCents) || 0) }),
+    { accounts: 0, mrr: 0, collected: 0 }
   );
 
   async function exportCsv() {
@@ -349,7 +353,9 @@ export default function Revenue() {
                     <thead>
                       <tr>
                         <th>Project</th>
-                        <th className="ct-num">Accounts</th>
+                        <th className="ct-num" title="Billing accounts: active, past due and unpaid">
+                          Accounts
+                        </th>
                         <th className="ct-num">MRR</th>
                         <th className="ct-num">Collected</th>
                       </tr>
@@ -370,7 +376,7 @@ export default function Revenue() {
                               p.name || <span className="muted">No project</span>
                             )}
                           </td>
-                          <td className="ct-num">{p.active || 0}</td>
+                          <td className="ct-num">{accountsOf(p)}</td>
                           <td className="ct-num">{money(p.mrrCents)}</td>
                           <td className="ct-num">{money(p.collectedCents)}</td>
                         </tr>
@@ -378,7 +384,7 @@ export default function Revenue() {
                       {byProject.length > 1 && (
                         <tr className="ct-total">
                           <td>Total</td>
-                          <td className="ct-num">{projectTotals.active}</td>
+                          <td className="ct-num">{projectTotals.accounts}</td>
                           <td className="ct-num">{money(projectTotals.mrr)}</td>
                           <td className="ct-num">{money(projectTotals.collected)}</td>
                         </tr>

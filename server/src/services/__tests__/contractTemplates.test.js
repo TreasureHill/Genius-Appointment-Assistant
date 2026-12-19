@@ -743,6 +743,32 @@ t('R4-09: pinsRequiredFor — lot clients always, custom clients only when we pr
   assert.deepStrictEqual([templates.buildContext({ contract: lot, setting, codes: noPins }).codes.pinsRequired], ['yes']);
 });
 
+t('V-13: previews use the owner\'s agreement and account number formats and the brand\'s name on the sample invoice', async () => {
+  // Without Settings (or with none of the fields): the fixed samples.
+  assert.deepStrictEqual(templates.sampleNumbers(null), { number: 'GA-2026-00042', account: 'AK00042' });
+  assert.deepStrictEqual(templates.sampleNumbers(templates.sampleSetting()), { number: 'GA-2026-00042', account: 'AK00042' });
+  assert.strictEqual(templates.sampleContract().number, templates.SAMPLE_NUMBER);
+  assert.strictEqual(templates.samplePayment().number, 'APEX-0001');
+  // The harness's formats: NW agreements, NM accounts of 6 digits.
+  const owner = { ...setting, alarm: { ...setting.alarm, numberPrefix: 'nw', accountPrefix: 'NM', accountDigits: 6, brand: { companyName: 'Northwind Alarms' } } };
+  assert.deepStrictEqual(templates.sampleNumbers(owner), { number: 'NW-2026-00042', account: 'NM000042' });
+  const c = templates.sampleContract({ clientType: 'custom', setting: owner });
+  assert.deepStrictEqual([c.number, c.alarm.accountNumber, c.clientType], ['NW-2026-00042', 'NM000042', 'custom']);
+  const ctx = templates.buildContext({ contract: c, setting: owner, payment: templates.samplePayment({ setting: owner }) });
+  assert.deepStrictEqual([ctx.contract.number, ctx.account.number, ctx.payment.number], ['NW-2026-00042', 'NM000042', 'NORTHWIND-0001']);
+  assert.strictEqual(templates.sampleData('receipt', { contract: c, setting: owner }).payment.number, 'NORTHWIND-0001');
+  // A prefix the formatters refuse falls back like a real number would.
+  assert.strictEqual(templates.sampleNumbers({ alarm: { numberPrefix: 'n w!' } }).number, 'GA-2026-00042');
+  // The editor's preview route builds its sample from the preview Settings.
+  const { sampleContractFor } = require('../../routes/contractTemplates').helpers;
+  const fromRoute = sampleContractFor({ clientType: 'custom', signingMode: 'paper' }, owner);
+  assert.deepStrictEqual([fromRoute.number, fromRoute.alarm.accountNumber, fromRoute.signingMode], ['NW-2026-00042', 'NM000042', 'paper']);
+  assert.strictEqual(sampleContractFor({}).number, 'GA-2026-00042', 'no Settings: the fixed sample');
+  // The PDF prints them.
+  const text = pdfText(await templates.renderDocumentTemplate(defaults.defaultTemplate('welcome_packet'), { contract: c, setting: owner, logo: null, meta: { compress: false } }));
+  assert.ok(text.includes('NM000042'), 'the account number on the packet');
+});
+
 t('R6-07: a cancellation already scheduled is part of the proof letter status: "Active until <date> (cancellation scheduled)"', async () => {
   const tpl = defaults.defaultTemplate('proof_of_monitoring');
   const statusOf = async (c) => {
@@ -1508,6 +1534,104 @@ t('R4-13: a save with an unknown placeholder still saves and answers the warning
   assert.strictEqual(plain.headers.get('x-template-warnings'), null, 'no header without warnings');
 });
 
+t('H-2: an email body\'s {{{x}}} or {{& x}} on a data path is a warning, before saving and after; the escaping email helpers the defaults use are not; PDFs and subjects never escape', async () => {
+  for (const key of TEMPLATE_KEYS) assert.deepStrictEqual(templates.unescapedPaths(DEFAULTS[key].kind, DEFAULTS[key]), [], `${key}: the defaults print nothing without HTML protection`);
+  const found = templates.unescapedPaths('email', {
+    subject: 'Hello {{{homeowner.firstName}}}',
+    body: [
+      '<p>{{{homeowner.name}}} {{& brand.companyName}} {{{upper brand.companyName}}} {{homeowner.name}}</p>',
+      '{{{button links.portal "Open"}}} {{#facts}}{{{fact "Plan" package.label}}}{{/facts}} {{{divider}}} {{{"a literal"}}}',
+      '{{#each purchasers}}{{{name}}}{{/each}} {{{homeowner.name}}} {{~{brand.phone}~}}',
+    ].join('\n'),
+  });
+  assert.deepStrictEqual(
+    found.map((w) => [w.text, w.path, w.field, w.type]),
+    [
+      ['{{{homeowner.name}}}', 'homeowner.name', 'body', 'raw'],
+      ['{{& brand.companyName}}', 'brand.companyName', 'body', 'raw'],
+      ['{{{upper brand.companyName}}}', 'upper', 'body', 'raw'],
+      ['{{{name}}}', 'name', 'body', 'raw'],
+      ['{{~{brand.phone}~}}', 'brand.phone', 'body', 'raw'],
+    ],
+    'each written form once, in order; button, fact, divider and literals are left alone'
+  );
+  assert.strictEqual(found[0].message, '{{{homeowner.name}}} prints the text without HTML protection: use {{homeowner.name}}.');
+  assert.strictEqual(found[1].message, '{{& brand.companyName}} prints the text without HTML protection: use {{brand.companyName}}.');
+  assert.strictEqual(found[2].message, '{{{upper brand.companyName}}} prints the text without HTML protection: use {{upper brand.companyName}}.');
+  assert.strictEqual(found[4].message, '{{~{brand.phone}~}} prints the text without HTML protection: use {{~brand.phone~}}.');
+  assert.deepStrictEqual(templates.unescapedPaths('pdf', { body: '{{{homeowner.name}}}', title: '{{{homeowner.name}}}' }), [], 'a PDF never escapes: the braces change nothing');
+  assert.deepStrictEqual(templates.unescapedPaths('email', { body: '{{{#if}}' }), [], 'a body that does not parse is the validator\'s business');
+  // The difference is real: a "<" in the value is HTML with three braces.
+  const ctx = { homeowner: { name: 'Jane <b>Example</b>' } };
+  assert.strictEqual(templates.renderHtml('{{homeowner.name}}', ctx), 'Jane &lt;b&gt;Example&lt;/b&gt;');
+  assert.strictEqual(templates.renderHtml('{{{homeowner.name}}}', ctx), 'Jane <b>Example</b>');
+
+  // The routes: the save still goes through and answers the warning; the
+  // preview the editor runs before Save carries it too, after the unknown
+  // placeholders. A PDF preview header never lists a raw warning.
+  const model = useStore([]);
+  const body = `${DEFAULTS.email_monitoring_started.body}\n<p>Thanks again, {{{homeowner.firstName}}}.</p>`;
+  const saved = await call('PUT', '/email_monitoring_started', { body });
+  assert.strictEqual(saved.status, 200, JSON.stringify(saved.json));
+  assert.deepStrictEqual(saved.json.warnings, [
+    {
+      path: 'homeowner.firstName',
+      field: 'body',
+      type: 'raw',
+      text: '{{{homeowner.firstName}}}',
+      message: '{{{homeowner.firstName}}} prints the text without HTML protection: use {{homeowner.firstName}}.',
+    },
+  ]);
+  assert.ok(model.store.find((x) => x.key === 'email_monitoring_started').body.includes('{{{homeowner.firstName}}}'), 'stored anyway');
+  restoreDeps();
+  const preview = await call('POST', '/email_monitoring_started/preview', { body: `${body}\n<p>{{nope.field}}</p>` });
+  assert.strictEqual(preview.status, 200, JSON.stringify(preview.json));
+  assert.deepStrictEqual(
+    preview.json.warnings.map((w) => [w.type || 'unknown', w.path]),
+    [
+      ['unknown', 'nope.field'],
+      ['raw', 'homeowner.firstName'],
+    ]
+  );
+  const pdf = await call('POST', '/welcome_packet/preview?pdf=1', { title: 'Welcome {{{homeowner.firstName}}}' });
+  assert.strictEqual(pdf.status, 200);
+  assert.strictEqual(pdf.headers.get('x-template-warnings'), null, 'a PDF title never escapes: no warning');
+});
+
+t('V-08, V-09: the setup reminder lists the keypad PINs only for a client whose PINs we hold; the packet says "disarm phrase" and names the operator\'s "passcode" once', async () => {
+  restoreDeps();
+  const pinLine = 'A 4-digit keypad PIN for each person who uses the alarm, and a duress PIN';
+  const lot = await call('POST', '/email_setup_reminder/preview', { clientType: 'lot' });
+  const custom = await call('POST', '/email_setup_reminder/preview', { clientType: 'custom' });
+  assert.strictEqual(lot.status, 200, JSON.stringify(lot.json));
+  assert.strictEqual(custom.status, 200, JSON.stringify(custom.json));
+  for (const r of [lot, custom]) {
+    assert.match(r.json.html, /A disarm phrase that you give the monitoring centre when they call/);
+    assert.match(r.json.html, /choose your codes in your homeowner account/);
+    assert.ok(!/passcode/i.test(r.json.html) && !/passcode/i.test(r.json.text), 'no "passcode" in the reminder');
+    assert.ok(!/<li[^>]*>\s*<\/li>/.test(r.json.html), 'no empty list item');
+  }
+  assert.ok(lot.json.html.includes(pinLine) && lot.json.text.includes(pinLine), 'a lot client chooses keypad PINs too');
+  assert.ok(!custom.json.html.includes(pinLine) && !custom.json.text.includes(pinLine), 'a custom client whose panel we do not program has no PINs to choose');
+  // With Settings programming custom panels, the custom client chooses PINs as well.
+  const programmed = templates.sampleContract({ clientType: 'custom' });
+  const ctx = templates.buildContext({ contract: programmed, setting: { ...setting, alarm: { ...(setting.alarm || {}), programCustomPanels: true } }, now: NOW });
+  assert.strictEqual(Boolean(ctx.client.pinsRequired), true);
+  assert.ok(templates.renderHtml(DEFAULTS.email_setup_reminder.body, ctx).includes(pinLine));
+
+  const packetLot = await call('POST', '/welcome_packet/preview', { clientType: 'lot' });
+  const packetCustom = await call('POST', '/welcome_packet/preview', { clientType: 'custom' });
+  assert.strictEqual(packetLot.status, 200, JSON.stringify(packetLot.json));
+  for (const r of [packetLot, packetCustom]) {
+    assert.match(r.json.text, /4\. Give your disarm phrase :: If it is a false alarm, give your disarm phrase and the operator cancels it\. The operator may call it your passcode\./);
+    assert.match(r.json.text, /If no one answers or the disarm phrase is wrong/);
+    assert.match(r.json.text, /answer the monitoring centre's call with your disarm phrase\./);
+    assert.strictEqual((r.json.text.match(/passcode/gi) || []).length, 1, 'the operator\'s word, once');
+  }
+  assert.match(packetLot.json.text, /choose your disarm phrase and duress word, the keypad PINs and a duress PIN\./);
+  assert.match(packetCustom.json.text, /choose your disarm phrase and duress word\./);
+});
+
 t('E1: an agreement preview of a draft prints the terms version it will be sent with', () => {
   const { previewTermsVersion } = require('../../routes/contractTemplates').helpers;
   const published = { alarm: { termsVersion: '2026-11', agreementApproval: { publishedAt: new Date('2026-12-08T15:00:00Z'), termsVersion: '2026-12' } } };
@@ -1539,6 +1663,13 @@ t('agreement: reset and "Use the new default" answer 409 agreement_not_published
   const inUse = { ...DEFAULTS.agreement, key: 'agreement', body: '# Monitoring agreement\n\nThe wording used today.', enabled: true, version: 1, updatedBy: '', upgradeAvailable: true, defaultFingerprint: 'an-older-default', history: [] };
   const model = useStore([inUse]);
   templates._deps.getSetting = async () => ({ alarm: { termsVersion: '2026-11', agreementApproval: { publishedAt: null } } });
+  // H-1: the editor learns it from GET /:key, so it can say so instead of
+  // offering the two buttons; other templates carry no flag.
+  const shown = await call('GET', '/agreement');
+  assert.strictEqual(shown.status, 200);
+  assert.strictEqual(shown.json.agreementPublished, false);
+  assert.strictEqual(shown.json.upgradeAvailable, true);
+  assert.ok(!('agreementPublished' in (await call('GET', '/email_welcome')).json));
   for (const action of ['reset', 'use-default']) {
     const r = await call('POST', `/agreement/${action}`, { version: 1 });
     assert.strictEqual(r.status, 409, action);
@@ -1558,8 +1689,10 @@ t('agreement: reset and "Use the new default" answer 409 agreement_not_published
   const down = await call('POST', '/agreement/reset', { version: 1 });
   assert.strictEqual(down.status, 503);
   assert.strictEqual(model.store[0].version, 1);
+  assert.strictEqual((await call('GET', '/agreement')).json.agreementPublished, null, 'unknown: the editor leaves the server to decide');
   // Published: the default is the published agreement, so both work again.
   templates._deps.getSetting = async () => ({ alarm: { termsVersion: '2026-12', agreementApproval: { publishedAt: new Date('2026-12-15T15:00:00Z'), termsVersion: '2026-12' } } });
+  assert.strictEqual((await call('GET', '/agreement')).json.agreementPublished, true);
   const used = await call('POST', '/agreement/use-default', { version: 1 });
   assert.strictEqual(used.status, 200);
   assert.strictEqual(used.json.isDefault, true);

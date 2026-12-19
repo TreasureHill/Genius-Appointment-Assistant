@@ -97,9 +97,23 @@ tolerate `lot/project: null`; project filters gain a “Custom clients” bucket
 ### 1.4 Monitoring only
 
 * `alarmDefaultsFor` does not fill `alarm.system` / `installedBy` for custom clients.
-* Setup for custom clients collects contacts, passcode and duress word only;
-  keypad PINs and duress PIN are hidden and rejected unless
+* Setup for custom clients collects contacts, the disarm phrase and the duress
+  word only; keypad PINs and duress PIN are hidden and rejected unless
   `Setting.alarm.programCustomPanels` is on (default off).
+* One rule says whether keypad PINs are used for a client:
+  `clientLabel.pinsRequiredFor(contract, setting)` (lot clients always, custom
+  clients only with `programCustomPanels`). The setup pages, the staff codes
+  routes, *Generate random codes*, the code sheet, the welcome packet and the
+  emails (`client.pinsRequired`) all use it.
+* For a client without PINs, *Generate random codes*
+  (`POST /:id/alarm/codes/generate`, `codes.generateAndSave`) makes the disarm
+  phrase and the duress word only: no PINs, no duress PIN, no PIN holders
+  (`alarm.users`), and the *New codes* dialog shows no PIN table (the answer
+  carries `pinsRequired`). The code sheet then has no Keypad codes section.
+  PINs and PIN holders stored under an earlier setting are kept and still shown
+  where they were.
+* *Mark monitoring live* marks a custom client's system connected when it is
+  not yet (§8.6).
 * Welcome packet / portal: “Connect & test” replaces “Installation” for custom clients.
 * Agreement: the builder equipment clause only for lot clients (§8.3).
 
@@ -453,7 +467,10 @@ personal kind; for a portal user without a password it carries a fresh invite
 ### 4.6 Code sheet
 
 Generated on demand (portal and staff), never stored, each generation audited.
-Saving codes deletes any stored legacy code sheet. The portal offers it when
+`POST /:id/documents/generate` never makes one: `kind: 'code_sheet'` answers
+400 `validation_failed` (field `kind`) pointing to the on-demand code sheet
+(`GET /:id/setup/code-sheet.pdf`), and `kind: 'both'` makes the welcome packet
+only. Saving codes deletes any stored legacy code sheet. The portal offers it when
 setup is submitted with homeowner codes, whatever `codeSheetInPortal` says
 (that flag still governs generated/staff codes). `?verbal=0` leaves out the
 spoken words.
@@ -497,8 +514,8 @@ navigation on desktop, bottom tabs on phones (≤640 px), usable at 360 px.
 * `POST /api/portal/contracts/:id/requests` `{type, message}` — 5 per contract
   per day; writes the ContractEvent **directly** (500 if that fails), then
   `portal.openRequests += 1`, minimal admin alert (type + contract + link, never
-  the message), confirmation `request_received`. The form says “Never type your
-  codes or passcode here”.
+  the message), confirmation `request_received`. The form tells the homeowner
+  never to type their codes or disarm phrase there.
 * `POST /api/portal/contracts/:id/cancel` (§3.5, password).
 * `PATCH /api/portal/me` `{name, phone}` — phone also updates
   `purchasers[i].phone` on the user's current contracts (matched by email), sets
@@ -585,6 +602,11 @@ Rewrite every monitoring template with the helpers (`welcome`, `pay_link`,
 | `security_notice` | codes/contacts/password changed, sign-out-all | yes | always | `{what, at}` |
 | `agreement_withdrawn` | staff void or withdraw a sent agreement (app delivery only) | no (To/CC/BCC the household) | always (no toggle) | no prices or codes; the void and withdraw answers carry `{withdrawn: {delivery, email}}` |
 
+Homeowner copy calls the spoken code the **disarm phrase**; the welcome packet
+says once that the operator may call it the passcode (the agreement keeps its
+wording until a new agreement is published). The setup reminder lists the
+keypad PINs and the duress PIN only when `client.pinsRequired` (§1.4).
+
 `welcome` and `agreement_copy` attach the signed PDF. Each kind needs
 `EMAIL_KINDS`, `BUILDERS`, `KIND_LABEL`, `EVENT_TYPE_FOR_KIND`,
 `isKindEnabled`, `PERSONAL_LINK_KINDS` where marked, an `email_<kind>`
@@ -622,7 +644,18 @@ new default*, *Use the new default*), and locked chips for required agreement
 blocks (§8.2). A placeholder the context does not know
 (`templates.unknownPaths`) is a warning, not an error: `PUT` and the previews
 return `warnings`, PDF previews send them in `X-Template-Warnings`, and the
-editor asks “Save anyway?”. The `sentence` helper ends a value with a full stop
+editor asks “Save anyway?”. The same goes for an email body's `{{{x}}}` or
+`{{& x}}` on a data path, or on a helper that prints plain text
+(`templates.unescapedPaths`): it prints the value without HTML protection, so
+the warning (`type: 'raw'`, `text`, `message`) says “`{{{x}}}` prints the text
+without HTML protection: use `{{x}}`.” The email helpers that escape what they
+print (`button`, `fact`, `divider`, the ones the defaults use) are left alone,
+and subjects and PDF texts never escape, so they are not checked. Before the
+new agreement is published, the agreement editor offers neither *Reset to
+default* nor *Use the new default* (`GET /agreement` carries
+`agreementPublished`); it says the new text comes with *Publish new agreement*
+(Settings, Agreement & legal) and links there. The 409
+`agreement_not_published` stays as the backstop. The `sentence` helper ends a value with a full stop
 when it has none. The preview of a draft agreement prints the version it will
 be sent with (`sendSnapshot`).
 
@@ -866,6 +899,16 @@ Helvetica; no new dependency):
 statutory `late_start` rule and the proof letter use it. Migration: active
 legacy contracts get `installedOn || billing.firstPaidAt`.
 
+Monitoring starts only once a custom client's system is connected and tested,
+so for a custom client not marked connected the same once-only write sets
+`alarm.installationStatus = 'installed'` (and `installedOn` = the start day when
+it is blank) and logs one `installed` event (“System connected on … (recorded
+with the monitoring start)”) before `monitoring_started`; the Clients and
+contract pages then say *Connected*. A lot client is left as it is: its
+install is a separate job whose date and installer print on its documents, so
+staff record it. A custom client marked live before this rule existed is
+connected once at boot (§12, migration 5), with the same day and no event.
+
 It can also be recorded on a cancelled contract that is still to finish (More →
 *Record when monitoring started…*): the date must be in the past and at most
 one day after the end of service, and no email goes out. From day 21 without a
@@ -910,7 +953,9 @@ DocuSign allows one status check per envelope per 15 minutes (none after a final
   `nowrap`; 8-px spacing scale.
 * **Contracts**: 8 columns (Client, Property, Plan, Status, Signing/Setup, Next
   step, Updated, ↻); status chips; client-type filter; mobile cards < 760 px;
-  **New contract** menu (*Builder lot* / *Custom client*).
+  **New contract** menu (*Builder lot* / *Custom client*). *Updated* is the last
+  change: reads kept for the audit (`codes_viewed`, `contacts_viewed`,
+  `portal_login`, a `document_generated` that stored nothing) do not count.
 * **Contract detail**: header (household, property, status pill, one primary
   next action), sections Overview · Billing · Monitoring setup · Documents ·
   Activity; banners (open portal requests, cancel request, copy not delivered,
@@ -921,7 +966,15 @@ DocuSign allows one status check per envelope per 15 minutes (none after a final
 * **Clients**: *New client* wizard (Client → Plans → Signing → Review with
   agreement preview → *Save draft* / *Create and send*; `createKey`; duplicate
   warning) that opens the contract page after saving; “Custom” tag; “In
-  progress” chip (draft/sent).
+  progress” chip (draft/sent). The installed / connected tile and the awaiting
+  install / connection tile count running agreements only (awaiting payment,
+  active, past due, unpaid: `summary.installedRunning` and
+  `summary.pendingInstall`, with `scheduledInstall` in the second one's hint),
+  and their lists filter the same statuses. Together they add up to the
+  Accounts tile; cancelled clients are not counted.
+* **Revenue**: the By project *Accounts* column counts billing accounts
+  (active, past due, unpaid: `byProject[].accounts`), the same accounts as the
+  *Billing accounts* tile and the MRR.
 * **Offer builder** (send dialog and wizard): catalog checkboxes, per-client
   price, *Add custom plan*, sentence “The client chooses between … / signs for …”.
 * **Settings**: Plans and pricing (add plans), **Agreement & legal** (brand legal
@@ -959,6 +1012,12 @@ DocuSign allows one status check per envelope per 15 minutes (none after a final
    `monitoringStartedAt = installedOn || billing.firstPaidAt`.
 3. `Setting.alarm.setupFeatureStartedAt = now` if unset.
 4. `templates.upgradeDefaults()` (emails and documents only).
+5. Custom clients whose monitoring started but whose system is not marked
+   connected (§8.6): `alarm.installationStatus = 'installed'` and, when blank,
+   `installedOn` = the monitoring start day in the business time zone. Runs
+   after 1 and 2; lot clients are never touched; no event is written. Data
+   from before v3 never matches (every older contract has a lot), so a first
+   boot after the update prints nothing for it.
 
 ## 13. Tests
 

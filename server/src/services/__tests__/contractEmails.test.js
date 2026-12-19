@@ -323,6 +323,8 @@ t('W8: times print in house style ("10:05 a.m.", office time, no zone name); the
   const r = emails.BUILDERS.security_notice({ contract, setting, tz: TZ, data: { what: 'codes', at: new Date('2026-12-14T15:05:00Z') } });
   const txt = textOf(r.html);
   assert.ok(/changed on December 14, 2026 at 10:05\sa\.m\. If this was you/.test(txt), txt);
+  assert.ok(txt.includes('Your disarm phrase, duress word or keypad PINs were changed'), 'the homeowner\'s words (V-09)');
+  assert.ok(!/passcode/i.test(txt + r.text), 'no "passcode"');
   assert.ok(r.html.includes('on December 14, 2026 at 10:05\u00a0a.m.</'), 'a.m. stays on the line of its time; one period');
   assert.ok(/changed on December 14, 2026 at 10:05\sa\.m\.\n/.test(r.text), r.text);
   assert.ok(!/\b(AM|PM)\b|\bES?T\b|EDT/.test(r.subject + txt + r.text), 'no "AM EST"');

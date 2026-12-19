@@ -427,7 +427,7 @@ function refundTextFor(cd = {}) {
 // ---------------------------------------------------------------------------
 
 const SECURITY_TEXT = Object.freeze({
-  codes: 'Your passcode, duress word or keypad codes were changed',
+  codes: 'Your disarm phrase, duress word or keypad PINs were changed',
   contacts: 'Your emergency contacts were changed',
   password: 'The password of your homeowner account was changed',
   sign_out_all: 'Every device was signed out of your homeowner account',
@@ -444,11 +444,8 @@ const humanize = (v) => cap(S(v).replace(/[_-]+/g, ' ').trim().toLowerCase());
 
 // Whether we hold the client's keypad PINs: always for a lot client; for a
 // custom client only when we program their panel (Settings
-// alarm.programCustomPanels), as routes/contractSetup.pinsRequiredFor.
-function pinsRequiredFor(contract, setting) {
-  const alarmS = (setting && setting.alarm) || {};
-  return !clientLabel.isCustomClient(contract) || alarmS.programCustomPanels === true;
-}
+// alarm.programCustomPanels). The one rule lives in clientLabel.
+const pinsRequiredFor = clientLabel.pinsRequiredFor;
 
 /**
  * The object every template is rendered with (pure).
@@ -1371,6 +1368,80 @@ function unknownPaths(kind, fields) {
   return out;
 }
 
+// The email helpers that escape what they print themselves and hand back
+// HTML (a SafeString): {{{button …}}} and {{button …}} give the same result.
+const ESCAPING_HELPERS = new Set(['button', 'callout', 'facts', 'fact', 'divider']);
+
+// "{{{homeowner.name}}}" → "{{homeowner.name}}"; "{{& x}}" → "{{x}}"; the
+// whitespace marks (~) stay.
+function escapedForm(text) {
+  const t = S(text);
+  let m = /^\{\{(~?)\{([\s\S]*)\}(~?)\}\}$/.exec(t);
+  if (!m) m = /^\{\{(~?)&([\s\S]*?)(~?)\}\}$/.exec(t);
+  return m ? `{{${m[1]}${m[2].trim()}${m[3]}}}` : t;
+}
+
+/**
+ * The places an email body prints a value without HTML protection (pure):
+ * {{{homeowner.name}}} or {{& homeowner.name}} on a data path, or on a
+ * helper that returns plain text ({{{upper brand.companyName}}}). A name
+ * with "<" in it would then be read as HTML. Only an email body is HTML:
+ * subjects and PDF texts never escape, so the braces change nothing there.
+ * The email helpers that escape what they print ({{{button …}}},
+ * {{{fact …}}}, {{{divider}}}, the ones the defaults use) and literals are
+ * left alone. The editor shows these with the unknown placeholders, before
+ * saving; saving is still allowed.
+ * @param {'email'|'pdf'} kind
+ * @param {object} fields subject, title, subtitle, headerNote, body
+ * @returns {{path: string, field: string, type: 'raw', text: string, message: string}[]}
+ *   in order, each written form once
+ */
+function unescapedPaths(kind, fields) {
+  if (kind !== 'email') return [];
+  const src = S((fields || {}).body);
+  if (!src.includes('{{')) return [];
+  let ast;
+  try {
+    ast = Handlebars.parse(src);
+  } catch {
+    return []; // validateTemplate reports what does not compile
+  }
+  const lineStarts = [0];
+  for (let i = 0; i < src.length; i += 1) if (src[i] === '\n') lineStarts.push(i + 1);
+  const offset = (pos) => (pos && lineStarts[pos.line - 1] != null ? lineStarts[pos.line - 1] + pos.column : NaN);
+  const sourceOf = (loc) => {
+    const a = offset(loc && loc.start);
+    const b = offset(loc && loc.end);
+    return Number.isFinite(a) && Number.isFinite(b) && b > a ? src.slice(a, b) : '';
+  };
+  const out = [];
+  const seen = new Set();
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 'Program') {
+      for (const st of node.body || []) visit(st);
+      return;
+    }
+    if (node.type === 'BlockStatement') {
+      visit(node.program);
+      visit(node.inverse);
+      return;
+    }
+    if (node.type !== 'MustacheStatement' || node.escaped !== false) return;
+    const p = node.path;
+    if (!p || p.type !== 'PathExpression') return; // a literal prints the template's own text
+    const name = S(p.original);
+    const helperCall = !p.data && !(Number(p.depth) > 0) && (p.parts || []).length === 1 && !/^(?:this|\.)(?:[./]|$)/.test(name);
+    if (helperCall && ESCAPING_HELPERS.has(name)) return;
+    const text = sourceOf(node.loc) || `{{{${name}}}}`;
+    if (seen.has(text)) return;
+    seen.add(text);
+    out.push({ path: name, field: 'body', type: 'raw', text, message: `${text} prints the text without HTML protection: use ${escapedForm(text)}.` });
+  };
+  visit(ast);
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Store (DocumentTemplate rows over the code defaults)
 // ---------------------------------------------------------------------------
@@ -1652,6 +1723,24 @@ async function resetTemplate(key, { user = '', version } = {}) {
 // version and legal rules (envelopeSync.sendSnapshot). Before that, a reset
 // would put the new wording on contracts sent under the old terms version,
 // so reset and "Use the new default" answer 409 agreement_not_published.
+/**
+ * Whether the new agreement is published (Settings alarm.agreementApproval
+ * .publishedAt), for the editor: until then it offers no Reset or "Use the
+ * new default" on the agreement (H-1; assertAgreementPublished stays the
+ * backstop). null when Settings cannot be read: the editor then leaves the
+ * buttons and the server decides.
+ * @returns {Promise<boolean|null>}
+ */
+async function agreementPublishedState() {
+  try {
+    const s = plain(await deps.getSetting()) || {};
+    const approval = (s.alarm && s.alarm.agreementApproval) || {};
+    return Boolean(approval.publishedAt);
+  } catch {
+    return null;
+  }
+}
+
 async function assertAgreementPublished() {
   let s;
   try {
@@ -2044,7 +2133,7 @@ function defaultBlocks(key, ctx) {
     // sheet has to stay one page.
     const words = [];
     if (S(codes.passcode).trim()) {
-      words.push({ label: 'Passcode (disarm phrase)', value: codes.passcode, note: 'Give this when the monitoring centre calls you.' });
+      words.push({ label: 'Disarm phrase', value: codes.passcode, note: 'Give this when the monitoring centre calls you.' });
       if (S(codes.duressPhrase).trim()) {
         words.push({ label: 'Duress word', value: codes.duressPhrase, note: 'Say this instead only if you are being forced.' });
       }
@@ -2169,20 +2258,53 @@ async function renderEmail(kind, { contract, setting, data = {}, payment = null,
 const SAMPLE_ID = '6560a0000000000000000abc';
 const SAMPLE_LOT = '6560a0000000000000000def';
 const SAMPLE_ACCOUNT = 'AK00042';
+const SAMPLE_NUMBER = 'GA-2026-00042';
+// The sample's place in both sequences, and the day it was signed.
+const SAMPLE_SEQ = 42;
+const SAMPLE_SIGNED_AT = new Date('2026-12-01T15:00:00Z');
+
+/**
+ * The sample's agreement and account numbers in the owner's own formats
+ * (V-13): Settings alarm.numberPrefix ("NW-2026-00042") and
+ * alarm.accountPrefix / accountDigits ("NM00042"). Without a setting, or
+ * with values the formatters refuse: GA-2026-00042 and AK00042.
+ * @param {object|null} setting
+ * @returns {{number: string, account: string}}
+ */
+function sampleNumbers(setting) {
+  const a = (setting && setting.alarm) || {};
+  let number = SAMPLE_NUMBER;
+  let account = SAMPLE_ACCOUNT;
+  if (setting) {
+    try {
+      number = require('../../models/AlarmContract').formatNumber(SAMPLE_SEQ, SAMPLE_SIGNED_AT, a.numberPrefix == null ? undefined : a.numberPrefix);
+    } catch {
+      number = SAMPLE_NUMBER;
+    }
+    try {
+      account = require('./alarmAccount').formatAccountNumber(a.accountPrefix == null ? undefined : a.accountPrefix, SAMPLE_SEQ, a.accountDigits);
+    } catch {
+      account = SAMPLE_ACCOUNT;
+    }
+  }
+  return { number, account };
+}
 
 /**
  * The sample household (a lot client, signed online, monitored).
- * @param {{signingMode?: string, clientType?: 'lot'|'custom'}} [opts]
+ * @param {{signingMode?: string, clientType?: 'lot'|'custom', setting?: object|null}} [opts]
  *   signingMode 'in_person' / 'paper' = a direct agreement (statutory
  *   statement, agreement details, company signature); clientType 'custom' =
- *   a client without a builder lot
+ *   a client without a builder lot; setting = the Settings whose number
+ *   formats the sample uses (sampleNumbers)
  */
-function sampleContract({ signingMode = 'remote', clientType = 'lot' } = {}) {
+function sampleContract({ signingMode = 'remote', clientType = 'lot', setting = null } = {}) {
   const custom = clientType === 'custom';
   const direct = signingMode === 'in_person' || signingMode === 'paper';
+  const ids = sampleNumbers(setting);
   return {
     _id: SAMPLE_ID,
-    number: 'GA-2026-00042',
+    number: ids.number,
     status: 'active',
     clientType: custom ? 'custom' : 'lot',
     clientKey: custom ? `client:${SAMPLE_ID}` : `lot:${SAMPLE_LOT}`,
@@ -2217,7 +2339,7 @@ function sampleContract({ signingMode = 'remote', clientType = 'lot' } = {}) {
       { role: 'buyer', name: 'Jordan Example', email: 'jordan@example.com', phone: '647-555-0101', signs: true },
       { role: 'coBuyer', name: 'Casey Example', email: 'casey@example.com', phone: '416-555-0102', signs: true },
     ],
-    signedAt: new Date('2026-12-01T15:00:00Z'),
+    signedAt: new Date(SAMPLE_SIGNED_AT),
     termsVersion: '2026-12',
     legalRules: 2,
     cancelPolicy: 'end_of_month',
@@ -2234,7 +2356,7 @@ function sampleContract({ signingMode = 'remote', clientType = 'lot' } = {}) {
     reminders: { enabled: true },
     invoiceEmails: { enabled: true },
     alarm: {
-      accountNumber: SAMPLE_ACCOUNT,
+      accountNumber: ids.account,
       installationStatus: 'installed',
       installedOn: new Date('2026-12-13T12:00:00Z'),
       installedBy: 'Apex installation team',
@@ -2271,9 +2393,22 @@ function sampleCodes({ pins = true } = {}) {
   };
 }
 
-function samplePayment() {
+// A sample invoice number in the brand's name: "APEX-0001" for Apex
+// Surveillance, "NORTHWIND-0001" for Northwind Alarms (V-13).
+function sampleInvoiceNumber(setting) {
+  const name = setting ? resolveBrand(setting).companyName : '';
+  const word = String(name || '').trim().split(/\s+/)[0] || '';
+  const prefix = word.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || 'APEX';
+  return `${prefix}-0001`;
+}
+
+/**
+ * The sample paid invoice. setting = the Settings whose brand names the
+ * invoice number (sampleInvoiceNumber); without one, APEX-0001.
+ */
+function samplePayment({ setting = null } = {}) {
   return {
-    number: 'APEX-0001',
+    number: setting ? sampleInvoiceNumber(setting) : 'APEX-0001',
     status: 'paid',
     paidAt: new Date('2026-12-13T15:01:00Z'),
     periodStart: new Date('2026-12-13T15:00:00Z'),
@@ -2310,10 +2445,10 @@ function sampleSetting() {
 
 // Per-kind email payload for previews and test sends (see emails.js for the
 // shape each kind's caller passes).
-function sampleData(kind, { contract } = {}) {
+function sampleData(kind, { contract, setting = null } = {}) {
   const emails = require('./emails');
   const id = (contract && contract._id && String(contract._id)) || SAMPLE_ID;
-  const payment = samplePayment();
+  const payment = samplePayment({ setting });
   // The person whose turn it is: the contract's first signer (a real contract
   // in the editor preview), else the sample household's.
   const signers = ((contract && contract.purchasers) || []).filter((p) => p && p.signs !== false && S(p.name).trim());
@@ -2552,7 +2687,7 @@ const DESCRIPTIONS = {
   'sign.expiresAt': 'Date the signing link stops working',
   'security.whatText': 'What changed ("Your emergency contacts were changed")',
   'security.at': 'When it changed',
-  'codes.passcode': 'Passcode phrase for the monitoring centre',
+  'codes.passcode': 'The disarm phrase for the monitoring centre (operators may call it the passcode)',
   'codes.duressPhrase': 'Duress word',
   'codes.duressPin': 'Duress PIN',
   'codes.pinsRequired': 'The sheet has a keypad PIN section (use with {{#if}})',
@@ -2587,7 +2722,7 @@ const BLOCKS = [
   { tag: 'signoff', description: '"Welcome aboard, / The company team"', documents: ['welcome_packet'] },
   { tag: 'confidential', description: 'Dark "CONFIDENTIAL — keep in a safe place" band', documents: ['code_sheet'] },
   { tag: 'account', description: 'Account grid: holder, account number, property, monitoring centre and phones', documents: ['code_sheet'] },
-  { tag: 'codewords', description: 'Passcode (disarm phrase) and duress word cards (left out when the sheet is printed without spoken words)', documents: ['code_sheet'] },
+  { tag: 'codewords', description: 'Disarm phrase and duress word cards (left out when the sheet is printed without spoken words)', documents: ['code_sheet'] },
   { tag: 'usercodes', description: 'Table of keypad users and PINs, including the duress PIN', documents: ['code_sheet'] },
   { tag: 'calllist', description: 'Emergency contacts in call order, with who has a key', documents: ['code_sheet'] },
   { tag: 'emergencybar', description: 'Tinted bar: emergency number, monitoring centre and company phone', documents: ['code_sheet'] },
@@ -2708,6 +2843,7 @@ module.exports = {
   renderHtml,
   validateTemplate,
   unknownPaths,
+  unescapedPaths,
   getTemplate,
   listTemplates,
   saveTemplate,
@@ -2743,6 +2879,8 @@ module.exports = {
   cleanPatch,
   parseVersion,
   SAMPLE_ACCOUNT,
+  SAMPLE_NUMBER,
+  sampleNumbers,
   sampleContract,
   sampleCodes,
   pinsRequiredFor,
@@ -2750,5 +2888,6 @@ module.exports = {
   sampleSetting,
   sampleData,
   sampleContext,
+  agreementPublishedState,
   _deps: deps,
 };

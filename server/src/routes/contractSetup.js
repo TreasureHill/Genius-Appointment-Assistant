@@ -40,7 +40,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const { contractError, httpErrorFor } = require('../services/contracts/errors');
 const setupRules = require('../services/contracts/setupRules');
-const { isCustomClient } = require('../services/contracts/clientLabel');
+const clientLabel = require('../services/contracts/clientLabel');
 
 const router = express.Router();
 
@@ -158,11 +158,10 @@ function isSetupOpen(c) {
 /**
  * Keypad PINs are part of the setup unless this is a custom (monitoring-only)
  * client whose panel we do not program (Setting.alarm.programCustomPanels).
+ * The one rule is clientLabel.pinsRequiredFor (also used by the generator).
  * @returns {boolean}
  */
-function pinsRequiredFor(c, setting) {
-  return !isCustomClient(c) || Boolean(setting && setting.alarm && setting.alarm.programCustomPanels === true);
-}
+const pinsRequiredFor = clientLabel.pinsRequiredFor;
 
 /**
  * The status after a save (pure). A homeowner save moves a setup that was
@@ -567,7 +566,7 @@ async function submitSetup(c, { actorName = '', consent, setting = null, meta = 
   const errors = {};
   const contacts = Array.isArray(alarm.callList) ? alarm.callList.length : 0;
   if (contacts < setupRules.MIN_CONTACTS) errors.contacts = setupRules.MESSAGES.contactsMin;
-  if (!(Number(alarm.codesVersion) > 0)) errors.codes = 'Choose your passcode and duress word first';
+  if (!(Number(alarm.codesVersion) > 0)) errors.codes = 'Choose your disarm phrase and duress word first';
   if (Object.keys(errors).length) throw validationError(errors);
   const now = deps.now();
   const set = {

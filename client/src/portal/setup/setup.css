@@ -713,6 +713,10 @@
   .pt-wiz-why {
     text-align: left;
   }
+  /* The whole label is the checkbox's target: 44px tall on phones. */
+  .pt-setup-key {
+    min-height: 44px;
+  }
 }
 
 @media (max-width: 480px) {

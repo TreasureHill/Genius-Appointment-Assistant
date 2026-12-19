@@ -529,6 +529,73 @@ async function migrateLegacySetup({ AlarmContract = contractModel(), startedAt =
   return result;
 }
 
+// A custom client whose monitoring has started but whose own system is not
+// marked connected. $ne also matches a missing status.
+const CUSTOM_LIVE_NOT_CONNECTED = Object.freeze({
+  clientType: 'custom',
+  monitoringStartedAt: { $type: 'date' },
+  'alarm.installationStatus': { $ne: 'installed' },
+});
+
+// "2026-12-13" for `date` where the business is: the day the
+// monitoring-live route records.
+function dayKeyIn(date, timeZone) {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+/**
+ * Migration 5: a custom client's own system is connected by the time its
+ * monitoring starts, so POST /:id/monitoring-live marks it connected (V-03,
+ * §8.6). A custom client marked live before that still reads "Not
+ * connected" and waits for a connection on the Clients page. Each one gets
+ * alarm.installationStatus installed and, when blank, installedOn = its
+ * monitoring start day where the business is (what the route writes). Lot
+ * clients are never touched: their installation is a separate job. Runs
+ * after migrateContractClients (clientType) and migrateLegacySetup (start
+ * dates). Writes no contract event.
+ * @param {{AlarmContract?: object, Setting?: object}} [deps]
+ * @returns {Promise<{connected: number, failed: number}>}
+ */
+async function migrateCustomConnected({ AlarmContract = contractModel(), Setting: SettingModel = Setting } = {}) {
+  const result = { connected: 0, failed: 0 };
+  let rows;
+  try {
+    rows = await AlarmContract.collection
+      .find({ ...CUSTOM_LIVE_NOT_CONNECTED }, { projection: { monitoringStartedAt: 1, 'alarm.installedOn': 1 } })
+      .toArray();
+  } catch (err) {
+    result.failed += 1;
+    console.error('[migration] custom clients: could not list the live ones not marked connected:', err.message);
+    return result;
+  }
+  if (!rows || !rows.length) return result;
+  let timeZone = resolveScheduleTimezone(null);
+  try {
+    const setting = await SettingModel.collection.findOne({ key: 'singleton' }, { projection: { schedule: 1, aria: 1 } });
+    timeZone = resolveScheduleTimezone(setting);
+  } catch (err) {
+    console.error(`[migration] custom clients: could not read the business time zone, using ${timeZone}:`, err.message);
+  }
+  const { parseDateOnly } = require('../services/contracts/metrics');
+  for (const row of rows) {
+    const set = { 'alarm.installationStatus': 'installed' };
+    if (!(row.alarm && row.alarm.installedOn)) set['alarm.installedOn'] = parseDateOnly(dayKeyIn(row.monitoringStartedAt, timeZone));
+    try {
+      const r = await AlarmContract.collection.updateOne({ _id: row._id, ...CUSTOM_LIVE_NOT_CONNECTED }, { $set: set });
+      result.connected += (r && r.modifiedCount) || 0;
+    } catch (err) {
+      result.failed += 1;
+      console.error(`[migration] custom clients: could not mark contract ${row._id} connected:`, err.message);
+    }
+  }
+  if (result.connected) console.log(`[migration] custom clients: ${result.connected} system(s) marked connected (monitoring had started)`);
+  return result;
+}
+
 /**
  * Migration 4 (optional): templates.upgradeDefaults() when this build has it
  * (emails and documents only; it never replaces the agreement). Missing or
@@ -554,8 +621,10 @@ module.exports = {
   migrateContractClients,
   ensureSetupFeatureStart,
   migrateLegacySetup,
+  migrateCustomConnected,
   upgradeTemplateDefaults,
   // exported for the tests (contractClients.test.js)
+  CUSTOM_LIVE_NOT_CONNECTED,
   CONTRACT_CLIENTS_MISSING,
   CONTRACT_CLIENTS_FILL,
   // exported for the tests (contractSettingsModules.test.js)

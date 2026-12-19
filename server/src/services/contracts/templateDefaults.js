@@ -380,8 +380,10 @@ const SMALL = 'margin:0 0 16px;font-size:13px;line-height:1.5;color:#6B7280;';
 const p = (inner) => `<p style="${P}">${inner}</p>`;
 const small = (inner) => `<p style="${SMALL}">${inner}</p>`;
 const strongLine = (inner) => `<p style="margin:0 0 8px;font-weight:bold;">${inner}</p>`;
+const li = (inner) => `<li style="margin:0 0 6px;">${inner}</li>`;
+// An item is its text, or { if, text }: an item printed only when {{#if}} holds.
 const list = (items) =>
-  `<ul style="margin:0 0 16px;padding:0 0 0 22px;">${items.map((i) => `<li style="margin:0 0 6px;">${i}</li>`).join('')}</ul>`;
+  `<ul style="margin:0 0 16px;padding:0 0 0 22px;">${items.map((i) => (typeof i === 'string' ? li(i) : `{{#if ${i.if}}}${li(i.text)}{{/if}}`)).join('')}</ul>`;
 const GREETING = p('{{#if recipient.name}}Dear {{recipient.name}},{{else}}Hello,{{/if}}');
 // A phone number in running text: kept on one line (it would break at a hyphen).
 const PHONE = '<span style="white-space:nowrap;">{{brand.phone}}</span>';
@@ -808,7 +810,7 @@ const DEFAULTS = Object.freeze({
       '[[signoff]]',
       '---',
       '# [icon:check] Your next steps',
-      '1. Set up your contacts and codes :: In your homeowner portal, add up to {{limits.maxContacts}} emergency contacts in the order we should call them, and choose your passcode (disarm phrase) and duress word.',
+      '1. Set up your contacts and codes :: In your homeowner portal, add up to {{limits.maxContacts}} emergency contacts in the order we should call them, and choose your disarm phrase and duress word{{#if client.pinsRequired}}, the keypad PINs and a duress PIN{{/if}}.',
       '{{#if client.isCustom}}',
       '2. Connect & test :: We connect your panel to {{brand.monitoringCentreName}} and run a test with you. Monitoring starts once the test signal is received and we confirm it by email.',
       '{{else}}',
@@ -822,11 +824,11 @@ const DEFAULTS = Object.freeze({
       '1. The siren sounds :: If it was a mistake, disarm right away with your PIN.',
       '2. The alarm is sent :: After a short delay the panel sends the alarm to the monitoring centre.',
       '3. The monitoring centre calls :: An operator calls your home or main phone, then your contacts in order, to check whether the alarm is real.',
-      '4. Give your disarm phrase :: If it is a false alarm, give your passcode and the operator cancels it.',
-      '5. Help is sent :: If no one answers or the passcode is wrong, the operator asks police to attend where they allow it. Fire and carbon monoxide alarms go to the fire department.',
+      '4. Give your disarm phrase :: If it is a false alarm, give your disarm phrase and the operator cancels it. The operator may call it your passcode.',
+      '5. Help is sent :: If no one answers or the disarm phrase is wrong, the operator asks police to attend where they allow it. Fire and carbon monoxide alarms go to the fire department.',
       '',
       '# [icon:alert] False alarms',
-      '- Cancel a mistake :: Disarm right away and answer the monitoring centre\'s call with your passcode.',
+      '- Cancel a mistake :: Disarm right away and answer the monitoring centre\'s call with your disarm phrase.',
       '- Fees :: {{fees.falseAlarmText}}',
       '- Police verification :: Many police services attend a burglar alarm only when it is confirmed, and may stop responding to an address after repeated false alarms.',
       '- Tell us first :: Call us before renovations, or when cleaners, guests or new pets will be in your home.',
@@ -958,7 +960,7 @@ const DEFAULTS = Object.freeze({
         // Payment does not start monitoring: staff confirm it by email once
         // the system is connected and tested (agreement, "When monitoring starts").
         '{{#if monitoring.started}}You get a receipt by email for each payment.{{else}}We connect your system to {{brand.monitoringCentreName}}, test it and email you when monitoring starts. You get a receipt by email for each payment.{{/if}}',
-        'You set up your emergency contacts, passcode and duress word in your homeowner account. Codes are never sent by email.',
+        'You set up your emergency contacts, disarm phrase and duress word in your homeowner account. Codes are never sent by email.',
       ]),
       small('This link is personal to you{{#if settings.payLinkTtlDays}} and expires in {{settings.payLinkTtlDays}} days{{/if}}. If it has expired, reply to this email and we will send a new one.'),
     ].join('\n'),
@@ -978,7 +980,7 @@ const DEFAULTS = Object.freeze({
       '{{#if account.number}}',
       p('Your monitoring account number is <strong>{{account.number}}</strong>. Have it ready when you call us.'),
       '{{/if}}',
-      p('Your passcode, duress word and emergency contacts are managed in your homeowner account, where you can review or change them at any time.'),
+      p('Your disarm phrase, duress word and emergency contacts are managed in your homeowner account, where you can review or change them at any time.'),
       '{{{button links.portal "Open your homeowner account"}}}',
       small(NO_CODES_BY_EMAIL),
     ].join('\n'),
@@ -996,7 +998,7 @@ const DEFAULTS = Object.freeze({
       p('It only takes a minute. Your first payment is charged when you finish, then monthly on the same day.'),
       '{{#if links.payNow}}{{{button links.payNow "Set up your payment"}}}{{else}}{{{button links.pay "Set up your payment"}}}{{/if}}',
       '{{#unless flags.setupDone}}',
-      '{{#callout title="Next: set up your contacts and codes"}}Once your payment is set up, add your emergency contacts and choose your passcode and duress word in your homeowner account.{{/callout}}',
+      '{{#callout title="Next: set up your contacts and codes"}}Once your payment is set up, add your emergency contacts and choose your disarm phrase and duress word in your homeowner account.{{/callout}}',
       '{{/unless}}',
       small('Haven\'t created your password yet? Use "Forgot password" on the log-in page and we\'ll email you a new link.'),
     ].join('\n'),
@@ -1260,12 +1262,14 @@ const DEFAULTS = Object.freeze({
     body: [
       GREETING,
       p(
-        'To finish setting up your alarm monitoring{{#if property.address}} at {{property.address}}{{/if}}, please add your emergency contacts and choose your passcode and duress word in your homeowner account. It takes about five minutes.'
+        'To finish setting up your alarm monitoring{{#if property.address}} at {{property.address}}{{/if}}, please add your emergency contacts and choose your codes in your homeowner account. It takes about five minutes.'
       ),
       list([
         'Up to {{limits.maxContacts}} emergency contacts, in the order we should call them',
-        'A passcode (disarm phrase) that you give the monitoring centre when they call',
+        'A disarm phrase that you give the monitoring centre when they call',
         'A duress word, used only if someone forces you to cancel an alarm',
+        // Lot clients, and custom clients whose panel we program (client.pinsRequired).
+        { if: 'client.pinsRequired', text: 'A 4-digit keypad PIN for each person who uses the alarm, and a duress PIN' },
       ]),
       '{{#if flags.hasPassword}}',
       '{{{button links.setup "Set up contacts and codes"}}}',
@@ -1304,7 +1308,7 @@ const DEFAULTS = Object.freeze({
       GREETING,
       p('Thank you. We received your request{{#if request.label}} ({{request.label}}){{/if}} and will get back to you{{#if brand.officeHours}} during our office hours ({{brand.officeHours}}){{else}} soon{{/if}}.'),
       p(`If it is urgent, call us at ${PHONE}. In an emergency, call {{brand.emergencyNumber}}.`),
-      small('Never send your passcode or codes by email or in a portal message.'),
+      small('Never send your disarm phrase or codes by email or in a portal message.'),
     ].join('\n'),
   },
 
@@ -1455,19 +1459,27 @@ const LEGACY_FINGERPRINTS = Object.freeze({
   welcome_packet: Object.freeze([
     '7fc4bc2dc5e7950b36e8905ba24eb26ec5a606f215ecc9b4e131a557d69ff279',
     'c7e6cf8848a11540656d36bd03085f362400ecf33c66c52d7187100f0338c873',
+    // v3 before "disarm phrase" throughout (the operator's "passcode" named once) and the PIN step
+    '47b5eb2b255146a8bebedf0a9ca9a97e000544ded8b59a2f652cfbb23721741c',
   ]),
   email_welcome: Object.freeze(['c9c71c82ea9e9ec68fdc1f87b0d1936782782a47f4b0d21ca9bcac63cae3ec5f']),
   email_pay_link: Object.freeze([
     '2ab8e8a746fcc2571679c111993d79d2bd4bbcdb0fd9aea4d01b8b0da8b11f55',
     'd441832a54235ab48f5274a0ffe2712d912b24c24b5be715c2c9f9d27429a47b',
+    // v3 before "disarm phrase" (was "passcode")
+    '889e0b304e396005eaeee26f9367b7e06f34fdc394aed5511151bc6c34176271',
   ]),
   email_welcome_packet: Object.freeze([
     '30b59c37d5b65924632a65b20baad71c6f879afe87dae40fb7bbcf28900f5fa0',
     'f9da6f36ea20e0c37435a903e2eb6afb30a1d02478fe42fe550aecae60ed5274',
+    // v3 before "disarm phrase" (was "passcode")
+    'd823529133b910029b26d84b73d126263f8dfc35fde015356d7576bf942cb5c9',
   ]),
   email_payment_nudge: Object.freeze([
     'bf5891c1c095dddfcee3caa44e0f294b9d1abc6f114146fba10a024d8362f5e4',
     'bfa1d8693eb0cf2b59833660407d58b20b1070b19a2bb42684b482a6fd192fcf',
+    // v3 before "disarm phrase" (was "passcode")
+    'ea54ee2d323f63141475b786babc7c43848850d33cffb7f5d9fa08815f8e8352',
   ]),
   email_upcoming_payment: Object.freeze([
     'fd46e1f1448f09f9b0cfa1fe951e4e651fac4216f07e6f8aff056e6576aa4e1a',
@@ -1494,6 +1506,10 @@ const LEGACY_FINGERPRINTS = Object.freeze({
     // v3 before the cancel fixes (no company / overdue / never-monitored wording)
     'e1176e049faee5fa489edf01049694c490dbc124d3d0d3b5c222e6a986169d8d',
   ]),
+  // v3 before "disarm phrase" (was "passcode") and, in the setup reminder,
+  // the keypad PIN line for a client whose PINs we hold
+  email_setup_reminder: Object.freeze(['30aee07e8a3bf050f25d918d967150ab66f490635f8e576311eed7d0969596d8']),
+  email_request_received: Object.freeze(['d21e943ec2aba15cdc004e3ff5d87ab569edd408c2b038b7aa1f3f7d1da7d10a']),
   // v3 before the cancel fixes (no statutory refund, no "today" wording)
   email_cancel_requested: Object.freeze(['d8f364a0834a46ac8a3db5f74c29cd4d1bff84aa2145f31119ed8ccaa226f90f']),
   email_admin_alert: Object.freeze(['07fc52a9910567ca5c7509679d50e752d0d4b3a7d1c6904c165659be4d852dda']),

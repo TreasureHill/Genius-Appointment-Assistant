@@ -225,6 +225,9 @@ t('merges each row with its own contract and newest event', async () => {
     assert.strictEqual(seen.aggregate.length, 1);
     const [match, sort, groupStage] = seen.aggregate[0];
     assert.deepStrictEqual(match.$match.contract.$in.map(String), [String(a), String(b)]);
+    // V-05: reads kept for the audit are not the last update.
+    assert.deepStrictEqual(match.$match.$nor, [{ type: { $in: ['codes_viewed', 'contacts_viewed', 'portal_login'] } }, { type: 'document_generated', 'meta.stored': false }]);
+    assert.deepStrictEqual(router.READ_ONLY_EVENT_TYPES, ['codes_viewed', 'contacts_viewed', 'portal_login']);
     assert.deepStrictEqual(sort.$sort, { contract: 1, createdAt: -1 });
     assert.deepStrictEqual(groupStage.$group, { _id: '$contract', type: { $first: '$type' }, createdAt: { $first: '$createdAt' } });
   } finally {

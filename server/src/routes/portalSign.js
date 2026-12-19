@@ -201,6 +201,25 @@ const declineLimits = [ipLimiter(10)];
 // ---------------------------------------------------------------------------
 
 /**
+ * Who chooses the plan for this signer (pure): the first signer (recipient 1)
+ * owns the plan choice in DocuSign and later signers see it read-only. We
+ * only read the choice when the envelope completes, so this says who chooses
+ * and whether they have signed, never which plan. null when the agreement has
+ * one plan or this signer is the one who chooses. First name only.
+ * @param {object} c contract (lean)
+ * @param {number} index purchaser index
+ * @param {number} planCount plans on the agreement
+ * @returns {{firstName: string, signed: boolean}|null}
+ */
+function planChooserFor(c, index, planCount) {
+  const p = c.purchasers[index];
+  if (planCount < 2 || String(p.recipientId) === '1') return null;
+  const chooser = (c.purchasers || []).find((x) => x && String(x.recipientId) === '1');
+  if (!chooser) return null;
+  return { firstName: String(chooser.name || '').trim().split(/\s+/)[0] || '', signed: SIGNED.has(chooser.signStatus) };
+}
+
+/**
  * The review step's data for one signer (pure). Built field by field: other
  * signers appear by first name only.
  * @param {object} c contract (lean)
@@ -231,6 +250,9 @@ function reviewData(c, index, { setting = null, document = null } = {}) {
     // The radio group belongs to the first signer (recipient 1); a one-plan
     // agreement has no choice to make.
     choosesPlan: rows.length > 1 && String(p.recipientId) === '1',
+    // Everyone else: who chooses, and whether they already did (they see the
+    // choice in the agreement when they sign).
+    planChooser: planChooserFor(c, index, rows.length),
     start: (ctx.monitoring && ctx.monitoring.startText) || '',
     cancel: { policy: (ctx.cancel && ctx.cancel.policy) || '', text: (ctx.cancel && ctx.cancel.policyText) || '' },
     company: { name: brand.companyName || '', email: brand.email || '', phone: brand.phone || '' },

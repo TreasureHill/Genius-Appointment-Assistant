@@ -21,6 +21,11 @@ import './ct-widgets.css';
 // problems ({field: 'offer.2.unitCents', message}) passed as `problems` are
 // shown at their row. Money: cents from the server, tax exactly as the
 // server computes it (taxCentsFor), "+ HST" and totals per row.
+//
+// A field's own message shows once something was typed in it (or after the
+// first try, showErrors), never on blur: a message that appears on blur moves
+// the buttons below while the mouse is down on one of them, and the click is
+// lost (Next, Send).
 
 export const MAX_OFFER_ROWS = 6;
 export const OFFER_LIMITS = Object.freeze({ unitMin: 100, unitMax: 100000, labelMax: 60, descMax: 200 });
@@ -303,6 +308,7 @@ export default function OfferBuilder({
   function setPrice(row, text) {
     const cents = parseDollars(text);
     patchRow(row._uid, { _price: text, unitCents: cents });
+    if (String(text).trim()) touch(row._uid, 'unitCents');
   }
 
   return (
@@ -380,8 +386,10 @@ export default function OfferBuilder({
                           data-field="label"
                           value={r.label}
                           maxLength={OFFER_LIMITS.labelMax}
-                          onChange={(e) => patchRow(r._uid, { label: e.target.value })}
-                          onBlur={() => touch(r._uid, 'label')}
+                          onChange={(e) => {
+                            patchRow(r._uid, { label: e.target.value });
+                            if (e.target.value.trim()) touch(r._uid, 'label');
+                          }}
                           disabled={disabled}
                           placeholder="Cottage monitoring"
                           aria-invalid={labelErr ? true : undefined}
@@ -397,8 +405,10 @@ export default function OfferBuilder({
                           id={`${rid}-desc`}
                           value={r.desc}
                           maxLength={OFFER_LIMITS.descMax}
-                          onChange={(e) => patchRow(r._uid, { desc: e.target.value })}
-                          onBlur={() => touch(r._uid, 'desc')}
+                          onChange={(e) => {
+                            patchRow(r._uid, { desc: e.target.value });
+                            if (e.target.value.trim()) touch(r._uid, 'desc');
+                          }}
                           disabled={disabled}
                           placeholder="24/7 monitoring for a second property"
                           aria-invalid={descErr ? true : undefined}
@@ -418,7 +428,6 @@ export default function OfferBuilder({
                         autoComplete="off"
                         value={priceText}
                         onChange={(e) => setPrice(r, e.target.value)}
-                        onBlur={() => touch(r._uid, 'unitCents')}
                         disabled={disabled}
                         placeholder={custom ? '0.00' : plan && Number.isInteger(plan.unitCents) ? centsToText(plan.unitCents) : ''}
                         aria-invalid={priceErr ? true : undefined}

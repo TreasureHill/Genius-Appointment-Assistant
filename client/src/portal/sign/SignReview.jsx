@@ -19,6 +19,19 @@ const codeOf = (err) => (err && err.data && err.data.error) || (err && err.messa
 const DEAD = ['invalid_token', 'link_expired', 'link_replaced', 'agreement_changed', 'not_available'];
 const MESSAGE_MAX = 1000;
 
+// Who chooses the plan: the first signer picks it in DocuSign and later
+// signers see that choice in the agreement, read-only, when they sign. We only
+// read the choice once everyone has signed, so this never names the plan.
+function plansNote(data, count) {
+  if (count < 2) return '';
+  if (data.choosesPlan) return 'You choose one of these plans when you sign.';
+  const chooser = data.planChooser || null;
+  const who = (chooser && String(chooser.firstName || '').trim()) || '';
+  if (chooser && chooser.signed) return `${who || 'The first person to sign'} already chose one of these plans. You will see the choice in the agreement when you sign.`;
+  if (who) return `${who} chooses one of these plans when they sign. You will see the choice in the agreement when it is your turn.`;
+  return 'The first person to sign chooses one of these plans. You will see the choice in the agreement when you sign.';
+}
+
 function PlanList({ plans }) {
   return (
     <ul className="pt-sign-plans">
@@ -378,7 +391,7 @@ export default function SignReview({ link }) {
         </Notice>
       )}
 
-      <Card title={plans.length > 1 ? 'Plans on this agreement' : 'Your plan'} icon="shield" subtitle={plans.length > 1 ? (data.choosesPlan ? 'You choose one of these plans when you sign.' : 'The first person to sign chooses one of these plans.') : ''}>
+      <Card title={plans.length > 1 ? 'Plans on this agreement' : 'Your plan'} icon="shield" subtitle={plansNote(data, plans.length)}>
         {plans.length ? <PlanList plans={plans} /> : <p className="pt-muted">The plan is described in the agreement below.</p>}
       </Card>
 

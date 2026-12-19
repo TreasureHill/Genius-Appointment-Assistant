@@ -804,6 +804,9 @@ export default function SetupPanel({ d, tz, version, requests, onChanged, contac
   const hasAccount = Boolean(c.alarm && c.alarm.accountNumber);
   // Staff rules (the staff route): codes and an account number.
   const sheetReason = !(view.codes && view.codes.set) ? 'add the codes first.' : !hasAccount ? 'assign an account number first.' : '';
+  // The sheet without spoken words prints the keypad PINs only: nothing to
+  // print for a client with no PINs (monitoring only, none stored).
+  const sheetHasPins = view.pinsRequired !== false || Boolean(view.codes && view.codes.pins && view.codes.pins.length);
   const proofReason = !['active', 'past_due'].includes(c.status)
     ? 'only while the agreement is active.'
     : c.isCurrent === false
@@ -872,7 +875,7 @@ export default function SetupPanel({ d, tz, version, requests, onChanged, contac
               >
                 <Icon name="download" size={15} /> {busy === 'sheet' ? 'Opening…' : 'Code sheet'}
               </button>
-              {!sheetReason && (
+              {!sheetReason && sheetHasPins && (
                 <button type="button" className="secondary" onClick={() => openSheet(false)} disabled={Boolean(busy)} title="The PINs only, without the spoken code words">
                   {busy === 'sheet-nv' ? 'Opening…' : 'Code sheet without spoken words'}
                 </button>

@@ -615,6 +615,116 @@ t('one failing statement is logged and counted; the others still run; a quiet bo
   assert.strictEqual(errors.length, 1);
 });
 
+group('migration 5: seedBoot.migrateCustomConnected (V-03)');
+// The query filter of migration 5 (equality, $type, $ne), on plain documents.
+function matchesFilter(doc, filter) {
+  return Object.entries(filter).every(([field, cond]) => {
+    const v = getPath(doc, field);
+    if (cond && typeof cond === 'object' && '$type' in cond) return typeOf(v) === cond.$type;
+    if (cond && typeof cond === 'object' && '$ne' in cond) return v !== cond.$ne;
+    return v === cond;
+  });
+}
+function connectStub({ rows = [], find, update, setting = { schedule: { timezone: 'America/Toronto' } }, settingFail } = {}) {
+  const calls = { find: [], updateOne: [], findOne: 0 };
+  return {
+    calls,
+    AlarmContract: {
+      collection: {
+        find: (filter, opts) => {
+          calls.find.push({ filter, opts });
+          return { toArray: async () => (find ? find() : rows) };
+        },
+        updateOne: async (filter, upd) => {
+          calls.updateOne.push({ filter, update: upd });
+          return update ? update(filter, upd, calls.updateOne.length) : { modifiedCount: 1 };
+        },
+      },
+    },
+    Setting: {
+      collection: {
+        findOne: async () => {
+          calls.findOne += 1;
+          if (settingFail) throw new Error(settingFail);
+          return setting;
+        },
+      },
+    },
+  };
+}
+// 01:30 UTC on October 2 is still October 1 in Toronto (and New York).
+const LATE_EVENING = new Date('2026-10-02T01:30:00Z');
+const OCT_1 = new Date('2026-10-01T12:00:00Z');
+const updatesOf = (s) => s.calls.updateOne.map(({ filter, update }) => {
+  const { _id, ...rest } = filter;
+  return [String(_id), rest, update];
+});
+t('the filter picks custom clients whose monitoring started and whose system is not marked connected; lot clients never', () => {
+  const docs = {
+    customPending: { clientType: 'custom', monitoringStartedAt: LATE_EVENING, alarm: { installationStatus: 'pending' } },
+    customScheduled: { clientType: 'custom', monitoringStartedAt: LATE_EVENING, alarm: { installationStatus: 'scheduled' } },
+    customNoStatus: { clientType: 'custom', monitoringStartedAt: LATE_EVENING, alarm: {} },
+    customConnected: { clientType: 'custom', monitoringStartedAt: LATE_EVENING, alarm: { installationStatus: 'installed' } },
+    customNotLive: { clientType: 'custom', monitoringStartedAt: null, alarm: { installationStatus: 'pending' } },
+    lotLivePending: { clientType: 'lot', monitoringStartedAt: LATE_EVENING, alarm: { installationStatus: 'pending' } },
+  };
+  assert.deepStrictEqual(
+    Object.keys(docs).filter((k) => matchesFilter(docs[k], seedBoot.CUSTOM_LIVE_NOT_CONNECTED)),
+    ['customPending', 'customScheduled', 'customNoStatus']
+  );
+});
+t('marks each one connected; installedOn = the monitoring start day where the business is, a stored day is kept; one log line', async () => {
+  const kept = new Date('2026-09-20T12:00:00Z');
+  const s = connectStub({
+    rows: [
+      { _id: oid('c1'), monitoringStartedAt: LATE_EVENING, alarm: { installedOn: null } },
+      { _id: oid('c2'), monitoringStartedAt: new Date('2026-10-05T15:00:00Z'), alarm: { installedOn: kept } },
+    ],
+  });
+  const { result, logs, errors } = await quiet(() => seedBoot.migrateCustomConnected({ AlarmContract: s.AlarmContract, Setting: s.Setting }));
+  assert.deepStrictEqual(result, { connected: 2, failed: 0 });
+  assert.deepStrictEqual(s.calls.find, [{ filter: { ...seedBoot.CUSTOM_LIVE_NOT_CONNECTED }, opts: { projection: { monitoringStartedAt: 1, 'alarm.installedOn': 1 } } }]);
+  // Each write repeats the filter: a system marked connected meanwhile is left as it is.
+  assert.deepStrictEqual(updatesOf(s), [
+    [String(oid('c1')), { ...seedBoot.CUSTOM_LIVE_NOT_CONNECTED }, { $set: { 'alarm.installationStatus': 'installed', 'alarm.installedOn': OCT_1 } }],
+    [String(oid('c2')), { ...seedBoot.CUSTOM_LIVE_NOT_CONNECTED }, { $set: { 'alarm.installationStatus': 'installed' } }],
+  ]);
+  assert.strictEqual(s.calls.findOne, 1);
+  assert.strictEqual(logs.length, 1);
+  assert.ok(logs[0].startsWith('[migration] custom clients: 2 system(s) marked connected'), logs[0]);
+  assert.deepStrictEqual(errors, []);
+});
+t('nothing to mark (a second boot): no time zone read, no write, nothing logged', async () => {
+  const s = connectStub({ rows: [] });
+  const { result, logs, errors } = await quiet(() => seedBoot.migrateCustomConnected({ AlarmContract: s.AlarmContract, Setting: s.Setting }));
+  assert.deepStrictEqual(result, { connected: 0, failed: 0 });
+  assert.strictEqual(s.calls.findOne, 0);
+  assert.strictEqual(s.calls.updateOne.length, 0);
+  assert.deepStrictEqual([logs, errors], [[], []]);
+});
+t('failures are logged and counted, never thrown: a failing write (the others still run), a failing list, an unreadable time zone (the default zone)', async () => {
+  const rows = [1, 2, 3].map((n) => ({ _id: oid(`d${n}`), monitoringStartedAt: LATE_EVENING, alarm: {} }));
+  // Write 2 fails; write 3 finds the system already connected (0 modified).
+  const s = connectStub({ rows, update: (f, u, n) => (n === 2 ? Promise.reject(new Error('timeout')) : { modifiedCount: n === 3 ? 0 : 1 }) });
+  const r1 = await quiet(() => seedBoot.migrateCustomConnected({ AlarmContract: s.AlarmContract, Setting: s.Setting }));
+  assert.deepStrictEqual(r1.result, { connected: 1, failed: 1 });
+  assert.strictEqual(s.calls.updateOne.length, 3);
+  assert.strictEqual(r1.errors.length, 1);
+  assert.strictEqual(r1.logs.length, 1);
+
+  const listing = connectStub({ find: () => { throw new Error('not primary'); } });
+  const r2 = await quiet(() => seedBoot.migrateCustomConnected({ AlarmContract: listing.AlarmContract, Setting: listing.Setting }));
+  assert.deepStrictEqual(r2.result, { connected: 0, failed: 1 });
+  assert.strictEqual(listing.calls.updateOne.length, 0);
+  assert.deepStrictEqual([r2.logs.length, r2.errors.length], [0, 1]);
+
+  const noZone = connectStub({ rows: [rows[0]], settingFail: 'timeout' });
+  const r3 = await quiet(() => seedBoot.migrateCustomConnected({ AlarmContract: noZone.AlarmContract, Setting: noZone.Setting }));
+  assert.deepStrictEqual(r3.result, { connected: 1, failed: 0 });
+  assert.deepStrictEqual(noZone.calls.updateOne[0].update.$set['alarm.installedOn'], OCT_1, 'October 1 in the default zone too');
+  assert.strictEqual(r3.errors.length, 1);
+});
+
 group('migration 4 (optional): seedBoot.upgradeTemplateDefaults');
 t('calls templates.upgradeDefaults only when this build has it; failures are logged, never thrown', async () => {
   assert.deepStrictEqual(await seedBoot.upgradeTemplateDefaults({ templates: {} }), { skipped: true, reason: 'not_available' });
@@ -625,7 +735,7 @@ t('calls templates.upgradeDefaults only when this build has it; failures are log
 });
 
 group('boot wiring');
-t('index.js main(): client keys → feature start → legacy labels after migrateAlarmDefaults; template upgrade after the seed', () => {
+t('index.js main(): client keys → feature start → legacy labels → custom clients connected, after migrateAlarmDefaults; template upgrade after the seed', () => {
   const src = fs.readFileSync(path.join(SRC, 'index.js'), 'utf8');
   const main = src.slice(src.indexOf('async function main()'));
   const at = (s) => {
@@ -639,6 +749,7 @@ t('index.js main(): client keys → feature start → legacy labels after migrat
     'await migrateContractClients()',
     'await ensureSetupFeatureStart()',
     'await migrateLegacySetup({ startedAt: setupStart.startedAt })',
+    'await migrateCustomConnected()',
     'await seedDocumentTemplates()',
     'await upgradeTemplateDefaults()',
     'await pricing.loadConfiguredPricing()',

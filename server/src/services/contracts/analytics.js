@@ -388,7 +388,12 @@ function packageMix(contracts = []) {
   return [...by.values()].sort((a, b) => b.mrrCents - a.mrrCents || a.label.localeCompare(b.label));
 }
 
-/** Per-project active count, MRR and all-time collected (pure). */
+/**
+ * Per project (pure): billing accounts (`accounts`: active, past due and
+ * unpaid, the statuses the MRR and the "Billing accounts" tile count; V-07),
+ * `active` (status active only, kept for older pages), every current
+ * agreement (`total`), MRR and all-time collected.
+ */
 function byProject({ contracts = [], payments = [], projectNames = new Map() } = {}) {
   const rows = new Map();
   const projectOf = new Map();
@@ -402,6 +407,7 @@ function byProject({ contracts = [], payments = [], projectNames = new Map() } =
       name: custom
         ? metrics.CUSTOM_PROJECT_NAME
         : projectNames.get(pid) || (c.project && c.project.name) || (c.property && c.property.projectName) || '',
+      accounts: 0,
       active: 0,
       total: 0,
       mrrCents: 0,
@@ -417,7 +423,10 @@ function byProject({ contracts = [], payments = [], projectNames = new Map() } =
     if (c.isCurrent === false) continue;
     row.total += 1;
     if (c.status === 'active') row.active += 1;
-    if (BILLING_LIVE.includes(c.status)) row.mrrCents += num(c.pricing && c.pricing.unitCents);
+    if (BILLING_LIVE.includes(c.status)) {
+      row.accounts += 1;
+      row.mrrCents += num(c.pricing && c.pricing.unitCents);
+    }
   }
   for (const p of payments) {
     if (!isLive(p) || p.status !== 'paid') continue;
@@ -522,16 +531,13 @@ const EMPTY_DOCS = Object.freeze({ signed: null, certificate: null, codeSheet: n
 /**
  * Whether we hold this client's keypad PINs (pure; R4-09): always for a lot
  * client, for a custom client only when Settings say we program their panel
- * (alarm.programCustomPanels). The same rule as templates.pinsRequiredFor and
- * routes/contractSetup pinsRequiredFor (contractAnalytics.test.js keeps the
- * three in step).
+ * (alarm.programCustomPanels). The one rule is clientLabel.pinsRequiredFor,
+ * shared with the templates, the setup routes and the code generator
+ * (contractAnalytics.test.js keeps them in step).
  * @param {object} c lean contract (clientType, lot)
  * @param {object|null} setting
  */
-function pinsRequiredFor(c, setting) {
-  const alarmS = (setting && setting.alarm) || {};
-  return !clientLabel.isCustomClient(c) || alarmS.programCustomPanels === true;
-}
+const pinsRequiredFor = clientLabel.pinsRequiredFor;
 
 /**
  * One Clients row (pure): the dashboard row + the alarm account, documents,
@@ -589,22 +595,54 @@ function toClientRow(c, { now = new Date(), documents = EMPTY_DOCS, setting = nu
   };
 }
 
+// Signed agreements still running (not cancelled): the only ones that can
+// be waiting for an install or a connection (V-04).
+const INSTALL_WAIT_STATUSES = Object.freeze(['awaiting_payment', 'active', 'past_due', 'unpaid']);
+
 /**
  * Summary tiles for the Clients page over every row in the filter (pure).
  * `inProgress` (draft / sent, for the "In progress" chip) is counted
  * separately by clientsRows, because the default filter excludes them.
+ * awaitingInstall = running agreements (INSTALL_WAIT_STATUSES) not installed
+ * or connected yet; of those, pendingInstall have nothing scheduled (the
+ * "Awaiting install or connection" tile) and scheduledInstall have an install
+ * or test scheduled (its hint). A cancelled client never waits for one.
+ * installedRunning = running agreements installed or connected (the
+ * "Installed" / "Connected" tile), so installedRunning + awaitingInstall =
+ * the running agreements (the Accounts tile). `installed` and `scheduled`
+ * count every status (kept for older pages).
  */
 function clientsSummary(rows = [], { inProgress = 0 } = {}) {
-  const s = { total: 0, withAccount: 0, installed: 0, scheduled: 0, awaitingInstall: 0, awaitingPayment: 0, active: 0, pastDue: 0, documentsMissing: 0, inProgress };
+  const s = {
+    total: 0,
+    withAccount: 0,
+    installed: 0,
+    installedRunning: 0,
+    scheduled: 0,
+    awaitingInstall: 0,
+    pendingInstall: 0,
+    scheduledInstall: 0,
+    awaitingPayment: 0,
+    active: 0,
+    pastDue: 0,
+    documentsMissing: 0,
+    inProgress,
+  };
   for (const c of rows) {
     const a = c.alarm || {};
     s.total += 1;
     if (a.accountNumber) s.withAccount += 1;
     const inst = a.installationStatus || 'pending';
-    if (inst === 'installed') s.installed += 1;
-    else {
+    if (inst === 'installed') {
+      s.installed += 1;
+      if (INSTALL_WAIT_STATUSES.includes(c.status)) s.installedRunning += 1;
+    } else {
       if (inst === 'scheduled') s.scheduled += 1;
-      if (['active', 'past_due', 'unpaid', 'awaiting_payment'].includes(c.status)) s.awaitingInstall += 1;
+      if (INSTALL_WAIT_STATUSES.includes(c.status)) {
+        s.awaitingInstall += 1;
+        if (inst === 'scheduled') s.scheduledInstall += 1;
+        else s.pendingInstall += 1;
+      }
     }
     if (c.status === 'awaiting_payment') s.awaitingPayment += 1;
     if (c.status === 'active') s.active += 1;
@@ -941,6 +979,7 @@ module.exports = {
   toClientRow,
   pinsRequiredFor,
   clientsSummary,
+  INSTALL_WAIT_STATUSES,
   clientsFilter,
   clientsSortSpec,
   paymentsToCsv,

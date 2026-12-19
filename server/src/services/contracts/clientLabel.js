@@ -43,6 +43,22 @@ function clientTypeOf(c) {
 }
 
 /**
+ * Whether keypad PINs (one per holder, plus a duress PIN) are part of this
+ * client's codes: always for a lot client; for a custom (monitoring-only)
+ * client only when we program their panel (Setting alarm.programCustomPanels
+ * is exactly true). The one rule for the code generator, the setup page, the
+ * Clients rows, the code sheet and the previews (docs/clients-portal-design.md
+ * §1.4).
+ * @param {object} c contract (clientType, lot)
+ * @param {object|null} setting the Setting singleton (or { alarm })
+ * @returns {boolean}
+ */
+function pinsRequiredFor(c, setting) {
+  const alarmS = (setting && setting.alarm) || {};
+  return !isCustomClient(c) || alarmS.programCustomPanels === true;
+}
+
+/**
  * Mongo filter for one kind of client. Lot clients are matched as "not
  * custom" so contracts stored before clientType existed are included.
  * @param {'lot'|'custom'} type
@@ -169,6 +185,7 @@ module.exports = {
   CLIENT_KEY_RE,
   isCustomClient,
   clientTypeOf,
+  pinsRequiredFor,
   clientTypeFilter,
   lotClientKey,
   customClientKey,

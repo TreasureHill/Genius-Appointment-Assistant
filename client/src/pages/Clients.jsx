@@ -228,16 +228,23 @@ const num = (v) => Number(v) || 0;
 // `summary` (analytics.clientsSummary) so both paths render the same tiles.
 // Used only when the server sends no summary (an older build).
 function computeTiles(items) {
-  const s = { total: 0, withAccount: 0, installed: 0, scheduled: 0, awaitingInstall: 0, awaitingPayment: 0, active: 0, pastDue: 0, documentsMissing: 0 };
+  const s = { total: 0, withAccount: 0, installed: 0, installedRunning: 0, scheduled: 0, awaitingInstall: 0, pendingInstall: 0, scheduledInstall: 0, awaitingPayment: 0, active: 0, pastDue: 0, documentsMissing: 0 };
   for (const r of items || []) {
     const a = r.alarm || {};
     s.total += 1;
     if (a.accountNumber) s.withAccount += 1;
     const st = a.installationStatus || 'pending';
-    if (st === 'installed') s.installed += 1;
-    else {
+    if (st === 'installed') {
+      s.installed += 1;
+      if (LIVE_STATUSES.includes(r.status)) s.installedRunning += 1;
+    } else {
       if (st === 'scheduled') s.scheduled += 1;
-      if (LIVE_STATUSES.includes(r.status)) s.awaitingInstall += 1;
+      // A cancelled client never waits for an install or a connection.
+      if (LIVE_STATUSES.includes(r.status)) {
+        s.awaitingInstall += 1;
+        if (st === 'scheduled') s.scheduledInstall += 1;
+        else s.pendingInstall += 1;
+      }
     }
     if (r.status === 'awaiting_payment') s.awaitingPayment += 1;
     if (r.status === 'active') s.active += 1;
@@ -1273,8 +1280,18 @@ function ClientsList() {
   const pageTiles = useMemo(() => computeTiles(pageItems), [pageItems]);
   const tiles = tileSummary || pageTiles;
   const scopeHint = tileSummary ? '' : 'on this page';
-  // Not installed and nothing scheduled: exactly what installation=pending lists.
-  const notInstalled = Math.max(0, num(tiles.total) - num(tiles.installed) - num(tiles.scheduled));
+  // Running agreements (not cancelled) not installed or connected, with
+  // nothing scheduled: exactly what the tile's list shows (installation=pending
+  // over LIVE_STATUSES). A server without pendingInstall: the old arithmetic.
+  const notInstalled =
+    tiles.pendingInstall != null ? num(tiles.pendingInstall) : Math.max(0, num(tiles.total) - num(tiles.installed) - num(tiles.scheduled));
+  const scheduledWaiting = tiles.scheduledInstall != null ? num(tiles.scheduledInstall) : num(tiles.scheduled);
+  const waitingTile = { status: LIVE_STATUSES.join(','), installation: 'pending' };
+  // Running agreements installed or connected, so the installation tiles add
+  // up to Accounts (a cancelled client's system no longer counts). A server
+  // without installedRunning: every installed client, as before.
+  const installedCount = tiles.installedRunning != null ? num(tiles.installedRunning) : num(tiles.installed);
+  const doneTile = { status: LIVE_STATUSES.join(','), installation: 'installed' };
   // Installed (builder lots) / connected (custom clients), for the types on screen.
   const words = installWords(f.clientType);
   const counts = (summary && summary.counts) || {};
@@ -1390,21 +1407,21 @@ function ClientsList() {
         />
         <Tile
           label={words.done}
-          value={num(tiles.installed)}
+          value={installedCount}
           hint={scopeHint || undefined}
-          accent={tiles.installed ? 'ok' : ''}
-          active={f.installation === 'installed'}
-          onClick={() => applyTile({ installation: 'installed' })}
-          title={words.doneTitle}
+          accent={installedCount ? 'ok' : ''}
+          active={f.installation === 'installed' && f.status === doneTile.status}
+          onClick={() => applyTile(doneTile)}
+          title={`${words.doneTitle} Cancelled clients are not counted.`}
         />
         <Tile
           label={words.waiting}
           value={notInstalled}
-          hint={tiles.scheduled ? words.scheduled(num(tiles.scheduled)) : scopeHint || 'none scheduled'}
+          hint={scheduledWaiting ? words.scheduled(scheduledWaiting) : scopeHint || 'none scheduled'}
           accent={notInstalled ? 'warn' : ''}
-          active={f.installation === 'pending'}
-          onClick={() => applyTile({ installation: 'pending' })}
-          title={words.waitingTitle}
+          active={f.installation === 'pending' && f.status === waitingTile.status}
+          onClick={() => applyTile(waitingTile)}
+          title={`${words.waitingTitle} Cancelled clients are not counted.`}
         />
         <Tile
           label="Awaiting payment"

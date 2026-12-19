@@ -256,6 +256,10 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
     }
   }
 
+  // A sample account number in the owner's format (prefix and digits from
+  // Settings), like the template previews: number 42 of the sequence.
+  const accountDigits = Number.isInteger(Number(alarm.accountDigits)) && Number(alarm.accountDigits) >= 1 ? Math.min(Number(alarm.accountDigits), 12) : 5;
+  const sampleAccount = `${String(alarm.accountPrefix || 'AK').trim().toUpperCase() || 'AK'}${String(42).padStart(accountDigits, '0')}`;
   const logoBase = alarm.logoUrl || '/api/brand/logo';
   const logoSrc = `${logoBase}${logoBase.includes('?') ? '&' : '?'}v=${logoV}`;
   const logoInk = useLogoInk(logoSrc);
@@ -437,7 +441,7 @@ export default function BrandingForm({ alarm = {}, onSaved, onDirty }) {
               {bandLogo}
               <div className="cts-doc-note">
                 <div className="cts-doc-title">Code sheet</div>
-                <div className="cts-doc-sub">Account AK84501</div>
+                <div className="cts-doc-sub">Account {sampleAccount}</div>
               </div>
             </div>
             <div style={{ padding: '10px 18px', fontFamily: 'Helvetica, Arial, sans-serif', fontSize: 12, color: '#374151' }}>

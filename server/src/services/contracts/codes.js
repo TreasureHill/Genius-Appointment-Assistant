@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const env = require('../../config/env');
 const { contractError } = require('./errors');
 const { pickPhrase } = require('./wordlist');
+const clientLabel = require('./clientLabel');
 
 // Panel codes for an alarm monitoring contract: the passcode phrase and duress
 // phrase the homeowner gives the monitoring centre, one 4-digit PIN per panel
@@ -134,18 +135,34 @@ function randomPin(rng) {
   return String(rng(10000)).padStart(4, '0');
 }
 
+// A passcode phrase and a different duress phrase.
+function drawPhrases(rng) {
+  const passcode = pickPhrase(rng);
+  let duressPhrase = pickPhrase(rng);
+  let guard = 0;
+  while (duressPhrase === passcode && guard < 100) {
+    duressPhrase = pickPhrase(rng);
+    guard += 1;
+  }
+  return { passcode, duressPhrase };
+}
+
 /**
- * Pure given rng: a passcode phrase, a distinct duress phrase, one strong PIN
- * per user and a duress PIN, all PINs distinct.
+ * Pure given rng: a passcode phrase (the disarm phrase), a distinct duress
+ * phrase, one strong PIN per user and a duress PIN, all PINs distinct.
  * `exclude` (any iterable of 4-digit strings, e.g. setupRules.excludeSetFor(c))
  * lists PINs a stranger could guess from the household — the last 4 digits
  * of a purchaser's or contact's phone, the street number — and a draw that
  * hits one is redrawn (docs/clients-portal-design.md §4.2).
- * @param {{purchasers?: object[], users?: object[], rng?: (max: number) => number, exclude?: Iterable<string>}} [a]
+ * pinsRequired false (a custom monitoring-only client whose panel we do not
+ * program, clientLabel.pinsRequiredFor): the two phrases only, pins [] and
+ * duressPin ''.
+ * @param {{purchasers?: object[], users?: object[], rng?: (max: number) => number, exclude?: Iterable<string>, pinsRequired?: boolean}} [a]
  * @returns {{passcode: string, duressPhrase: string, duressPin: string,
  *   pins: Array<{name: string, type: 'main'|'user', pin: string, purchaserIndex: number|null}>}}
  */
-function generateCodes({ purchasers = [], users = [], rng = crypto.randomInt, exclude = [] } = {}) {
+function generateCodes({ purchasers = [], users = [], rng = crypto.randomInt, exclude = [], pinsRequired = true } = {}) {
+  if (pinsRequired === false) return { ...drawPhrases(rng), duressPin: '', pins: [] };
   const holders = usersFor({ purchasers, users });
   const banned = new Set(
     (exclude && typeof exclude[Symbol.iterator] === 'function' ? [...exclude] : []).map(String).filter((p) => /^\d{4}$/.test(p))
@@ -162,13 +179,7 @@ function generateCodes({ purchasers = [], users = [], rng = crypto.randomInt, ex
   };
   const pins = holders.map((u) => ({ ...u, pin: nextPin() }));
   const duressPin = nextPin();
-  const passcode = pickPhrase(rng);
-  let duressPhrase = pickPhrase(rng);
-  let guard = 0;
-  while (duressPhrase === passcode && guard < 100) {
-    duressPhrase = pickPhrase(rng);
-    guard += 1;
-  }
+  const { passcode, duressPhrase } = drawPhrases(rng);
   return { passcode, duressPhrase, duressPin, pins };
 }
 
@@ -225,6 +236,9 @@ const deps = {
   AlarmContract: () => require('../../models/AlarmContract'),
   AlarmSecret: () => require('../../models/AlarmSecret'),
   ContractDocument: () => require('../../models/ContractDocument'),
+  // The Setting singleton (lean is enough): alarm.programCustomPanels decides
+  // whether a custom client's codes include keypad PINs.
+  getSetting: () => require('../../models/Setting').getSingleton(),
   logContractEvent: (ev) => require('./eventLogger').logContractEvent(ev),
   now: () => new Date(),
 };
@@ -258,15 +272,17 @@ const CODES_SOURCES = Object.freeze(['generated', 'homeowner', 'staff']);
  * through replaceCodes). A regenerate also invalidates the stored code sheet
  * (alarm.documents.codeSheet* cleared in the same CAS, the ContractDocument
  * row deleted after the box is written). Logs codes_generated (first version)
- * or codes_regenerated — never the values.
+ * or codes_regenerated — never the values. pinsRequired false (a client with
+ * no keypad PINs, clientLabel.pinsRequiredFor) accepts and stores the two
+ * phrases only.
  * @param {string|object} contract id or lean contract
  * @param {object} codes
- * @param {{actor?: string, actorName?: string, regenerate?: boolean, source?: 'generated'|'homeowner'|'staff'}} [opts]
+ * @param {{actor?: string, actorName?: string, regenerate?: boolean, source?: 'generated'|'homeowner'|'staff', pinsRequired?: boolean}} [opts]
  * @returns {Promise<{version: number}>}
  * @throws not_found | validation_failed | invalid_state (lost the version race)
  */
-async function saveCodes(contract, codes, { actor = 'system', actorName = '', regenerate = false, source = 'generated' } = {}) {
-  assertCodesShape(codes);
+async function saveCodes(contract, codes, { actor = 'system', actorName = '', regenerate = false, source = 'generated', pinsRequired = true } = {}) {
+  assertCodesShape(codes, { pinsRequired });
   const AlarmContract = deps.AlarmContract();
   const AlarmSecret = deps.AlarmSecret();
   const c = await AlarmContract.findById(idOf(contract)).select(CONTRACT_CODE_FIELDS).lean();
@@ -336,16 +352,16 @@ async function saveCodes(contract, codes, { actor = 'system', actorName = '', re
     }
   }
 
-  const meta = { version, users: codes.pins.length };
+  const n = Array.isArray(codes.pins) ? codes.pins.length : 0;
+  const meta = { version, users: n };
   if (invalidatesSheet) meta.codeSheetInvalidated = Boolean(docs.codeSheet) || sheetDeleted;
+  const what = n ? `${n} user PIN${n === 1 ? '' : 's'} + duress` : 'disarm phrase and duress word only, no keypad PINs';
   await deps.logContractEvent({
     contract: c,
     type: version > 1 ? 'codes_regenerated' : 'codes_generated',
     actor,
     actorName,
-    message: `Panel codes ${version > 1 ? 'regenerated' : 'generated'} (${codes.pins.length} user PIN${codes.pins.length === 1 ? '' : 's'} + duress)${
-      meta.codeSheetInvalidated ? '; the stored code sheet was withdrawn' : ''
-    }`,
+    message: `Panel codes ${version > 1 ? 'regenerated' : 'generated'} (${what})${meta.codeSheetInvalidated ? '; the stored code sheet was withdrawn' : ''}`,
     meta,
   });
   return { version };
@@ -550,34 +566,44 @@ async function revealCodes(contract, { actor = 'system', actorName = '', audit =
  * a first generation with no PIN holders recorded, the derived list is kept
  * as alarm.users (compare-and-set on an empty list). The values are returned
  * ONCE here; afterwards only the audited reveal shows them.
+ * A client with no keypad PINs (clientLabel.pinsRequiredFor over the Setting:
+ * a custom client whose panel we do not program) gets the disarm phrase and
+ * the duress word only: no PINs, no duress PIN, and no PIN holders are
+ * written. PIN holders already on file are left as they are.
  * @param {string|object} contract id or lean contract
- * @param {{regenerate?: boolean, actor?: string, actorName?: string, rng?: Function}} [opts]
- * @returns {Promise<{codes: object, version: number}>}
+ * @param {{regenerate?: boolean, actor?: string, actorName?: string, rng?: Function, setting?: object}} [opts]
+ *   setting = the Setting singleton when the caller already has it (else read here)
+ * @returns {Promise<{codes: object, version: number, pinsRequired: boolean}>}
  * @throws not_found | invalid_state
  */
-async function generateAndSave(contract, { regenerate = false, actor = 'system', actorName = '', rng } = {}) {
+async function generateAndSave(contract, { regenerate = false, actor = 'system', actorName = '', rng, setting } = {}) {
   const AlarmContract = deps.AlarmContract();
   const c = await AlarmContract.findById(idOf(contract))
-    .select('number lot project property purchasers alarm.users alarm.codesVersion alarm.callList')
+    .select('number clientType lot project property purchasers alarm.users alarm.codesVersion alarm.callList')
     .lean();
   if (!c) throw contractError('not_found', 'Contract not found');
   const version = (c.alarm && c.alarm.codesVersion) || 0;
   if (version > 0 && !regenerate) {
     throw contractError('invalid_state', 'This contract already has panel codes. Confirm regenerate to replace them (the printed code sheet becomes invalid).');
   }
+  // Only a custom client's answer depends on the Setting (lot clients always
+  // have PINs), so a lot client never reads it.
+  const custom = clientLabel.isCustomClient(c);
+  const s = custom && setting === undefined ? await deps.getSetting() : setting;
+  const pinsRequired = clientLabel.pinsRequiredFor(c, custom ? s : null);
   const users = c.alarm && Array.isArray(c.alarm.users) && c.alarm.users.length ? c.alarm.users : [];
   // No PIN a stranger could guess from the household (phone endings, the
   // street number): §4.2. Lazy: setupRules reaches back here for isWeakPin.
-  const exclude = require('./setupRules').excludeSetFor(c);
-  const generated = generateCodes({ purchasers: c.purchasers || [], users, exclude, ...(rng ? { rng } : {}) });
-  const saved = await saveCodes(c, generated, { actor, actorName, regenerate: Boolean(regenerate) });
-  if (!users.length) {
+  const exclude = pinsRequired ? require('./setupRules').excludeSetFor(c) : [];
+  const generated = generateCodes({ purchasers: c.purchasers || [], users, exclude, pinsRequired, ...(rng ? { rng } : {}) });
+  const saved = await saveCodes(c, generated, { actor, actorName, regenerate: Boolean(regenerate), pinsRequired });
+  if (pinsRequired && !users.length) {
     await AlarmContract.updateOne(
       { _id: c._id, 'alarm.users.0': { $exists: false } },
       { $set: { 'alarm.users': generated.pins.map((p) => ({ name: p.name, type: p.type, purchaserIndex: p.purchaserIndex })) } }
     );
   }
-  return { codes: generated, version: saved.version };
+  return { codes: generated, version: saved.version, pinsRequired };
 }
 
 /**

@@ -39,6 +39,15 @@ async function withDeps(mod, overrides, fn) {
   }
 }
 
+// Text runs of an uncompressed pdfkit file (as contractTemplates.test.js).
+function pdfText(buf) {
+  const out = [];
+  for (const line of buf.toString('latin1').split('\n')) {
+    if (/\] TJ$/.test(line)) out.push([...line.matchAll(/<([0-9a-f]*)>/g)].map((m) => Buffer.from(m[1], 'hex').toString('latin1')).join(''));
+  }
+  return out.join(' ').replace(/\s+/g, ' ');
+}
+
 const PURCHASERS = [
   { role: 'buyer', name: 'Jordan Rivera', email: 'jordan@example.com', phone: '555-0100', signs: true },
   { role: 'coBuyer', name: 'Sam Rivera', email: 'sam@example.com', phone: '555-0101', signs: true },
@@ -167,6 +176,19 @@ t('many users still get distinct PINs (1000 seeds)', () => {
     assert.strictEqual(new Set(pins).size, 7, `seed ${seed}`);
     assert.ok(pins.every((p) => !codes.isWeakPin(p)), `seed ${seed}`);
   }
+});
+t('pinsRequired false (a custom client whose panel we do not program): the disarm phrase and duress word only, no PIN holders drawn', () => {
+  const g = codes.generateCodes({ purchasers: PURCHASERS, rng: seededRng(7), pinsRequired: false });
+  assert.deepStrictEqual(Object.keys(g).sort(), ['duressPhrase', 'duressPin', 'passcode', 'pins']);
+  assert.deepStrictEqual(g.pins, []);
+  assert.strictEqual(g.duressPin, '');
+  assert.notStrictEqual(g.passcode, g.duressPhrase);
+  for (const ph of [g.passcode, g.duressPhrase]) assert.ok(/^[A-Z][a-z]+ [A-Z][a-z]+$/.test(ph), ph);
+  assert.deepStrictEqual(g, codes.generateCodes({ users: [{ name: 'Nanny' }], rng: seededRng(7), pinsRequired: false }), 'the holders do not matter');
+  assert.doesNotThrow(() => codes.assertCodesShape(g, { pinsRequired: false }));
+  assert.throws(() => codes.assertCodesShape(g), (e) => e.code === 'validation_failed', 'a lot client still needs PINs');
+  // Only an explicit false drops the PINs.
+  assert.strictEqual(codes.generateCodes({ purchasers: PURCHASERS, rng: seededRng(7), pinsRequired: undefined }).pins.length, 2);
 });
 t('assertCodesShape rejects weak or duplicate PINs and bad shapes', () => {
   const good = codes.generateCodes({ purchasers: PURCHASERS, rng: seededRng(11) });
@@ -552,6 +574,8 @@ t('existing codes need regenerate:true (nothing written otherwise); regenerate d
   const store = {};
   const contract = {
     _id: 'c1',
+    clientType: 'lot',
+    lot: 'l1',
     purchasers: PURCHASERS,
     alarm: { codesVersion: 1, users: [{ name: 'Nanny', type: 'user', purchaserIndex: null }, { name: 'Jordan Rivera', type: 'main', purchaserIndex: 0 }], documents: {} },
   };
@@ -577,6 +601,156 @@ t('existing codes need regenerate:true (nothing written otherwise); regenerate d
   await withDeps(codes, { AlarmContract: () => ({ findById: () => q(null) }) }, async () => {
     await assert.rejects(codes.generateAndSave('nope', {}), (e) => e.code === 'not_found');
   });
+});
+// A custom (monitoring-only) client, like contract #8 of the harness.
+const customContract = (alarm = {}) => ({
+  _id: 'c8',
+  number: 'GA-2026-00008',
+  clientType: 'custom',
+  lot: null,
+  project: null,
+  purchasers: [{ role: 'buyer', name: 'Jane Example', email: 'jane@example.com', phone: '416-555-0100', signs: true }],
+  property: { address: '14 King Street West', city: 'Toronto' },
+  alarm: { codesVersion: 0, users: [], callList: [], documents: {}, ...alarm },
+});
+const phrasesOnly = (r) => {
+  assert.deepStrictEqual(r.codes.pins, [], 'no keypad PINs');
+  assert.strictEqual(r.codes.duressPin, '', 'no duress PIN');
+  assert.ok(r.codes.passcode && r.codes.duressPhrase && r.codes.passcode !== r.codes.duressPhrase);
+};
+t('V-01: a custom client whose panel we do not program gets the disarm phrase and duress word only; no PINs or PIN holders are saved', async () => {
+  const rec = makeRec();
+  const store = {};
+  const contract = customContract();
+  let settingReads = 0;
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel(store, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      getSetting: async () => {
+        settingReads += 1;
+        return { alarm: { programCustomPanels: false } };
+      },
+      logContractEvent: async (ev) => rec.events.push(ev),
+      now: () => new Date('2026-12-14T12:00:00Z'),
+    },
+    async () => {
+      const r = await codes.generateAndSave('c8', { actor: 'user', actorName: 'Sam Example', rng: seededRng(7) });
+      assert.strictEqual(settingReads, 1, 'a custom client reads the Setting');
+      assert.strictEqual(r.pinsRequired, false);
+      assert.strictEqual(r.version, 1);
+      phrasesOnly(r);
+      assert.deepStrictEqual(r.codes, codes.generateCodes({ rng: seededRng(7), pinsRequired: false }));
+      // The box holds the two phrases and nothing else.
+      const box = JSON.parse(codes.secretBox.decrypt(store.doc.box));
+      assert.deepStrictEqual(box, { passcode: r.codes.passcode, duressPhrase: r.codes.duressPhrase, duressPin: '', pins: [] });
+      assert.ok(!rec.updates.some((u) => u.update.$set && 'alarm.users' in u.update.$set), 'no PIN holders written');
+      assert.deepStrictEqual(contract.alarm.users, []);
+      const ev = rec.events.at(-1);
+      assert.strictEqual(ev.type, 'codes_generated');
+      assert.deepStrictEqual(ev.meta, { version: 1, users: 0 });
+      assert.match(ev.message, /no keypad PINs/);
+      const logged = JSON.stringify([rec.events, rec.updates]);
+      for (const v of [r.codes.passcode, r.codes.duressPhrase]) assert.ok(!logged.includes(v), `"${v}" leaked`);
+      // The code sheet made from these codes has no keypad section.
+      const templates = require('../contracts/templates');
+      const setting = { ...templates.sampleSetting(), alarm: { ...templates.sampleSetting().alarm, programCustomPanels: false } };
+      assert.strictEqual(templates.buildContext({ contract, setting, codes: box }).codes.pinsRequired, '');
+      const tpl = require('../contracts/templateDefaults').defaultTemplate('code_sheet');
+      const text = pdfText(await templates.renderDocumentTemplate(tpl, { contract, setting, codes: box, logo: null, meta: { compress: false } }));
+      assert.ok(text.includes(r.codes.passcode) && text.includes(r.codes.duressPhrase), 'the two phrases are printed');
+      for (const no of ['Keypad codes', 'Duress PIN', 'duress PIN']) assert.ok(!text.includes(no), `the custom code sheet prints "${no}"`);
+    }
+  );
+});
+t('V-01: regenerating a custom client without PINs keeps PIN holders already on file and stores the phrases only; with programCustomPanels on it draws PINs', async () => {
+  const rec = makeRec();
+  const store = {};
+  const holders = [{ name: 'Jane Example', type: 'main', purchaserIndex: 0 }];
+  const contract = customContract({ codesVersion: 1, users: holders.map((h) => ({ ...h })) });
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel(store, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      getSetting: async () => ({ alarm: {} }),
+      logContractEvent: async (ev) => rec.events.push(ev),
+    },
+    async () => {
+      const r = await codes.generateAndSave('c8', { actor: 'user', regenerate: true, rng: seededRng(3) });
+      assert.strictEqual(r.version, 2);
+      phrasesOnly(r);
+      assert.deepStrictEqual(contract.alarm.users, holders, 'stored PIN holders are not deleted');
+      assert.strictEqual(rec.events.at(-1).type, 'codes_regenerated');
+      assert.match(rec.events.at(-1).message, /^Panel codes regenerated \(disarm phrase and duress word only, no keypad PINs\)/);
+    }
+  );
+  // We program this client's panel: PINs like a lot client, holders from the purchasers.
+  const rec2 = makeRec();
+  const programmed = customContract();
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(programmed, rec2),
+      AlarmSecret: () => fakeSecretModel({}, rec2),
+      ContractDocument: () => fakeDocumentModel(rec2),
+      logContractEvent: async (ev) => rec2.events.push(ev),
+    },
+    async () => {
+      // The caller's setting is used as given (no second read).
+      const r = await codes.generateAndSave('c8', { actor: 'user', rng: seededRng(5), setting: { alarm: { programCustomPanels: true } } });
+      assert.strictEqual(r.pinsRequired, true);
+      assert.strictEqual(r.codes.pins.length, 1);
+      assert.ok(/^\d{4}$/.test(r.codes.duressPin));
+      assert.deepStrictEqual(programmed.alarm.users, [{ name: 'Jane Example', type: 'main', purchaserIndex: 0 }]);
+    }
+  );
+});
+t('V-01: a lot client always gets PINs and never reads the Setting', async () => {
+  const rec = makeRec();
+  const contract = { _id: 'c1', number: 'GA-2026-00001', clientType: 'lot', lot: 'l1', project: 'p1', purchasers: PURCHASERS, alarm: { codesVersion: 0, users: [] } };
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel({}, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      getSetting: async () => {
+        throw new Error('a lot client must not read the Setting');
+      },
+      logContractEvent: async (ev) => rec.events.push(ev),
+    },
+    async () => {
+      const r = await codes.generateAndSave('c1', { actor: 'user', rng: seededRng(9) });
+      assert.strictEqual(r.pinsRequired, true);
+      assert.strictEqual(r.codes.pins.length, 2);
+      assert.match(rec.events.at(-1).message, /\(2 user PINs \+ duress\)/);
+    }
+  );
+});
+t('saveCodes({pinsRequired: false}) accepts the two phrases; without it phrases-only codes are refused before anything is written', async () => {
+  const rec = makeRec();
+  const contract = customContract();
+  const phrases = codes.generateCodes({ rng: seededRng(4), pinsRequired: false });
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel({}, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      logContractEvent: async (ev) => rec.events.push(ev),
+    },
+    async () => {
+      await assert.rejects(codes.saveCodes('c8', phrases, { actor: 'user' }), (e) => e.code === 'validation_failed' && e.field === 'duressPin');
+      assert.strictEqual(rec.updates.length + rec.secretWrites.length, 0);
+      const withPins = codes.generateCodes({ purchasers: PURCHASERS, rng: seededRng(4) });
+      await assert.rejects(codes.saveCodes('c8', withPins, { actor: 'user', pinsRequired: false }), (e) => e.field === 'pins');
+      assert.deepStrictEqual(await codes.saveCodes('c8', phrases, { actor: 'user', pinsRequired: false }), { version: 1 });
+    }
+  );
 });
 t('reveal without codes → not_found; an unreadable box → invalid_state', async () => {
   await withDeps(codes, { AlarmSecret: () => ({ findOne: () => q(null) }) }, async () => {
@@ -805,7 +979,7 @@ t('generateAndSave passes the household exclusion set (phone endings, street num
   const first = plain.pins[0].pin;
   const purchasers = [{ ...PURCHASERS[0], phone: `416-555-${first}` }, PURCHASERS[1]];
   const rec = makeRec();
-  const contract = { _id: 'c1', purchasers, property: { address: '12 Example Street' }, alarm: { codesVersion: 0, users: [], callList: [] } };
+  const contract = { _id: 'c1', clientType: 'lot', lot: 'l1', purchasers, property: { address: '12 Example Street' }, alarm: { codesVersion: 0, users: [], callList: [] } };
   await withDeps(
     codes,
     {

@@ -359,6 +359,7 @@ function matchCond(val, cond) {
       switch (op) {
         case '$in': return arg.some((x) => matchCond(val, x));
         case '$ne': return !matchCond(val, arg);
+        case '$exists': return arg ? val !== undefined : val === undefined;
         default: throw new Error(`fake: unsupported operator ${op}`);
       }
     });
@@ -1229,6 +1230,149 @@ t('POST /:id/monitoring-live: once, on a signed current agreement; the monitorin
   // Not signed / replaced: refused.
   assert.strictEqual((await call('POST', `/${addContract()._id}/monitoring-live`, {})).status, 409);
   assert.strictEqual((await call('POST', `/${signed({ isCurrent: false })._id}/monitoring-live`, {})).status, 409);
+});
+
+t('POST /:id/monitoring-live (V-03): a custom client not marked connected is marked connected once (the start day, one installed event); a connected one and lot clients are left alone', async () => {
+  reset();
+  const signed = (o = {}) => addContract({ status: 'active', envelope: { status: 'completed' }, billing: { status: 'active' }, signedAt: D('2026-12-01T12:00:00Z'), ...o });
+  // Custom, still pending: connected on the start day, before the live event.
+  const c = signed({ alarm: { installationStatus: 'pending', installedOn: null, installedBy: '' } });
+  let r = await call('POST', `/${c._id}/monitoring-live`, { startedOn: '2026-12-05' });
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  assert.strictEqual(rowOf(c).alarm.installationStatus, 'installed');
+  assert.strictEqual(rowOf(c).alarm.installedOn.toISOString(), '2026-12-05T12:00:00.000Z');
+  const write = rec.updates.find((u) => String(u.filter._id) === String(c._id));
+  assert.deepStrictEqual(Object.keys(write.update.$set).sort(), ['alarm.installationStatus', 'alarm.installedOn', 'monitoringStartedAt', 'monitoringStartedBy'], 'one once-only write');
+  assert.strictEqual(write.filter.monitoringStartedAt, null);
+  const installed = eventsOf('installed');
+  assert.strictEqual(installed.length, 1);
+  assert.strictEqual(installed[0].message, 'System connected on December 5, 2026 (recorded with the monitoring start)');
+  assert.deepStrictEqual({ ...installed[0].meta, installedOn: installed[0].meta.installedOn.toISOString() }, {
+    installedOn: '2026-12-05T12:00:00.000Z',
+    installedBy: '',
+    connected: true,
+    via: 'monitoring_live',
+  });
+  assert.strictEqual(installed[0].mirror, true);
+  assert.deepStrictEqual(rec.events.map((e) => e.type), ['installed', 'monitoring_started'], 'connected, then live');
+  assert.strictEqual(r.json.contract.alarm.installationStatus, 'installed', 'the page reads Connected');
+  // A second call is refused and logs nothing more.
+  assert.strictEqual((await call('POST', `/${c._id}/monitoring-live`, {})).status, 409);
+  assert.strictEqual(eventsOf('installed').length, 1);
+
+  // No alarm block at all (older rows), today: today's date; a connection
+  // date already recorded is kept.
+  const bare = signed();
+  r = await call('POST', `/${bare._id}/monitoring-live`, {});
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  assert.strictEqual(rowOf(bare).alarm.installationStatus, 'installed');
+  assert.strictEqual(rowOf(bare).alarm.installedOn.toISOString(), '2026-12-17T12:00:00.000Z', 'today in Toronto');
+  const dated = signed({ alarm: { installationStatus: 'scheduled', installedOn: D('2026-12-03T12:00:00Z') } });
+  await call('POST', `/${dated._id}/monitoring-live`, { startedOn: '2026-12-06' });
+  assert.strictEqual(rowOf(dated).alarm.installedOn.toISOString(), '2026-12-03T12:00:00.000Z');
+  assert.strictEqual(eventsOf('installed').at(-1).message, 'System connected on December 3, 2026 (recorded with the monitoring start)');
+
+  // Already connected: nothing about the connection.
+  const before = eventsOf('installed').length;
+  const done = signed({ alarm: { installationStatus: 'installed', installedOn: D('2026-12-02T12:00:00Z') } });
+  r = await call('POST', `/${done._id}/monitoring-live`, { startedOn: '2026-12-04' });
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(eventsOf('installed').length, before);
+  assert.ok(!('alarm.installationStatus' in rec.updates.at(-1).update.$set));
+
+  // A lot client: its installation is its own job (date, installer); left as it is.
+  const lot = signed({ clientType: 'lot', lot: oid(), alarm: { installationStatus: 'pending' } });
+  r = await call('POST', `/${lot._id}/monitoring-live`, { startedOn: '2026-12-04' });
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(rowOf(lot).alarm.installationStatus, 'pending');
+  assert.strictEqual(eventsOf('installed').length, before);
+
+  // A cancelled custom client given its real start: connected too, no email.
+  const ended = signed({ status: 'canceled', billing: { status: 'canceled', endedAt: D('2026-12-15T12:00:00Z') }, cancel: { at: D('2026-12-15T12:00:00Z'), emailPending: true }, alarm: { installationStatus: 'pending' } });
+  const mails = rec.emails.length;
+  r = await call('POST', `/${ended._id}/monitoring-live`, { startedOn: '2026-12-02' });
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  assert.strictEqual(r.json.email, null);
+  assert.strictEqual(rowOf(ended).alarm.installationStatus, 'installed');
+  assert.strictEqual(eventsOf('installed').length, before + 1);
+  assert.strictEqual(rec.emails.length, mails);
+});
+
+t('POST /:id/alarm/codes/generate (V-01): a custom client gets the disarm phrase and duress word only (no PINs, no PIN holders); a lot client, or a custom client whose panel we program, gets PINs', async () => {
+  reset();
+  // The real generator, over the same fake contracts.
+  const codesMod = require('../contracts/codes');
+  const secrets = new Map();
+  const savedCodesDeps = { ...codesMod._deps };
+  Object.assign(codesMod._deps, {
+    AlarmContract: () => fakeContracts,
+    AlarmSecret: () => ({
+      findOneAndUpdate: async (f, u) => {
+        const row = { contract: f.contract, ...u.$set };
+        secrets.set(String(f.contract), row);
+        return row;
+      },
+    }),
+    ContractDocument: () => ({ deleteOne: async () => ({ deletedCount: 0 }) }),
+    // The route reads the Setting once and passes it on.
+    getSetting: async () => {
+      throw new Error('the route passes its Setting to the generator');
+    },
+    logContractEvent: stubs.logContractEvent,
+    now: () => NOW,
+  });
+  router._deps.codes = () => codesMod;
+  const live = (o = {}) => addContract({ status: 'active', envelope: { status: 'completed' }, billing: { status: 'active' }, alarm: { codesVersion: 0, users: [], callList: [] }, ...o });
+  const boxOf = (c) => JSON.parse(codesMod.secretBox.decrypt(secrets.get(String(c._id)).box));
+  try {
+    const custom = live();
+    let r = await call('POST', `/${custom._id}/alarm/codes/generate`, {});
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.strictEqual(r.json.pinsRequired, false);
+    assert.deepStrictEqual(r.json.codes.pins, [], 'no keypad PINs in the New codes dialog');
+    assert.strictEqual(r.json.codes.duressPin, '');
+    assert.ok(r.json.codes.passcode && r.json.codes.duressPhrase);
+    assert.strictEqual(r.json.version, 1);
+    assert.deepStrictEqual(boxOf(custom), { passcode: r.json.codes.passcode, duressPhrase: r.json.codes.duressPhrase, duressPin: '', pins: [] });
+    assert.deepStrictEqual(rowOf(custom).alarm.users, [], 'no PIN holders saved');
+    assert.strictEqual(rowOf(custom).alarm.codesVersion, 1);
+    assert.strictEqual(r.json.contract.alarm.codesVersion, 1, 'the page gets the fresh detail');
+    const ev = eventsOf('codes_generated')[0];
+    assert.deepStrictEqual(ev.meta, { version: 1, users: 0 });
+    assert.ok(!JSON.stringify(rec.events).includes(r.json.codes.passcode), 'no code in the history');
+    // Again without regenerate: refused; with it, phrases only again.
+    assert.strictEqual((await call('POST', `/${custom._id}/alarm/codes/generate`, {})).status, 409);
+    r = await call('POST', `/${custom._id}/alarm/codes/generate`, { regenerate: true });
+    assert.strictEqual(r.status, 200);
+    assert.deepStrictEqual([r.json.version, r.json.codes.pins.length, r.json.codes.duressPin], [2, 0, '']);
+
+    // We program this custom client's panel: PINs, holders from the purchasers.
+    SETTING.alarm.programCustomPanels = true;
+    const programmed = live();
+    r = await call('POST', `/${programmed._id}/alarm/codes/generate`, {});
+    delete SETTING.alarm.programCustomPanels;
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.strictEqual(r.json.pinsRequired, true);
+    assert.deepStrictEqual(r.json.codes.pins.map((p) => [p.name, p.type]), [['Jane Example', 'main']]);
+    assert.match(r.json.codes.duressPin, /^\d{4}$/);
+    assert.deepStrictEqual(rowOf(programmed).alarm.users, [{ name: 'Jane Example', type: 'main', purchaserIndex: 0 }]);
+
+    // A lot client: PINs whatever the setting.
+    const lot = live({ clientType: 'lot', lot: oid() });
+    r = await call('POST', `/${lot._id}/alarm/codes/generate`, {});
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.strictEqual(r.json.pinsRequired, true);
+    assert.strictEqual(r.json.codes.pins.length, 1);
+    assert.strictEqual(boxOf(lot).pins.length, 1);
+    assert.strictEqual(rowOf(lot).alarm.users.length, 1);
+
+    // A dead agreement gets no codes.
+    assert.strictEqual((await call('POST', `/${live({ status: 'canceled' })._id}/alarm/codes/generate`, {})).status, 409);
+  } finally {
+    delete SETTING.alarm.programCustomPanels;
+    Object.assign(codesMod._deps, savedCodesDeps);
+    router._deps.codes = stubs.codes;
+  }
 });
 
 t('POST /:id/copy-received: the day the copy was handed over (default today), re-dated with the previous day noted', async () => {

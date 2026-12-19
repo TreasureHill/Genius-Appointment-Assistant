@@ -710,6 +710,41 @@ t('/review: plans with price + HST = total, the plan choice for recipient 1 only
   }
 });
 
+t('/review: a later signer hears who chooses the plan and whether they already chose (first name only, never which plan); nothing for the chooser or a one-plan agreement (V-12)', async () => {
+  const c = appContract();
+  // Jane (recipient 1) has not signed: John hears that Jane chooses.
+  resetSign();
+  const before = await signCall('/review', { token: tokenFor(c, 1) });
+  assert.strictEqual(before.status, 200, JSON.stringify(before.json));
+  assert.strictEqual(before.json.choosesPlan, false);
+  assert.deepStrictEqual(before.json.planChooser, { firstName: 'Jane', signed: false });
+  // Jane signed (DocuSign says completed for her): John's turn, the plan is chosen.
+  resetSign(appContract({ purchasers: [signer(1, 'Jane Example', 'jane@example.com', { signStatus: 'completed' }), signer(2, 'John Example', 'john@example.com', { signStatus: 'sent' })] }));
+  const after = await signCall('/review', { token: tokenFor(c, 1) });
+  assert.strictEqual(after.status, 200, JSON.stringify(after.json));
+  assert.deepStrictEqual(after.json.turn, { yours: true, waitingFor: '' });
+  assert.strictEqual(after.json.choosesPlan, false);
+  assert.deepStrictEqual(after.json.planChooser, { firstName: 'Jane', signed: true });
+  assert.strictEqual(after.json.plans.length, 2, 'both plans still listed: the choice is read when the envelope completes');
+  const raw = JSON.stringify(after.json);
+  for (const hidden of ['Jane Example', 'jane@example.com', 'env-app-1', `r1-${CID}`]) assert.ok(!raw.includes(hidden), `${hidden} must not reach the signing page`);
+  // The chooser herself, and an agreement with one plan: nothing to say.
+  resetSign();
+  const own = await signCall('/review', { token: tokenFor(c, 0) });
+  assert.strictEqual(own.json.choosesPlan, true);
+  assert.strictEqual(own.json.planChooser, null);
+  resetSign(appContract({ priceTable: [PRICE_ROWS[1]] }));
+  const one = await signCall('/review', { token: tokenFor(c, 1) });
+  assert.strictEqual(one.status, 200, JSON.stringify(one.json));
+  assert.strictEqual(one.json.plans.length, 1);
+  assert.strictEqual(one.json.choosesPlan, false);
+  assert.strictEqual(one.json.planChooser, null);
+  // No recipient 1 on file (an older agreement): no name to give.
+  const H = signRouter.helpers;
+  const odd = appContract({ purchasers: [signer(2, 'John Example', 'john@example.com'), signer(3, 'Jo Example', 'jo@example.com')] });
+  assert.strictEqual(H.reviewData(odd, 1, { setting: SETTING }).planChooser, null);
+});
+
 t('/review answers 409 for a replaced link, a changed agreement and a signer who already signed', async () => {
   const c = appContract();
   resetSign(appContract({ purchasers: [signer(1, 'Jane Example', 'jane@example.com', { signLinkVersion: 1 }), c.purchasers[1]] }));

@@ -817,6 +817,9 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
         codes: r.codes,
         holders: holdersOf(r.codes),
         version: r.version,
+        // The server's answer for this client (no keypad PINs for a custom
+        // client whose panel we do not program).
+        ...(typeof r.pinsRequired === 'boolean' ? { pinsRequired: r.pinsRequired } : {}),
       });
     }
   }
@@ -1228,8 +1231,10 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
                       alarm.codesViewedAt ? `Last viewed ${alarm.codesViewedBy ? `by ${alarm.codesViewedBy} ` : ''}${whenText(alarm.codesViewedAt, tz)}` : 'Never viewed'
                     )}
                   </>
-                ) : (
+                ) : pinsRequired ? (
                   'A disarm phrase, a duress word, one 4-digit PIN per holder and a duress PIN.'
+                ) : (
+                  'A disarm phrase and a duress word. No keypad PINs: we monitor this system but do not program its keypad.'
                 )}
               </div>
             </div>
@@ -1267,7 +1272,11 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
             <div className="ct-acct-confirm" role="group" aria-label="Confirm new codes">
               <strong>Replace the codes?</strong>
               <ul>
-                <li>The current disarm phrase, duress word and every PIN stop being valid. The client and the monitoring centre need the new set.</li>
+                <li>
+                  {pinsRequired
+                    ? 'The current disarm phrase, duress word and every PIN stop being valid. The client and the monitoring centre need the new set.'
+                    : 'The current disarm phrase and duress word stop being valid. The new set has no keypad PINs. The client and the monitoring centre need the new set.'}
+                </li>
                 <li>Recorded in the history as codes version {codesVersion + 1}.</li>
               </ul>
               <div className="ct-actions" style={{ marginTop: 6 }}>
@@ -1468,7 +1477,7 @@ export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL
       {modal && (
         <CodesModal
           {...modal}
-          pinsRequired={pinsRequired}
+          pinsRequired={typeof modal.pinsRequired === 'boolean' ? modal.pinsRequired : pinsRequired}
           error={msgs.modal}
           onClose={closeModal}
           onHidden={() => setModal((m) => (m ? { ...m, codes: null } : m))}

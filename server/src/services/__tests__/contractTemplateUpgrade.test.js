@@ -349,23 +349,46 @@ function callUsPair(key) {
   return [m[0], ''];
 }
 const BEFORE_CALL_US = Object.fromEntries(CALL_US_KEYS.map((key) => [key, undo(key, [callUsPair(key)])]));
+// "Disarm phrase" for homeowners, the operator's "passcode" named once in
+// the packet, and the keypad PINs where we hold them (V-08, V-09). Undoing
+// these gives the v3 texts from just before.
+const DISARM_PAIRS = {
+  welcome_packet: [
+    ['and choose your disarm phrase and duress word{{#if client.pinsRequired}}, the keypad PINs and a duress PIN{{/if}}.', 'and choose your passcode (disarm phrase) and duress word.'],
+    ['give your disarm phrase and the operator cancels it. The operator may call it your passcode.', 'give your passcode and the operator cancels it.'],
+    ['If no one answers or the disarm phrase is wrong,', 'If no one answers or the passcode is wrong,'],
+    ["answer the monitoring centre's call with your disarm phrase.", "answer the monitoring centre's call with your passcode."],
+  ],
+  email_pay_link: [['You set up your emergency contacts, disarm phrase and duress word', 'You set up your emergency contacts, passcode and duress word']],
+  email_welcome_packet: [['Your disarm phrase, duress word and emergency contacts', 'Your passcode, duress word and emergency contacts']],
+  email_payment_nudge: [['choose your disarm phrase and duress word in your homeowner account.', 'choose your passcode and duress word in your homeowner account.']],
+  email_setup_reminder: [
+    ['choose your codes in your homeowner account.', 'choose your passcode and duress word in your homeowner account.'],
+    ['A disarm phrase that you give', 'A passcode (disarm phrase) that you give'],
+    ['{{#if client.pinsRequired}}<li style="margin:0 0 6px;">A 4-digit keypad PIN for each person who uses the alarm, and a duress PIN</li>{{/if}}', ''],
+  ],
+  email_request_received: [['Never send your disarm phrase or codes', 'Never send your passcode or codes']],
+};
+const BEFORE_DISARM = Object.fromEntries(Object.entries(DISARM_PAIRS).map(([key, pairs]) => [key, undo(key, pairs)]));
 const BEFORE_FIXES = {
   email_upcoming_payment: undo('email_upcoming_payment', [
     callUsPair('email_upcoming_payment'),
     ['<a href="{{links.portalBilling}}">log in to your account</a> and choose Update card on the Billing page.', '<a href="{{links.portal}}">log in to your account</a> and choose Manage card.'],
     ['To stop these reminders, turn off Payment reminders on the <a href="{{links.portalBilling}}">Billing page</a> of your homeowner account.', 'You can turn these reminders off in your <a href="{{links.portal}}">account preferences</a>.'],
   ]),
-  email_payment_nudge: undo('email_payment_nudge', [["hasn't been set up yet.</p>", "hasn't been set up yet, so monitoring has not started.</p>"]]),
+  email_payment_nudge: undo('email_payment_nudge', [...DISARM_PAIRS.email_payment_nudge, ["hasn't been set up yet.</p>", "hasn't been set up yet, so monitoring has not started.</p>"]]),
   email_payment_failed: undo('email_payment_failed', [callUsPair('email_payment_failed'), CARD_BUTTON]),
   email_card_expiring: undo('email_card_expiring', [callUsPair('email_card_expiring'), CARD_BUTTON]),
   email_pay_link: undo('email_pay_link', [
+    ...DISARM_PAIRS.email_pay_link,
     [
       '{{#if monitoring.started}}You get a receipt by email for each payment.{{else}}We connect your system to {{brand.monitoringCentreName}}, test it and email you when monitoring starts. You get a receipt by email for each payment.{{/if}}',
       'Monitoring by {{brand.monitoringCentreName}} is activated and you receive a receipt by email.',
     ],
   ]),
-  email_welcome_packet: undo('email_welcome_packet', [['Welcome to {{sentence brand.companyName}} Your', 'Welcome to {{brand.companyName}}. Your']]),
+  email_welcome_packet: undo('email_welcome_packet', [...DISARM_PAIRS.email_welcome_packet, ['Welcome to {{sentence brand.companyName}} Your', 'Welcome to {{brand.companyName}}. Your']]),
   welcome_packet: undo('welcome_packet', [
+    ...DISARM_PAIRS.welcome_packet,
     [
       'Thank you for choosing {{sentence brand.companyName}} {{#if monitoring.started}}Your alarm system has been monitored 24 hours a day by {{brand.monitoringCentreName}} since {{monitoring.startedAt}}.{{else}}Once your system is connected and tested, it is monitored 24 hours a day by {{sentence brand.monitoringCentreName}} We email you when monitoring starts.{{/if}}',
       '{{#if client.isCustom}}Thank you for choosing {{brand.companyName}}. Once your system is connected and tested, it is monitored 24 hours a day by {{brand.monitoringCentreName}}.{{else}}Thank you for choosing {{brand.companyName}}. Your alarm system is monitored 24 hours a day by {{brand.monitoringCentreName}}.{{/if}}',
@@ -411,6 +434,34 @@ t('W7: the payment emails tell a client who sees no Update card to call; the tex
   assert.deepStrictEqual(value.upgraded.slice().sort(), CALL_US_KEYS.slice().sort());
   assert.deepStrictEqual([value.flagged, value.failed], [[], []]);
   for (const key of CALL_US_KEYS) assert.deepStrictEqual(fieldsOf(model.byKey(key)), fieldsOf(DEFAULTS[key]), `${key} holds today's default`);
+});
+
+t('V-08, V-09: homeowners read "disarm phrase" (the packet names the operator\'s "passcode" once); the texts just before are listed, so unedited copies upgrade', async () => {
+  for (const [key, fields] of Object.entries(BEFORE_DISARM)) {
+    const fp = templateFingerprint(fields);
+    assert.notStrictEqual(fp, CURRENT(key), `${key} changed`);
+    assert.ok(LEGACY_FINGERPRINTS[key].includes(fp), `${key}: the text before is not listed`);
+  }
+  // Outside the agreement (changed only by Publish new agreement), only the
+  // packet says "passcode", once, as the operator's word. Placeholders such
+  // as {{codes.passcode}} are not words.
+  for (const key of TEMPLATE_KEYS.filter((k) => k !== 'agreement')) {
+    const words = FIELDS.filter((f) => f !== 'cover')
+      .map((f) => DEFAULTS[key][f] || '')
+      .join('\n')
+      .replace(/\{\{[^}]*\}\}/g, '');
+    const n = (words.match(/passcode/gi) || []).length;
+    assert.strictEqual(n, key === 'welcome_packet' ? 1 : 0, `${key} says "passcode" ${n} time(s)`);
+  }
+  assert.match(DEFAULTS.welcome_packet.body, /The operator may call it your passcode\./);
+  const model = useStore(Object.entries(BEFORE_DISARM).map(([key, fields]) => row(key, fields, { version: 2 })));
+  const { value } = await captured(() => templates.upgradeDefaults());
+  assert.deepStrictEqual(value.upgraded.slice().sort(), Object.keys(BEFORE_DISARM).sort());
+  assert.deepStrictEqual([value.flagged, value.failed], [[], []]);
+  for (const key of Object.keys(BEFORE_DISARM)) {
+    assert.deepStrictEqual(fieldsOf(model.byKey(key)), fieldsOf(DEFAULTS[key]), `${key} holds today's default`);
+    assert.strictEqual(model.byKey(key).updatedBy, 'system-upgrade');
+  }
 });
 
 t('upgradeDefaults: unedited copies of those texts become today\'s defaults; the agreement is only flagged, so the owner publishes the fixed one', async () => {

@@ -310,6 +310,39 @@ button.cd-tab:focus-visible {
   background: var(--info);
   color: #fff;
 }
+/* Too narrow for one row (phones): the tabs wrap onto two rows as buttons,
+   so every section shows and none is cut off. Same tablist, same keys. */
+.cd-tabs-wrap {
+  container: cd-tabs / inline-size;
+}
+@container cd-tabs (max-width: 640px) {
+  .cd-tabs {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-bottom: 12px;
+    overflow: visible;
+  }
+  button.cd-tab {
+    flex: 0 1 auto;
+    min-height: 40px;
+    padding: 8px 14px;
+    margin-bottom: 0;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-pill);
+    background: var(--panel);
+  }
+  button.cd-tab:hover {
+    background: var(--panel-subtle);
+  }
+  button.cd-tab.is-current {
+    border-color: var(--primary);
+    background: var(--primary-soft);
+  }
+  button.cd-tab:focus-visible {
+    outline-offset: 2px;
+    border-radius: var(--radius-pill);
+  }
+}
 
 /* ---- layout ------------------------------------------------------------ */
 .cd-grid {

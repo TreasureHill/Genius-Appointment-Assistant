@@ -24,6 +24,7 @@ const {
   migrateContractClients,
   ensureSetupFeatureStart,
   migrateLegacySetup,
+  migrateCustomConnected,
   upgradeTemplateDefaults,
 } = require('./scripts/seedBoot');
 const pricing = require('./services/contracts/pricing');
@@ -267,10 +268,12 @@ async function main() {
   // Clients and monitoring setup (docs/clients-portal-design.md §12), after
   // migrateAlarmDefaults: the feature start is a raw write into the alarm
   // group, which must exist by then. The start date comes first so that only
-  // contracts signed before it are labelled legacy.
+  // contracts signed before it are labelled legacy. Custom clients already
+  // live are then marked connected (they need the type and the start date).
   await migrateContractClients();
   const setupStart = await ensureSetupFeatureStart();
   await migrateLegacySetup({ startedAt: setupStart.startedAt });
+  await migrateCustomConnected();
   // Monitoring v2: editable document/email templates (inserts only the
   // missing keys), their upgrade to the current defaults when this build has
   // one, and the package list / tax rate configured in Settings.

@@ -5,6 +5,36 @@ import { ContractStatusChip, StatusChip } from '../bits.jsx';
 import { Icon, MoreMenu } from './parts.jsx';
 import { statusLine } from './nextAction.js';
 
+// Agreements that ended without ever being live (declined, voided) or ended
+// for good (cancelled): no account number is coming for them.
+const ENDED = new Set(['declined', 'voided', 'canceled']);
+
+// The account line says what is true: the number; where it went when this
+// agreement was replaced (startAgain moves it to the new agreement); "yet"
+// while one can still come (it is assigned when everyone has signed); or none.
+function AccountLine({ d }) {
+  const c = d.contract;
+  const alarm = c.alarm || {};
+  if (alarm.accountNumber) {
+    return (
+      <span>
+        Account <span className="cd-mono">{alarm.accountNumber}</span>
+      </span>
+    );
+  }
+  const nextId = c.replacedBy ? String(c.replacedBy._id || c.replacedBy) : '';
+  if (nextId && alarm.previousAccountNumber) {
+    const next = (d.history || []).find((h) => String(h._id) === nextId);
+    return (
+      <span>
+        Account <span className="cd-mono">{alarm.previousAccountNumber}</span> moved to{' '}
+        <Link to={`/contracts/${nextId}`}>{next && next.number ? next.number : 'the new agreement'}</Link>
+      </span>
+    );
+  }
+  return <span className="muted">{ENDED.has(c.status) ? 'No account number' : 'No account number yet'}</span>;
+}
+
 // The contract page header (§10): household, property, client type, status,
 // agreement and account numbers, one sentence on where things stand, the
 // DocuSign / Stripe check, the More menu and ONE primary next action.
@@ -24,7 +54,6 @@ export default function ContractHeader({ d, tz, primary, onPrimary, busy, menuIt
   const e = c.envelope || {};
   const client = d.client || {};
   const cfg = d.config || {};
-  const alarm = c.alarm || {};
   const lot = c.lot && typeof c.lot === 'object' ? c.lot : null;
   const names = (c.purchasers || []).map((p) => p.name).filter(Boolean);
   const title = client.householdName || names.join(' and ') || c.number;
@@ -68,13 +97,7 @@ export default function ContractHeader({ d, tz, primary, onPrimary, busy, menuIt
         </span>
         <span className="cd-sub-item">
           <Icon name="shield" size={14} />
-          {alarm.accountNumber ? (
-            <span>
-              Account <span className="cd-mono">{alarm.accountNumber}</span>
-            </span>
-          ) : (
-            <span className="muted">No account number yet</span>
-          )}
+          <AccountLine d={d} />
         </span>
       </div>
       {line && <p className="cd-status-line">{line}</p>}

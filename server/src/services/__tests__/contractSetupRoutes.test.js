@@ -452,7 +452,7 @@ t('needs a contact and codes; consent once; then submitted, pending sync, setup_
     await rejects(X.submitSetup(w.c, { actorName: 'pat@example.com', setting: w.setting }), 'validation_failed', (e) => {
       assert.deepStrictEqual(e.problems, [
         { field: 'contacts', message: 'Add at least one emergency contact' },
-        { field: 'codes', message: 'Choose your passcode and duress word first' },
+        { field: 'codes', message: 'Choose your disarm phrase and duress word first' },
       ]);
     });
     w.c.alarm.callList = contactsIn();
@@ -928,7 +928,7 @@ t('a stored code sheet from an older version: never from another site (403), one
 // W1: the real render (contractDocuments) behind the staff routes, with only
 // its storage, templates and the codes box stubbed. The reveal is audited by
 // the real codes.auditCodesViewed, so these events are the ones staff read.
-t('W1: a code sheet opened by staff records the IP and browser in codes_viewed (setup page, contract page preview, ?store=1, generate); the other documents log them too; no code value in any event', async () => {
+t('W1: a code sheet opened by staff records the IP and browser in codes_viewed (setup page, contract page preview, ?store=1); POST generate refuses it (H-3); the other documents log them too; no code value in any event', async () => {
   const contractsRouter = require('../../routes/contracts');
   const docs = require('../contracts/contractDocuments');
   const codesLib = require('../contracts/codes');
@@ -985,13 +985,12 @@ t('W1: a code sheet opened by staff records the IP and browser in codes_viewed (
       };
       const where = (e) => [e.meta.userAgent, Boolean(e.meta.ip)];
 
-      // The four ways staff open a code sheet: one codes_viewed each, via the
+      // The three ways staff open a code sheet: one codes_viewed each, via the
       // code sheet render, with who, the version and where from.
       for (const [method, p, body] of [
         ['GET', `/${ID}/setup/code-sheet.pdf`],
         ['GET', `/${ID}/documents/code-sheet.pdf`],
         ['GET', `/${ID}/documents/code-sheet.pdf?store=1`],
-        ['POST', `/${ID}/documents/generate`, { kind: 'code_sheet' }],
       ]) {
         const before = w.events.length;
         await send(method, p, body);
@@ -1004,6 +1003,25 @@ t('W1: a code sheet opened by staff records the IP and browser in codes_viewed (
         assert.strictEqual(generated.length, 1, `${method} ${p}: one document_generated`);
         assert.deepStrictEqual([generated[0].meta.kind, generated[0].meta.stored], ['code_sheet', false], `${p}: never stored`);
         assert.deepStrictEqual(where(generated[0]), [UA, true], `${method} ${p}: document_generated carries the IP and browser`);
+      }
+
+      // H-3: POST /documents/generate makes no code sheet: 400 pointing to the
+      // on-demand one, nothing rendered or recorded. 'both' = the packet only.
+      {
+        const before = w.events.length;
+        const r = await fetch(url(`/${ID}/documents/generate`), { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': UA }, body: JSON.stringify({ kind: 'code_sheet' }) });
+        const j = await r.json();
+        assert.strictEqual(r.status, 400);
+        assert.deepStrictEqual([j.error, j.field], ['validation_failed', 'kind']);
+        assert.ok(j.message.includes(`/api/contracts/${ID}/setup/code-sheet.pdf`) && /on demand/.test(j.message), j.message);
+        assert.strictEqual(w.events.length, before, 'nothing rendered, nothing recorded');
+        const both = await fetch(url(`/${ID}/documents/generate`), { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': UA }, body: JSON.stringify({ kind: 'both' }) });
+        const bj = await both.json();
+        assert.strictEqual(both.status, 200, JSON.stringify(bj));
+        assert.deepStrictEqual(bj.generated.map((g) => [g.kind, g.ok, g.stored]), [['welcome_packet', true, true]]);
+        const mine = w.events.slice(before);
+        assert.ok(!mine.some((e) => e.type === 'codes_viewed'), 'both: no code sheet, no codes viewed');
+        assert.deepStrictEqual(mine.filter((e) => e.type === 'document_generated').map((e) => e.meta.kind), ['welcome_packet']);
       }
 
       // The welcome packet (stored, previewed, sent) and the proof letter.
