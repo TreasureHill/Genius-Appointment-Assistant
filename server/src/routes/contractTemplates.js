@@ -26,6 +26,8 @@ const { requireModule } = require('../middleware/auth');
 //                                 template moved on since (reload), so two editors never overwrite each other
 //   POST   /:key/reset            { version? } → default restored (previous version kept in history)
 //   POST   /:key/use-default      { version? } → the upgrade banner's "Use the new default" (same as reset)
+//                                 agreement: both 409 agreement_not_published until Settings → Agreement &
+//                                 legal publishes the new agreement (§8.1; Publish is the way to it)
 //   POST   /:key/dismiss-upgrade  { version? } → "Keep my version": hides the banner, text unchanged
 //   POST   /:key/preview          { body?, subject?, title?, subtitle?, headerNote?, cover?, contractId?,
 //                                 signingMode?, clientType? }

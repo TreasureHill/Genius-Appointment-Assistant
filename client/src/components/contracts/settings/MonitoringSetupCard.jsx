@@ -83,7 +83,7 @@ export default function MonitoringSetupCard({ alarm = {}, onSaved, onDirty }) {
         checked={form.setupRemindersEnabled}
         onChange={(v) => set('setupRemindersEnabled', v)}
         label="Send setup reminders"
-        help="Emails the homeowner 2 and 5 days after monitoring starts while their setup is not finished. At most 2 reminders, sent during your email hours."
+        help="Emails the homeowner 2 and 5 days after their first payment (or after signing, if they paid first) while their setup is not finished. At most 2 reminders, sent during your email hours."
       />
       <FieldError id="ms-reminders-err">{fieldErr.setupRemindersEnabled}</FieldError>
       <Switch

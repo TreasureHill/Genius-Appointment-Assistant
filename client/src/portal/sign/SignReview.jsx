@@ -236,6 +236,7 @@ export default function SignReview({ link }) {
   const [docLive, setDocLive] = useState({ tone: 'ok', text: '' });
   const [downloading, setDownloading] = useState(false);
   const seq = useRef(0);
+  const signBtnRef = useRef(null);
 
   const load = useCallback(async () => {
     if (!token) return;
@@ -316,7 +317,9 @@ export default function SignReview({ link }) {
         setSignError(code === 'not_configured' ? 'Signing is not available right now. Please try again later.' : errText(err, 'DocuSign could not be opened. Please try again.'));
       }
     }
-    setSigning(false);
+    // Still on this page: the button is enabled again and gets the focus
+    // back (while busy it was disabled, which drops the focus to the page).
+    updateThenFocus(() => setSigning(false), signBtnRef);
   }
 
   async function download() {
@@ -416,7 +419,7 @@ export default function SignReview({ link }) {
           Ready to sign?
         </h2>
         <p className="pt-muted">You sign with DocuSign, our e-signature service. It opens in this window and brings you back here when you are done.</p>
-        <button type="button" className="pt-btn pt-btn-primary pt-btn-lg pt-sign-go" onClick={sign} disabled={!yours || signing} aria-describedby={!yours ? 'pt-sign-why' : undefined}>
+        <button type="button" ref={signBtnRef} className="pt-btn pt-btn-primary pt-btn-lg pt-sign-go" onClick={sign} disabled={!yours || signing} aria-describedby={!yours ? 'pt-sign-why' : undefined}>
           {signing ? <Spinner /> : <Icon name="pen" size={18} />}
           <span>{signing ? 'Opening DocuSign…' : 'Review and sign'}</span>
         </button>

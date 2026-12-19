@@ -392,7 +392,7 @@ export default function RemindersForm({ alarm = {}, onSaved, onReload, onDirty, 
       </div>
       <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
         When the monitoring side emails homeowners, and how often. Each contract can also turn its own reminders and receipts off; the switches here
-        apply to all of them. Welcome, password, pay-link and cancellation emails always go out. Wording lives under Email templates.
+        apply to all of them. Welcome, password, pay-link and cancellation emails always go out. Wording lives under Emails and documents.
       </p>
 
       {readOnly ? (

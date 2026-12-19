@@ -422,13 +422,16 @@ lockout (`failedLogins`), the IP limiter (10/15 min) and a per-user limit (5/15 
 (variant `entered_by_staff`, inviting a review). Code reveal stays the existing
 audited action. `POST /:id/requests/:eventId/handled` (portal requests).
 
-* Staff code reveals and both staff code sheets share one budget: 30 an hour
+* Staff code reveals and the staff code sheets (the setup and documents
+  code-sheet PDFs, and a code sheet an older version stored, opened from
+  `GET /:id/documents/code_sheet` or its id) share one budget: 30 an hour
   per staff user, then 429 `rate_limited` with `retryAfter` and a
   `Retry-After` header, before anything is decrypted. One admin alert (at most
   hourly per user) when a user reaches the codes of more than 5 agreements in
   the hour.
 * The audited reads (`GET /:id/setup`, the setup and documents code-sheet
-  PDFs, `GET /:id`) refuse `Sec-Fetch-Site: cross-site` with 403.
+  PDFs, `GET /:id`, and every stored document from `GET /:id/documents/:kind`)
+  refuse `Sec-Fetch-Site: cross-site` with 403.
 * `GET /:id` masks the contacts once the agreement is past `sent` and never
   carries the notes (`setup.hasNotes`, `notesMark`).
 * `contacts_viewed` is written at most every 15 minutes per staff user and
@@ -734,6 +737,9 @@ DocuSign early. Remote app returns: §7.2. Everything else follows the shared
 ### 8.1 Publishing the new agreement
 
 `upgradeDefaults` never replaces the agreement; it marks `upgradeAvailable`.
+Until it is published, the editor's *Reset to default* and *Use the new
+default* on the agreement answer 409 `agreement_not_published`: Publish is the
+only way to the new agreement.
 Settings → **Agreement & legal** offers *Preview new agreement* and *Publish*.
 Publish requires the brand details below and stores
 `Setting.alarm.agreementApproval {termsVersion: '2026-12', publishedAt,

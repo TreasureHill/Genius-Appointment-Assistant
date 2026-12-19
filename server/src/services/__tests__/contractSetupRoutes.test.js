@@ -865,6 +865,66 @@ t('R2-03 / R2-04 / R2-06 on the contract routes: the page shows contacts masked 
   });
 });
 
+// A code sheet an older version stored (GET /:id/documents/code_sheet, or by
+// its document id): opened like the other two code sheets.
+t('a stored code sheet from an older version: never from another site (403), one from the hourly reveal budget (then 429, nothing audited or sent); other documents still open', async () => {
+  const contractsRouter = require('../../routes/contracts');
+  const ContractDocument = require('../../models/ContractDocument');
+  const codesLib = require('../contracts/codes');
+  const d = contractsRouter._deps;
+  const saved = { deps: { ...d }, findOne: ContractDocument.findOne, audit: codesLib.auditCodesViewed };
+  const SHEET_ID = '64b0000000000000000000e1';
+  const rows = {
+    code_sheet: { _id: SHEET_ID, kind: 'code_sheet', contentType: 'application/pdf', data: Buffer.from('%PDF-sheet'), encrypted: false, createdAt: D('2026-06-10T15:00:00Z') },
+    agreement_signed: { _id: '64b0000000000000000000e2', kind: 'agreement_signed', contentType: 'application/pdf', data: Buffer.from('%PDF-signed'), encrypted: false, createdAt: D('2026-06-01T15:00:00Z') },
+  };
+  await inWorld({ c: contract({ alarm: { codesVersion: 1, codesGeneratedAt: D('2026-06-01T15:00:00Z') } }) }, async (w) => {
+    let srv = null;
+    try {
+      const audits = [];
+      d.AlarmContract = () => ({ findById: () => ({ lean: async () => structuredClone(w.c) }) });
+      ContractDocument.findOne = (f) => {
+        const row = f._id ? Object.values(rows).find((r) => r._id === String(f._id)) : rows[f.kind];
+        const q = { sort: () => q, lean: async () => (row ? { ...row } : null) };
+        return q;
+      };
+      codesLib.auditCodesViewed = async (id, o) => audits.push({ via: o.via, actorName: o.actorName });
+      const app = express();
+      app.use((req, res, next) => {
+        req.user = { id: 'u-9', username: 'staff.nine' };
+        next();
+      });
+      app.use('/api/contracts', contractSetup, contractsRouter);
+      srv = http.createServer(app);
+      await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+      const get = (p, headers = {}) => fetch(`http://127.0.0.1:${srv.address().port}/api/contracts${p}`, { headers });
+      for (const p of [`/${ID}/documents/code_sheet`, `/${ID}/documents/code-sheet`, `/${ID}/documents/${SHEET_ID}`]) {
+        const r = await get(p, { 'sec-fetch-site': 'cross-site' });
+        assert.deepStrictEqual([r.status, (await r.json()).error], [403, 'forbidden'], p);
+      }
+      assert.strictEqual(audits.length, 0, 'nothing audited for a link on another site');
+      let r = await get(`/${ID}/documents/code_sheet`, { 'sec-fetch-site': 'same-origin' });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(Buffer.from(await r.arrayBuffer()).toString(), '%PDF-sheet');
+      assert.deepStrictEqual(audits, [{ via: 'download', actorName: 'staff.nine' }]);
+      for (let i = 1; i < X.STAFF_REVEAL_MAX; i += 1) assert.strictEqual((await get(`/${ID}/documents/${SHEET_ID}`)).status, 200, `sheet ${i + 1}`);
+      r = await get(`/${ID}/documents/code_sheet`);
+      const body = await r.json();
+      assert.deepStrictEqual([r.status, body.error], [429, 'rate_limited']);
+      assert.strictEqual(r.headers.get('retry-after'), String(Math.ceil(body.retryAfter)));
+      assert.strictEqual(audits.length, X.STAFF_REVEAL_MAX, 'nothing audited or sent past the budget');
+      r = await get(`/${ID}/documents/signed`);
+      assert.strictEqual(r.status, 200, 'other documents are not code reveals');
+      assert.strictEqual(Buffer.from(await r.arrayBuffer()).toString(), '%PDF-signed');
+    } finally {
+      Object.assign(d, saved.deps);
+      ContractDocument.findOne = saved.findOne;
+      codesLib.auditCodesViewed = saved.audit;
+      if (srv) await new Promise((r) => srv.close(r));
+    }
+  });
+});
+
 // W1: the real render (contractDocuments) behind the staff routes, with only
 // its storage, templates and the codes box stubbed. The reveal is audited by
 // the real codes.auditCodesViewed, so these events are the ones staff read.

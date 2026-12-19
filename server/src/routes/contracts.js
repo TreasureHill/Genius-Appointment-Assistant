@@ -2850,9 +2850,12 @@ function resolveStoredDocumentRef(c, param) {
 // kind names), code_sheet | welcome_packet (v2 generated copies), or a
 // document id for 'other' uploads. Never cached. A code sheet is a reveal of
 // the panel codes: audited (codes_viewed via 'download') and refused when it
-// predates the current codes.
+// predates the current codes. This release never stores one, but older
+// versions did: such a sheet is opened like the other two code sheets, never
+// from another site's link and one from the user's hourly reveal budget.
 router.get(
   '/:id/documents/:kind',
+  (req, res, next) => setupRoutes().setup.noCrossSite(req, res, next),
   handle(async (req, res) => {
     const c = await loadContract(req.params.id);
     const target = resolveStoredDocumentRef(c, req.params.kind);
@@ -2868,6 +2871,7 @@ router.get(
       if (codeSheetIsStale(doc, c)) {
         throw contractError('invalid_state', 'The stored code sheet predates the current panel codes; generate a new one');
       }
+      await setupRoutes().setup.guardStaffReveal(req, c);
       await codes.auditCodesViewed(c, {
         actor: 'user',
         actorName: who(req),

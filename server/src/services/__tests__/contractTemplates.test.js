@@ -118,6 +118,21 @@ t('sample contract: names, address, account, pricing, billing, links, call list'
   assert.strictEqual(ctx.settings.payLinkTtlDays, '14');
 });
 
+t('account.installationStatusLabel: install words for a lot, connection words for a custom client', () => {
+  const label = (c) => templates.buildContext({ contract: c, setting, extra: { now: NOW } }).account.installationStatusLabel;
+  const withStatus = (c, st) => ({ ...c, alarm: { ...c.alarm, installationStatus: st } });
+  const lot = templates.sampleContract();
+  const custom = templates.sampleContract({ clientType: 'custom' });
+  assert.deepStrictEqual(['pending', 'scheduled', 'installed', undefined].map((st) => label(withStatus(lot, st))), ['Pending', 'Scheduled', 'Installed', 'Pending']);
+  assert.deepStrictEqual(['pending', 'scheduled', 'installed', undefined].map((st) => label(withStatus(custom, st))), ['Not connected', 'Test scheduled', 'Connected', 'Not connected']);
+  // What an owner-edited template prints for a custom client.
+  const ctx = templates.buildContext({ contract: custom, setting, extra: { now: NOW } });
+  assert.strictEqual(templates.renderText('System: {{account.installationStatusLabel}}', ctx), 'System: Connected');
+  // The editor's field list names both sets of words.
+  const item = templates.placeholderCatalog().groups.flatMap((g) => g.items).find((i) => i.path === 'account.installationStatusLabel');
+  assert.ok(item && /Installed/.test(item.description) && /Connected/.test(item.description), item && item.description);
+});
+
 t('data drives links, flags and reminder overrides; email context never gets codes', () => {
   const ctx = templates.buildContext({
     contract,
@@ -1516,6 +1531,43 @@ t('E3: an unknown signing place or negotiator is blank in the context; the agree
   assert.match(r.json.text, /Place signed :: Anytown, Ontario/);
   assert.match(r.json.text, /First contacted you about this service :: _{10,}/, 'a line to fill in, never an empty label');
   assert.ok(!/ :: *\n/.test(r.json.text), 'no label without a value');
+});
+
+t('agreement: reset and "Use the new default" answer 409 agreement_not_published until the new agreement is published', async () => {
+  // An upgraded install: the stored agreement is the one in use today, flagged
+  // "Update available"; Settings has no published agreement yet.
+  const inUse = { ...DEFAULTS.agreement, key: 'agreement', body: '# Monitoring agreement\n\nThe wording used today.', enabled: true, version: 1, updatedBy: '', upgradeAvailable: true, defaultFingerprint: 'an-older-default', history: [] };
+  const model = useStore([inUse]);
+  templates._deps.getSetting = async () => ({ alarm: { termsVersion: '2026-11', agreementApproval: { publishedAt: null } } });
+  for (const action of ['reset', 'use-default']) {
+    const r = await call('POST', `/agreement/${action}`, { version: 1 });
+    assert.strictEqual(r.status, 409, action);
+    assert.strictEqual(r.json.error, 'agreement_not_published', action);
+    assert.match(r.json.message, /Settings → Agreement & legal → Publish new agreement/, action);
+  }
+  await assert.rejects(templates.useDefault('agreement', { version: 1 }), (e) => e.code === 'agreement_not_published');
+  assert.strictEqual(model.store[0].version, 1, 'nothing written');
+  assert.strictEqual(model.store[0].body, inUse.body, 'lot clients keep the agreement in use');
+  assert.strictEqual(model.store[0].upgradeAvailable, true, 'the notice stays until Publish');
+  const email = await call('POST', '/email_welcome/reset', {});
+  assert.strictEqual(email.status, 200, 'other templates reset as before');
+  // Settings unreadable: refused, nothing written.
+  templates._deps.getSetting = async () => {
+    throw new Error('settings read failed');
+  };
+  const down = await call('POST', '/agreement/reset', { version: 1 });
+  assert.strictEqual(down.status, 503);
+  assert.strictEqual(model.store[0].version, 1);
+  // Published: the default is the published agreement, so both work again.
+  templates._deps.getSetting = async () => ({ alarm: { termsVersion: '2026-12', agreementApproval: { publishedAt: new Date('2026-12-15T15:00:00Z'), termsVersion: '2026-12' } } });
+  const used = await call('POST', '/agreement/use-default', { version: 1 });
+  assert.strictEqual(used.status, 200);
+  assert.strictEqual(used.json.isDefault, true);
+  assert.strictEqual(used.json.version, 2);
+  const reset = await call('POST', '/agreement/reset', { version: 2 });
+  assert.strictEqual(reset.status, 200);
+  assert.strictEqual(reset.json.version, 3);
+  restoreDeps();
 });
 
 t('close the test server and restore the email seams', async () => {

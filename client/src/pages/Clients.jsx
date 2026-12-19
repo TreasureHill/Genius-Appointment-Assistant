@@ -668,7 +668,14 @@ export function RevealCodesModal({ row, onClose }) {
 
         {!pinTable && (
           <div className="muted" style={{ fontSize: 12.5, margin: '10px 0' }}>
-            {visible || shape || pinsKnown ? 'No keypad PINs: we monitor this system but do not program its keypad.' : 'Keypad PINs, if this client has any, show with the codes.'}
+            {/* Before a reveal nothing says whether PINs are stored (some were
+                saved while the panel was programmed), so only a reveal that
+                returned none may say there are none. */}
+            {visible || shape
+              ? 'No keypad PINs on file: we monitor this system but do not program its keypad.'
+              : pinsKnown
+                ? 'We do not program this system’s keypad. Keypad PINs show with the codes if any are on file.'
+                : 'Keypad PINs, if this client has any, show with the codes.'}
           </div>
         )}
         {pinTable && (
@@ -1271,11 +1278,16 @@ function ClientsList() {
   // Installed (builder lots) / connected (custom clients), for the types on screen.
   const words = installWords(f.clientType);
   const counts = (summary && summary.counts) || {};
-  const accounts = summary
+  // GET /summary counts every client type of the chosen projects. With a
+  // client type chosen, Accounts and Awaiting payment come from the clients
+  // summary instead, which is scoped by project and type (its pastDue holds
+  // past due and unpaid); the hints only /summary knows are left out.
+  const byStatus = summary && !(f.clientType && tileSummary) ? counts : null;
+  const accounts = byStatus
     ? (counts.awaiting_payment || 0) + (counts.active || 0) + (counts.past_due || 0) + (counts.unpaid || 0)
     : num(tiles.awaitingPayment) + num(tiles.active) + num(tiles.pastDue);
-  const awaitingPayment = summary ? counts.awaiting_payment || 0 : num(tiles.awaitingPayment);
-  const stale = (summary && summary.awaitingPayment && summary.awaitingPayment.staleCount) || 0;
+  const awaitingPayment = byStatus ? counts.awaiting_payment || 0 : num(tiles.awaitingPayment);
+  const stale = (byStatus && summary.awaitingPayment && summary.awaitingPayment.staleCount) || 0;
   const testMode = Boolean(summary && summary.testMode);
 
   const items = (rows && rows.items) || [];
@@ -1371,7 +1383,7 @@ function ClientsList() {
         <Tile
           label="Accounts"
           value={accounts}
-          hint={summary ? `${counts.canceled || 0} cancelled` : scopeHint || undefined}
+          hint={byStatus ? `${counts.canceled || 0} cancelled` : scopeHint || undefined}
           active={!f.status && !f.installation && !f.docs}
           onClick={() => applyTile({})}
           title="Signed agreements that are awaiting payment, active or past due"

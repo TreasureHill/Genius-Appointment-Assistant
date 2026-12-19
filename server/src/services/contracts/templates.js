@@ -258,6 +258,9 @@ const firstNameOf = (name) => S(name).trim().split(/\s+/)[0] || '';
 
 const ROLE_LABEL = { buyer: 'Purchaser', coBuyer: 'Co-purchaser', thirdBuyer: 'Third purchaser' };
 const INSTALL_LABEL = { pending: 'Pending', scheduled: 'Scheduled', installed: 'Installed' };
+// A custom client keeps its own system: it is connected and tested, not
+// installed (the same words as the Clients and contract pages).
+const CONNECT_LABEL = { pending: 'Not connected', scheduled: 'Test scheduled', installed: 'Connected' };
 const PIN_TYPE_LABEL = { main: 'Main user', user: 'User' };
 const SETUP_STATUS_LABEL = {
   '': 'Not started',
@@ -700,7 +703,7 @@ function buildContext({ contract, setting, data = {}, codes = null, payment = nu
       installedOn: fmtDateOnly(alarm.installedOn),
       installedBy: S(alarm.installedBy).trim() || (installed ? S(install.installerName).trim() : ''),
       installationStatus: S(alarm.installationStatus) || 'pending',
-      installationStatusLabel: INSTALL_LABEL[alarm.installationStatus] || INSTALL_LABEL.pending,
+      installationStatusLabel: (isCustom ? CONNECT_LABEL : INSTALL_LABEL)[alarm.installationStatus] || (isCustom ? CONNECT_LABEL : INSTALL_LABEL).pending,
       monitoredBy: brand.monitoringCentreName,
     },
     system: {
@@ -1611,13 +1614,15 @@ async function saveTemplate(key, patch, { user = '' } = {}) {
 /**
  * Back to the code default (the edited version goes into history; the
  * "new default" banner is cleared). `version` (optional) = the version the
- * editor loaded; invalid_state when the stored one differs.
+ * editor loaded; invalid_state when the stored one differs. The agreement:
+ * agreement_not_published until it is published (assertAgreementPublished).
  */
 async function resetTemplate(key, { user = '', version } = {}) {
   const def = defaultTemplate(key);
   if (!def) throw notFound(key);
   const expected = version == null || version === '' ? null : parseVersion(version);
   const Model = requireStore();
+  if (key === 'agreement') await assertAgreementPublished();
   const row = await Model.findOne({ key }).lean();
   if (!row) {
     assertVersion(expected, def.version);
@@ -1641,11 +1646,34 @@ async function resetTemplate(key, { user = '', version } = {}) {
   return getTemplate(key);
 }
 
+// The agreement's code default is the new agreement (§8.1), and only
+// Settings → Agreement & legal → Publish switches to it: Publish checks the
+// company details it prints, and contracts sent from then on carry its terms
+// version and legal rules (envelopeSync.sendSnapshot). Before that, a reset
+// would put the new wording on contracts sent under the old terms version,
+// so reset and "Use the new default" answer 409 agreement_not_published.
+async function assertAgreementPublished() {
+  let s;
+  try {
+    s = plain(await deps.getSetting()) || {};
+  } catch (err) {
+    throw contractError('not_configured', 'Settings could not be read, so the agreement was not changed. Try again.');
+  }
+  const approval = (s.alarm && s.alarm.agreementApproval) || {};
+  if (!approval.publishedAt) {
+    throw contractError(
+      'agreement_not_published',
+      'The agreement changes only when you publish the new one: Settings → Agreement & legal → Publish new agreement. Until then lot clients keep the agreement you use today.'
+    );
+  }
+}
+
 /**
  * "Use the new default" (§6.5 upgrade banner): the same as resetTemplate —
  * the current text goes into history and the default becomes the new
- * version. For the agreement the editor should send people to Settings →
- * Agreement & legal → Publish (publishNewAgreement records the approval).
+ * version. The agreement answers 409 agreement_not_published until it is
+ * published (assertAgreementPublished): Publish (publishNewAgreement) is
+ * the way to the new agreement.
  */
 function useDefault(key, opts = {}) {
   return resetTemplate(key, opts);
@@ -2461,7 +2489,7 @@ const DESCRIPTIONS = {
   'account.number': 'Monitoring account number (prefix + counter from Settings, e.g. AK00042)',
   'account.installedOn': 'Installation date',
   'account.installedBy': 'Installer',
-  'account.installationStatusLabel': 'Pending / Scheduled / Installed',
+  'account.installationStatusLabel': 'Pending / Scheduled / Installed (custom clients: Not connected / Test scheduled / Connected)',
   'account.monitoredBy': 'Monitoring centre name',
   'system.appName': 'Name of the homeowner app',
   'package.label': 'Chosen package',
