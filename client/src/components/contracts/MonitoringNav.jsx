@@ -1,7 +1,9 @@
+import { useEffect, useRef } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '../../auth.jsx';
 import { errText } from './fmt.js';
 import './ct-monitoring.css';
+import './contracts.css';
 
 // Sub-navigation shared by every alarm-monitoring page: Contracts · Clients ·
 // Revenue · Settings (Revenue and Settings for Alarm Monitoring managers
@@ -235,9 +237,19 @@ export default function MonitoringNav({ actions, children }) {
   const seg = pathname.split('/')[2] || '';
   const onContract = pathname.startsWith('/contracts') && !SUB_PAGES.has(seg);
   const slot = actions || children;
+  const navRef = useRef(null);
+  // On a narrow screen the tabs scroll sideways: keep the current one in view.
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || nav.scrollWidth <= nav.clientWidth) return;
+    const current = nav.querySelector('.ct-nav-tab.active');
+    if (!current) return;
+    const left = current.offsetLeft - (nav.clientWidth - current.offsetWidth) / 2;
+    nav.scrollLeft = Math.max(0, left);
+  }, [pathname]);
   return (
     <div className="ct-nav-row">
-      <nav className="ct-nav" aria-label="Monitoring sections">
+      <nav className="ct-nav" aria-label="Monitoring sections" ref={navRef}>
         {tabs.map((t) => (
           <NavLink
             key={t.to}
@@ -245,6 +257,7 @@ export default function MonitoringNav({ actions, children }) {
             end={t.to === '/contracts'}
             title={t.hint}
             className={({ isActive }) => `ct-nav-tab${isActive || (t.to === '/contracts' && onContract) ? ' active' : ''}`}
+            aria-current={t.to === '/contracts' && onContract ? 'page' : undefined}
           >
             <MonIcon name={t.icon} />
             <span>{t.label}</span>

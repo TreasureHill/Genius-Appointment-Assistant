@@ -5,6 +5,7 @@ const env = require('../../config/env');
 const { isValidPackage } = require('./pricing');
 const { ANCHORS, PACKAGE_GROUP } = require('./signers');
 const { contractError, CONTRACT_ERROR_HTTP } = require('./errors');
+const { propertyLabel } = require('./clientLabel');
 
 // DocuSign eSignature REST v2.1 client — axios + jsonwebtoken (RS256 JWT
 // grant), no SDK.
@@ -21,6 +22,11 @@ const { contractError, CONTRACT_ERROR_HTTP } = require('./errors');
 //  - map other auth failures to 'docusign_auth_failed', envelope create
 //    failures to 'envelope_failed' (ANCHOR_NOT_FOUND → 'anchor_missing')
 //  - never log the Authorization header, the private key or request bodies
+//
+// Envelope wording (§7.3): the email subject and blurb come from Settings
+// (alarm.docusignSubject / docusignBlurb, placeholders {{company}} and
+// {{property}}; blank = the built-in wording) and the CC recipient is named
+// after brand.companyName — no product name is hard-coded.
 
 // Tab placement relative to each white anchor (pixels). The anchors are drawn
 // just above the left end of each signature line / in the radio gutter of
@@ -250,7 +256,7 @@ async function verifyDocusign() {
     resetCache();
     const acct = await getAccount();
     const parts = [`Connected to ${acct.accountName || acct.accountId} (${env.docusign.env})`];
-    if (!env.docusign.connectEnabled) parts.push('Connect webhook off: status updates come from the 20-minute poller');
+    if (!env.docusign.connectEnabled) parts.push('Connect webhook off: status updates come from the DocuSign check every 5 minutes');
     return { ok: true, message: parts.join('. '), accountId: acct.accountId, baseUri: acct.baseUri };
   } catch (err) {
     const out = { ok: false, message: (err && err.message) || 'DocuSign check failed' };
@@ -291,54 +297,111 @@ function anchorTab(anchorString, offsets) {
   };
 }
 
-// The required package radio group, owned by recipient 1 only (sequential
-// routing: later signers see the choice read-only). `required` goes on each
+// The rows of the agreement's price table that get a plan radio (pure): the
+// SAME rows the PDF printed its plan anchors for (agreementPdf.planAnchor),
+// so radio n always lands on anchor \gpk<n>\. One row (or none) = a fixed
+// plan: no radios, nothing to choose.
+function planRows(priceTable) {
+  const rows = (Array.isArray(priceTable) ? priceTable : []).map((r) => (r && typeof r.toObject === 'function' ? r.toObject() : r));
+  return rows.length >= 2 && rows.every((r) => r && typeof r.package === 'string' && r.package) ? rows : [];
+}
+
+// The required plan radio group (§2.2), owned by recipient 1 only
+// (sequential routing: later signers see the choice read-only). One radio per
+// price-table row: anchor ANCHORS.packageFor(n) with n = row index + 1, value
+// = that row's package key (catalog or custom). `required` goes on each
 // radio — the group has no such property — and nothing is preselected.
-function packageRadioGroup(recipientId) {
+function packageRadioGroup(recipientId, rows) {
   return {
     groupName: PACKAGE_GROUP,
     documentId: '1',
     recipientId,
     shared: 'false',
-    radios: [
-      { ...anchorTab(ANCHORS.packageBasic, TAB_OFFSETS.radio), value: 'basic', required: 'true' },
-      { ...anchorTab(ANCHORS.packageSmart, TAB_OFFSETS.radio), value: 'smart', required: 'true' },
-    ],
+    radios: rows.map((row, i) => ({ ...anchorTab(ANCHORS.packageFor(i + 1), TAB_OFFSETS.radio), value: String(row.package), required: 'true' })),
   };
 }
 
-function signerTabs(s) {
+function signerTabs(s, rows = []) {
   const tabs = {
     signHereTabs: [{ ...anchorTab(s.anchors.signHere, TAB_OFFSETS.signHere), documentId: '1', recipientId: s.recipientId }],
     fullNameTabs: [{ ...anchorTab(s.anchors.fullName, TAB_OFFSETS.fullName), documentId: '1', recipientId: s.recipientId }],
     dateSignedTabs: [{ ...anchorTab(s.anchors.dateSigned, TAB_OFFSETS.dateSigned), documentId: '1', recipientId: s.recipientId }],
   };
-  if (s.ownsPackage) tabs.radioGroupTabs = [packageRadioGroup(s.recipientId)];
+  if (s.ownsPackage && !s.isCompany && rows.length) tabs.radioGroupTabs = [packageRadioGroup(s.recipientId, rows)];
   return tabs;
 }
 
-function emailSubjectFor(contract) {
-  const p = (contract && contract.property) || {};
-  const where = [p.lotNumber ? `Lot ${p.lotNumber}` : '', p.projectName || ''].filter(Boolean).join(', ');
-  const subject = `Genius Alarm Monitoring Agreement${where ? ` – ${where}` : ''}`;
-  return subject.length > 100 ? `${subject.slice(0, 99)}…` : subject;
+const DEFAULT_SUBJECT = '{{company}} alarm monitoring agreement – {{property}}';
+const DEFAULT_BLURB = 'Please review your {{company}} alarm monitoring agreement and sign it.';
+const DEFAULT_BLURB_CHOOSE = 'Please review your {{company}} alarm monitoring agreement, choose your monitoring plan and sign it.';
+const BLURB_WRONG_LINE = 'If anything is wrong, do not sign — reply to this email.';
+const SUBJECT_MAX = 100;
+const BLURB_MAX = 2000;
+
+// The brand's company name (Settings → brand; lazy so this module stays
+// loadable on its own and never reads a database).
+function companyNameFor(setting) {
+  try {
+    const brand = require('./templateDefaults').resolveBrand(setting || {});
+    return String((brand && (brand.companyName || brand.legalName)) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+// {{company}} / {{property}} filled in; any other {{…}} dropped, and a
+// separator left dangling by an empty value removed.
+function fillPlaceholders(text, values) {
+  return String(text || '')
+    .replace(/\{\{\s*(company|property)\s*\}\}/gi, (_m, k) => values[k.toLowerCase()] || '')
+    .replace(/\{\{[^}]*\}\}/g, '')
+    .replace(/\s+[–—-]\s*$/, '')
+    .replace(/^\s*[–—-]\s+/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+/**
+ * DocuSign email subject (≤100 chars) and blurb for this envelope (pure):
+ * Setting.alarm.docusignSubject / docusignBlurb with {{company}} (brand
+ * company name) and {{property}} (clientLabel.propertyLabel) filled in;
+ * blank = the built-in wording. The blurb always ends with the "if anything
+ * is wrong, do not sign" line.
+ * @param {{contract: object, setting?: object, choosesPlan?: boolean}} a
+ * @returns {{subject: string, blurb: string}}
+ */
+function envelopeWording({ contract, setting, choosesPlan = false } = {}) {
+  const alarm = (setting && setting.alarm) || {};
+  const values = { company: companyNameFor(setting), property: propertyLabel(contract || {}) };
+  let subject = fillPlaceholders(String(alarm.docusignSubject || '').trim() || DEFAULT_SUBJECT, values);
+  if (!subject) subject = fillPlaceholders(DEFAULT_SUBJECT, values) || 'Alarm monitoring agreement';
+  if (subject.length > SUBJECT_MAX) subject = `${subject.slice(0, SUBJECT_MAX - 1)}…`;
+  let blurb = fillPlaceholders(String(alarm.docusignBlurb || '').trim() || (choosesPlan ? DEFAULT_BLURB_CHOOSE : DEFAULT_BLURB), values);
+  if (!blurb.includes(BLURB_WRONG_LINE)) blurb = `${blurb}${blurb ? ' ' : ''}${BLURB_WRONG_LINE}`;
+  return { subject, blurb: blurb.slice(0, BLURB_MAX) };
 }
 
 /**
  * Envelope create body (pure). Includes status:'sent', the PDF as document 1,
- * signers with anchor tabs (radio group on the signer with ownsPackage),
- * carbonCopies from ccEmail, textCustomFields contractId, emailSubject
- * (≤100 chars) and — only when env.docusign.connectEnabled —
- * eventNotification.
- * @param {{contract: object, pdf: Buffer, signers: import('./signers').SignerSpec[], ccEmail?: string}} a
+ * signers with anchor tabs (the plan radio group on the signer with
+ * ownsPackage, one radio per price-table row when there are 2 or more; a
+ * fixed plan has none), the company countersigner when the list has one
+ * (signers.companySignerSpec, last), carbonCopies from ccEmail (named after
+ * the brand), textCustomFields contractId, emailSubject (≤100 chars) and
+ * emailBlurb from Settings (envelopeWording) and — only when
+ * env.docusign.connectEnabled — eventNotification.
+ * @param {{contract: object, pdf: Buffer, signers: import('./signers').SignerSpec[], ccEmail?: string,
+ *   priceTable?: Array<object>, setting?: object}} a
+ *   priceTable: the rows the PDF printed (default contract.priceTable)
  * @returns {object}
  */
-function buildEnvelopeDefinition({ contract, pdf, signers, ccEmail }) {
+function buildEnvelopeDefinition({ contract, pdf, signers, ccEmail, priceTable, setting }) {
   const list = signers || [];
+  const rows = planRows(Array.isArray(priceTable) ? priceTable : contract && contract.priceTable);
+  const wording = envelopeWording({ contract, setting, choosesPlan: rows.length > 0 });
   const def = {
-    emailSubject: emailSubjectFor(contract),
-    emailBlurb:
-      'Please review your Genius alarm monitoring agreement, choose your monitoring package and sign. Questions? Reply to this email.',
+    emailSubject: wording.subject,
+    emailBlurb: wording.blurb,
     status: 'sent',
     documents: [
       {
@@ -355,7 +418,7 @@ function buildEnvelopeDefinition({ contract, pdf, signers, ccEmail }) {
           name: s.name,
           recipientId: String(s.recipientId),
           routingOrder: String(s.routingOrder),
-          tabs: signerTabs({ ...s, recipientId: String(s.recipientId) }),
+          tabs: signerTabs({ ...s, recipientId: String(s.recipientId) }, rows),
         };
         if (s.clientUserId) r.clientUserId = s.clientUserId;
         return r;
@@ -373,11 +436,12 @@ function buildEnvelopeDefinition({ contract, pdf, signers, ccEmail }) {
   if (cc) {
     // Last in the routing so the copy is the completed agreement. A fixed
     // high recipientId can't collide with the 1..n signers.
+    const lastOrder = list.reduce((m, s) => Math.max(m, Number(s.routingOrder) || 0), 0);
     def.recipients.carbonCopies.push({
       email: cc,
-      name: 'Genius Contracts',
+      name: companyNameFor(setting) || 'Contracts',
       recipientId: '100',
-      routingOrder: String(list.length + 1),
+      routingOrder: String(lastOrder + 1),
     });
   }
   if (env.docusign.connectEnabled) def.eventNotification = buildEventNotification();
@@ -385,12 +449,13 @@ function buildEnvelopeDefinition({ contract, pdf, signers, ccEmail }) {
 }
 
 /**
- * @param {{contract: object, pdf: Buffer, signers: import('./signers').SignerSpec[], ccEmail?: string}} a
+ * @param {{contract: object, pdf: Buffer, signers: import('./signers').SignerSpec[], ccEmail?: string,
+ *   priceTable?: Array<object>, setting?: object}} a  (see buildEnvelopeDefinition)
  * @returns {Promise<{envelopeId: string, status: string, statusDateTime: string}>}
  */
-async function createEnvelope({ contract, pdf, signers, ccEmail }) {
+async function createEnvelope({ contract, pdf, signers, ccEmail, priceTable, setting }) {
   requireConfigured();
-  const body = buildEnvelopeDefinition({ contract, pdf, signers, ccEmail });
+  const body = buildEnvelopeDefinition({ contract, pdf, signers, ccEmail, priceTable, setting });
   let data;
   try {
     data = await api('post', '/envelopes', { data: body });
@@ -448,11 +513,14 @@ async function getFormData(envelopeId) {
 
 /**
  * Batched status poll (one call per ≤100 ids; DocuSign forbids polling one
- * envelope more than every 15 min).
- * @param {{envelopeIds: string[], fromDate: Date}} a
- * @returns {Promise<Array<{envelopeId: string, status: string, statusChangedDateTime: string}>>}
+ * envelope more than every 15 min). include: 'recipients' (app delivery,
+ * §7.2) also returns each envelope's recipients, so a signer finishing is
+ * seen even while the envelope status stays 'sent'.
+ * @param {{envelopeIds: string[], fromDate: Date, include?: string}} a
+ * @returns {Promise<Array<{envelopeId: string, status: string, statusChangedDateTime: string,
+ *   recipients?: {signers: object[]}}>>}
  */
-async function listStatusChanges({ envelopeIds, fromDate }) {
+async function listStatusChanges({ envelopeIds, fromDate, include }) {
   requireConfigured();
   const ids = [...new Set((envelopeIds || []).filter(Boolean).map(String))];
   if (!ids.length) return [];
@@ -462,16 +530,20 @@ async function listStatusChanges({ envelopeIds, fromDate }) {
     const chunk = ids.slice(i, i + STATUS_BATCH);
     let d;
     try {
-      d = await api('get', '/envelopes', { params: { envelope_ids: chunk.join(','), from_date: from.toISOString() } });
+      const params = { envelope_ids: chunk.join(','), from_date: from.toISOString() };
+      if (include) params.include = String(include);
+      d = await api('get', '/envelopes', { params });
     } catch (err) {
       throw wrapApiError(err, 'status poll');
     }
     for (const e of (d && d.envelopes) || []) {
-      out.push({
+      const row = {
         envelopeId: e.envelopeId,
         status: String(e.status || '').toLowerCase(),
         statusChangedDateTime: e.statusChangedDateTime || '',
-      });
+      };
+      if (e.recipients && typeof e.recipients === 'object') row.recipients = { signers: e.recipients.signers || [] };
+      out.push(row);
     }
   }
   return out;
@@ -530,12 +602,16 @@ async function downloadCertificate(envelopeId) {
   return download(envelopeId, 'certificate', undefined, 'certificate download');
 }
 
-/** PUT status:'voided'. @returns {Promise<void>} */
+/**
+ * PUT status:'voided'. The reason is shown to the signers by DocuSign, so the
+ * callers pass the fixed wording of §3.1 / §7.2 (never staff notes).
+ * @returns {Promise<void>}
+ */
 async function voidEnvelope(envelopeId, reason) {
   requireConfigured();
   try {
     await api('put', `/envelopes/${enc(envelopeId)}`, {
-      data: { status: 'voided', voidedReason: String(reason || 'Voided by Genius').slice(0, 200) },
+      data: { status: 'voided', voidedReason: String(reason || 'This agreement was withdrawn').slice(0, 200) },
     });
   } catch (err) {
     throw wrapApiError(err, 'void');
@@ -564,19 +640,57 @@ async function resendEnvelope(envelopeId) {
 }
 
 /**
- * Embedded signing URL (in-person mode). Single use, ~5 min.
+ * Correct one recipient of a sent envelope who has not signed yet (PUT
+ * /recipients): the company's countersignature handed to another staff user
+ * (R3-04). Keeping the recipientId and clientUserId keeps it the same
+ * embedded signer of this app, now under the new name and email. DocuSign
+ * refuses the change once that recipient has signed, and reports a refusal
+ * either as an error status or as errorDetails in a 200 answer; both throw.
  * @param {string} envelopeId
- * @param {{recipientId: string, name: string, email: string, clientUserId: string, returnUrl: string}} a
+ * @param {{recipientId: string, name: string, email: string, clientUserId: string}} r
+ * @returns {Promise<void>}
+ */
+async function updateSigner(envelopeId, { recipientId, name, email, clientUserId }) {
+  requireConfigured();
+  let d;
+  try {
+    d = await api('put', `/envelopes/${enc(envelopeId)}/recipients`, {
+      data: { signers: [{ recipientId: String(recipientId), name, email, clientUserId }] },
+    });
+  } catch (err) {
+    throw wrapApiError(err, 'recipient update');
+  }
+  const results = (d && Array.isArray(d.recipientUpdateResults) && d.recipientUpdateResults) || [];
+  const refused = results.find((r) => r && r.errorDetails && r.errorDetails.errorCode && r.errorDetails.errorCode !== 'SUCCESS');
+  if (refused) {
+    const det = refused.errorDetails;
+    const e = contractError('envelope_failed', `DocuSign recipient update failed (${det.errorCode}${det.message ? `: ${det.message}` : ''})`);
+    e.docusignErrorCode = det.errorCode;
+    throw e;
+  }
+}
+
+/**
+ * Embedded signing URL (in person, app delivery, the company's
+ * countersignature). Single use, ~5 min; always opened top-level (the app
+ * sends X-Frame-Options DENY, so never in an iframe).
+ * authenticationMethod records how WE identified the signer before asking:
+ * 'none' at the tablet in person (staff are there), 'email' for a remote
+ * signer who arrived through the personal link we emailed them, 'password'
+ * for the company's representative signed in to this app.
+ * @param {string} envelopeId
+ * @param {{recipientId: string, name: string, email: string, clientUserId: string, returnUrl: string,
+ *   authenticationMethod?: 'none'|'email'|'password'}} a
  * @returns {Promise<{url: string}>}
  */
-async function createRecipientView(envelopeId, { recipientId, name, email, clientUserId, returnUrl }) {
+async function createRecipientView(envelopeId, { recipientId, name, email, clientUserId, returnUrl, authenticationMethod = 'none' }) {
   requireConfigured();
   let d;
   try {
     d = await api('post', `/envelopes/${enc(envelopeId)}/views/recipient`, {
       data: {
         returnUrl,
-        authenticationMethod: 'none',
+        authenticationMethod: ['email', 'password'].includes(authenticationMethod) ? authenticationMethod : 'none',
         email,
         userName: name,
         clientUserId,
@@ -675,14 +789,22 @@ function normaliseConnectPayload(body) {
 }
 
 /**
- * Read the monitoring package the primary purchaser chose. Prefers the
+ * Read the monitoring plan the primary purchaser chose. Prefers the
  * recipients' radioGroupTabs (selected === 'true'), falls back to form_data
- * (group reported under its groupName).
- * @param {{recipients?: {signers?: object[]}, formData?: {formData?: object[], recipientFormData?: object[]}}} a
- * @returns {{package: 'basic'|'smart'|null, source: 'tabs'|'form_data'|null, raw: string|null}}
- *          raw = the selected value even when it isn't a valid package
+ * (group reported under its groupName). Only the keys this agreement offered
+ * count (§2.2): `allowed` = offer.offeredKeys(contract) (an array) or a
+ * predicate; default = any catalog key (pricing.isValidPackage).
+ * @param {{recipients?: {signers?: object[]}, formData?: {formData?: object[], recipientFormData?: object[]},
+ *   allowed?: string[]|((key: string) => boolean)}} a
+ * @returns {{package: string|null, source: 'tabs'|'form_data'|null, raw: string|null}}
+ *          raw = the selected value even when it isn't an allowed key
  */
-function extractPackageChoice({ recipients, formData } = {}) {
+function extractPackageChoice({ recipients, formData, allowed } = {}) {
+  const isAllowed = Array.isArray(allowed)
+    ? (k) => allowed.includes(k)
+    : typeof allowed === 'function'
+      ? (k) => Boolean(allowed(k))
+      : isValidPackage;
   let raw = null;
   for (const s of (recipients && recipients.signers) || []) {
     const groups = (s.tabs && s.tabs.radioGroupTabs) || [];
@@ -691,7 +813,7 @@ function extractPackageChoice({ recipients, formData } = {}) {
       const sel = (g.radios || []).find((r) => String(r.selected) === 'true');
       if (sel) {
         raw = String(sel.value || '');
-        if (isValidPackage(raw)) return { package: raw, source: 'tabs', raw };
+        if (isAllowed(raw)) return { package: raw, source: 'tabs', raw };
       }
     }
   }
@@ -704,7 +826,7 @@ function extractPackageChoice({ recipients, formData } = {}) {
     for (const f of l) {
       if (f && f.name === PACKAGE_GROUP && f.value) {
         const v = String(f.value);
-        if (isValidPackage(v)) return { package: v, source: 'form_data', raw: v };
+        if (isAllowed(v)) return { package: v, source: 'form_data', raw: v };
         if (raw == null) raw = v;
       }
     }
@@ -722,6 +844,8 @@ module.exports = {
   verifyDocusign,
   buildEventNotification,
   buildEnvelopeDefinition,
+  envelopeWording,
+  planRows,
   createEnvelope,
   getEnvelope,
   getRecipientsWithTabs,
@@ -732,6 +856,7 @@ module.exports = {
   downloadCertificate,
   voidEnvelope,
   resendEnvelope,
+  updateSigner,
   createRecipientView,
   verifyConnectHmac,
   normaliseConnectPayload,

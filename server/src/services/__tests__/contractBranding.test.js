@@ -19,6 +19,12 @@ const settingsRouter = require('../../routes/settings');
 const brandRouter = require('../../routes/brand');
 const bootstrap = require('../../scripts/stripeBootstrap');
 const { Binary } = require('mongoose').mongo;
+const zlib = require('zlib');
+const templateDefaults = require('../contracts/templateDefaults');
+const documentPdf = require('../contracts/documentPdf');
+const agreementPdf = require('../contracts/agreementPdf');
+const templates = require('../contracts/templates');
+const emails = require('../contracts/emails');
 
 const { validateAlarmInput, alarmView, emailView, sniffImage, svgProblems } = settingsRouter;
 // The signing-form capability is read from signers.js; pin it per test so the
@@ -401,7 +407,7 @@ t('alarmView reflects stored values, a configured price list and the logo versio
     pricing.resetToDefaults();
   }
 });
-t('signableKeys reads signers.ANCHORS: the static basic / smart anchors today, null once ANCHORS.packageFor(key) exists', () => {
+t('signableKeys reads signers.ANCHORS: null (any plan) while ANCHORS.packageFor(n) places the row radios, else the two original keys', () => {
   const keys = settingsRouter.signableKeys();
   const { ANCHORS } = require('../contracts/signers');
   if (typeof ANCHORS.packageFor === 'function') assert.strictEqual(keys, null);
@@ -419,7 +425,7 @@ t('emailView: one entry per visible module, exactly provider / configured / from
     const checked = new Date('2026-12-15T10:00:00Z');
     const s = {
       email: { provider: 'resend' }, // deprecated: ignored
-      emailFromName: 'Mariyam Amir - Treasure Hill',
+      emailFromName: 'Office Example',
       smtpHealth: { ok: true, checkedAt: checked, message: 'SMTP connection OK' },
       resendHealth: { ok: false, checkedAt: null, message: '' },
       alarm: { brand: { companyName: 'Acme Security' } },
@@ -430,7 +436,7 @@ t('emailView: one entry per visible module, exactly provider / configured / from
       provider: 'smtp',
       configured: true,
       from: 'ops@example.com',
-      fromName: 'Mariyam Amir - Treasure Hill',
+      fromName: 'Office Example',
       health: { ok: true, checkedAt: checked, message: 'SMTP connection OK' },
     });
     assert.deepStrictEqual(both.monitoring, {
@@ -929,6 +935,188 @@ t('persistPriceIds (via _deps): no DB → note; stored rows → one positional u
 });
 
 
+group('monitoring centre certification (R6-08)');
+t('cleanCertification: one line, at most 200 characters, no final period; anything but text is blank', () => {
+  const { cleanCertification } = templateDefaults;
+  assert.strictEqual(cleanCertification('  listed by ULC for residential\n intrusion   alarm monitoring under CAN/ULC-S301.  '), 'listed by ULC for residential intrusion alarm monitoring under CAN/ULC-S301');
+  assert.strictEqual(cleanCertification('listed by ULC...'), 'listed by ULC');
+  assert.strictEqual(cleanCertification('x'.repeat(250)).length, 200);
+  for (const v of [undefined, null, 42, {}, ['a'], '', '   ', '.']) assert.strictEqual(cleanCertification(v), '', String(v));
+});
+t('resolveBrand carries it cleaned, blank by default (the agreement then says nothing about certification)', () => {
+  assert.strictEqual(templateDefaults.resolveBrand(null).monitoringCentreCertification, '');
+  assert.strictEqual(templateDefaults.resolveBrand({ alarm: { brand: { monitoringCentreCertification: 42 } } }).monitoringCentreCertification, '');
+  const b = templateDefaults.resolveBrand({ alarm: { brand: { monitoringCentreCertification: ' listed by ULC under CAN/ULC-S301. ' } } });
+  assert.strictEqual(b.monitoringCentreCertification, 'listed by ULC under CAN/ULC-S301');
+});
+
+// A small RGBA PNG (8-bit, colour type 6) written with one scanline filter,
+// so the decoder behind logoInk is checked against every filter type.
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(zlib.crc32(body) >>> 0);
+  return Buffer.concat([len, body, crc]);
+}
+function makePng(w, h, pixel, filter = 0) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const stride = w * 4;
+  const rows = [];
+  let prev = Buffer.alloc(stride);
+  for (let y = 0; y < h; y += 1) {
+    const line = Buffer.alloc(stride);
+    for (let x = 0; x < w; x += 1) Buffer.from(pixel(x, y)).copy(line, x * 4);
+    const out = Buffer.alloc(stride + 1);
+    out[0] = filter;
+    for (let i = 0; i < stride; i += 1) {
+      const a = i >= 4 ? line[i - 4] : 0;
+      const b = prev[i];
+      const c = i >= 4 ? prev[i - 4] : 0;
+      let p = 0;
+      if (filter === 1) p = a;
+      else if (filter === 2) p = b;
+      else if (filter === 3) p = (a + b) >> 1;
+      else if (filter === 4) {
+        const q = a + b - c;
+        const [pa, pb, pc] = [Math.abs(q - a), Math.abs(q - b), Math.abs(q - c)];
+        p = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      out[i + 1] = (line[i] - p) & 0xff;
+    }
+    rows.push(out);
+    prev = line;
+  }
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', zlib.deflateSync(Buffer.concat(rows))), pngChunk('IEND', Buffer.alloc(0))]);
+}
+// A wordmark: a bar of ink in the middle of a see-through (or opaque) canvas.
+const inBar = (x, y) => y > 10 && y < 30 && x > 10 && x < 110;
+const DARK_LOGO = makePng(120, 40, (x, y) => (inBar(x, y) ? [20, 30, 40, 255] : [0, 0, 0, 0]));
+const LIGHT_LOGO = makePng(120, 40, (x, y) => (inBar(x, y) ? [250, 250, 250, 255] : [0, 0, 0, 0]));
+const OPAQUE_LOGO = makePng(120, 40, (x, y) => (inBar(x, y) ? [20, 30, 40, 255] : [255, 255, 255, 255]));
+const NAVY = '#0F1E2E';
+
+group('the logo on the dark band (R4-08, R6-10)');
+t('logoInk: see-through share and an ink histogram for a PNG; the same for every scanline filter; null for a JPEG, junk or nothing', () => {
+  const p = templateDefaults.logoInk(DARK_LOGO);
+  assert.ok(p.clear > 0.5 && p.clear < 0.7, `clear ${p.clear}`);
+  assert.strictEqual(p.ink.length, 64);
+  assert.ok(Math.abs(p.ink.reduce((a, b) => a + b, 0) - 1) < 1e-9, 'shares add up to 1');
+  const gradient = (filter) => makePng(120, 40, (x, y) => (inBar(x, y) ? [20 + x, 30 + y, 40, 255] : [0, 0, 0, 0]), filter);
+  const base = JSON.stringify(templateDefaults.logoInk(gradient(0)));
+  for (const f of [1, 2, 3, 4]) assert.strictEqual(JSON.stringify(templateDefaults.logoInk(gradient(f))), base, `filter ${f}`);
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xd9]);
+  for (const v of [jpeg, Buffer.from('not an image'), Buffer.alloc(0), null, 'x', DARK_LOGO.subarray(0, 40)]) assert.strictEqual(templateDefaults.logoInk(v), null);
+});
+t('logoNeedsPlate: a see-through logo with dark lettering gets the white plate on a dark band; a light, opaque or unreadable logo does not; nor on a light band', () => {
+  const { logoNeedsPlate, logoInk, PLATE_COLOR } = templateDefaults;
+  assert.strictEqual(PLATE_COLOR, '#FFFFFF');
+  assert.strictEqual(logoNeedsPlate(DARK_LOGO, '#0B0B0B'), true);
+  assert.strictEqual(logoNeedsPlate(DARK_LOGO, NAVY), true);
+  assert.strictEqual(logoNeedsPlate(logoInk(DARK_LOGO), NAVY), true, 'a logoInk profile works too (emails)');
+  assert.strictEqual(logoNeedsPlate(DARK_LOGO, '#E8EEF5'), false, 'dark lettering reads on a light band');
+  assert.strictEqual(logoNeedsPlate(LIGHT_LOGO, NAVY), false);
+  assert.strictEqual(logoNeedsPlate(OPAQUE_LOGO, NAVY), false, 'an opaque logo brings its own background');
+  for (const v of [null, undefined, Buffer.from('junk'), { clear: 0.5 }, { clear: 0.5, ink: [1] }]) assert.strictEqual(logoNeedsPlate(v, NAVY), false);
+  assert.strictEqual(logoNeedsPlate(DARK_LOGO, 'not a colour'), true, 'a bad band colour falls back to the default dark');
+});
+t('the bundled logo is light: it stays on the band without a plate', async () => {
+  const bundled = await branding.getLogoBuffer();
+  assert.ok(templateDefaults.logoInk(bundled), 'the bundled PNG can be read');
+  assert.strictEqual(templateDefaults.logoNeedsPlate(bundled, '#0B0B0B'), false);
+});
+t('accentOn: the brand colour when it reads on the background, else mixed toward white (dark backgrounds) or black (light ones) until it does', () => {
+  const { accentOn, contrastRatio } = templateDefaults;
+  assert.strictEqual(accentOn('#F5A800', '#0B0B0B'), '#F5A800', 'amber on near-black stays amber');
+  const blue = accentOn('#1F6FB2', NAVY);
+  assert.notStrictEqual(blue, '#1F6FB2');
+  assert.ok(contrastRatio(blue, NAVY) >= 4.5, `${blue} on navy`);
+  assert.ok(contrastRatio('#1F6FB2', NAVY) < 4.5, 'the plain blue would not read');
+  const onWhite = accentOn('#F5A800', '#FFFFFF');
+  assert.ok(contrastRatio(onWhite, '#FFFFFF') >= 4.5 && onWhite !== '#F5A800', `${onWhite} on white`);
+  const same = accentOn('#0B0B0B', '#0B0B0B');
+  assert.ok(contrastRatio(same, '#0B0B0B') >= 4.5 && templateDefaults.luminance(same) > templateDefaults.luminance('#0B0B0B'), `the band colour itself becomes a lighter grey (${same})`);
+  assert.ok(contrastRatio(accentOn('bad', 'worse'), '#0B0B0B') >= 4.5, 'bad input falls back to the defaults');
+  assert.ok(contrastRatio(accentOn('#1F6FB2', NAVY, 3), NAVY) >= 3);
+});
+t('makeTheme: primaryOnDark is the primary readable on the dark colour', () => {
+  assert.strictEqual(documentPdf.makeTheme({ primaryColor: '#F5A800', darkColor: '#0B0B0B' }).primaryOnDark, '#F5A800');
+  const th = documentPdf.makeTheme({ primaryColor: '#1F6FB2', darkColor: NAVY });
+  assert.strictEqual(th.primary, '#1F6FB2');
+  assert.ok(templateDefaults.contrastRatio(th.primaryOnDark, NAVY) >= 4.5);
+});
+t('logoPlacement: the logo fits its box (centred or left); with a plate the padding stays inside the box and the plate surrounds the logo', () => {
+  const box = { x: 40, y: 20, w: 200, h: 50 };
+  const img = { width: 400, height: 100 };
+  const bare = documentPdf.logoPlacement(img, box);
+  assert.deepStrictEqual([bare.w, bare.h, bare.x, bare.y, bare.plate], [200, 50, 40, 20, null]);
+  const tall = documentPdf.logoPlacement({ width: 100, height: 100 }, box);
+  assert.deepStrictEqual([tall.w, tall.h, tall.x, tall.y], [50, 50, 115, 20], 'centred');
+  assert.strictEqual(documentPdf.logoPlacement({ width: 100, height: 100 }, box, { align: 'left' }).x, 40);
+  const plated = documentPdf.logoPlacement(img, box, { plate: true });
+  const pad = 7; // 14% of the 50 pt box, kept between 4 and 8
+  assert.deepStrictEqual([plated.w, plated.h], [144, 50 - pad * 2], 'the padding comes out of the box');
+  const { plate } = plated;
+  assert.deepStrictEqual([plate.x, plate.w, plate.h, plate.r], [plated.x - pad, plated.w + pad * 2, plated.h + pad * 2, 6]);
+  assert.strictEqual(plate.y, plated.y - pad);
+  assert.ok(plate.x >= box.x && plate.y >= box.y && plate.x + plate.w <= box.x + box.w + 1e-9 && plate.y + plate.h <= box.y + box.h + 1e-9, 'inside the box');
+  assert.deepStrictEqual(documentPdf.logoPlacement(null, box).w, 200, 'no size → the box');
+});
+
+// pdfkit writes the plate as a filled white path right before the image.
+const PLATE_BEFORE_IMAGE = /1 1 1 scn\nf\nq\n[^\n]+ cm\n\/I\d+ Do/;
+const firstStream = (buf) => buf.toString('latin1').match(/stream\r?\n([\s\S]*?)\r?\nendstream/)[1];
+const SETTING_NAVY = { alarm: { brand: { companyName: 'Acme Alarms', legalName: 'Acme Alarms Ltd.', primaryColor: '#1F6FB2', darkColor: NAVY }, taxLabel: 'HST', taxBps: 1300 } };
+const AGREEMENT = {
+  _id: '6560a0000000000000000001',
+  number: 'GA-2026-00006',
+  clientType: 'lot',
+  signingMode: 'remote',
+  property: { address: '12 Example Street, Anytown ON' },
+  purchasers: [{ role: 'buyer', name: 'Jane Example', email: 'jane@example.com', signs: true }],
+};
+t('the agreement band: a dark see-through logo is drawn on the white plate, a light one straight on the band', async () => {
+  const draw = async (logo) => firstStream(await agreementPdf.buildAgreementPdf(agreementPdf.agreementData(AGREEMENT, { setting: SETTING_NAVY, logo }), { compress: false }));
+  const dark = await draw(DARK_LOGO);
+  assert.match(dark, PLATE_BEFORE_IMAGE);
+  const light = await draw(LIGHT_LOGO);
+  assert.match(light, /\/I\d+ Do/, 'the logo is drawn');
+  assert.doesNotMatch(light, PLATE_BEFORE_IMAGE);
+});
+t('document headers (code sheet, welcome packet cover): the same plate rule', async () => {
+  const contract = templates.sampleContract();
+  const codes = templates.sampleCodes();
+  for (const key of ['code_sheet', 'welcome_packet']) {
+    const tpl = templateDefaults.defaultTemplate(key);
+    const draw = async (logo) => firstStream(await templates.renderDocumentTemplate(tpl, { contract, setting: SETTING_NAVY, codes, logo, meta: { compress: false } }));
+    assert.match(await draw(DARK_LOGO), PLATE_BEFORE_IMAGE, key);
+    const light = await draw(LIGHT_LOGO);
+    assert.match(light, /\/I\d+ Do/, `${key}: the logo is drawn`);
+    assert.doesNotMatch(light, PLATE_BEFORE_IMAGE, key);
+  }
+});
+t('emails: emailLogoFrom carries the ink profile; brandLayout puts a dark logo in a white cell, a light one straight on the header', () => {
+  const dark = emails.emailLogoFrom({ buffer: DARK_LOGO, sha256: 'a'.repeat(64) }, { appUrl: 'https://portal.example.com' });
+  assert.deepStrictEqual([dark.width, dark.height], [144, 48]);
+  assert.deepStrictEqual(dark.ink, templateDefaults.logoInk(DARK_LOGO));
+  const light = emails.emailLogoFrom({ buffer: LIGHT_LOGO, sha256: 'b'.repeat(64) }, { appUrl: 'https://portal.example.com' });
+  const brand = templateDefaults.resolveBrand(SETTING_NAVY);
+  const plated = emails.brandLayout('<p>Hello</p>', { brand, logo: dark });
+  assert.ok(plated.includes('<td bgcolor="#FFFFFF" style="background:#FFFFFF;padding:8px 12px;border-radius:6px;"><img src="https://portal.example.com/'), 'white cell around the logo');
+  assert.ok(plated.includes(`<td bgcolor="${NAVY}" style="background:${NAVY};padding:12px 32px;`), 'a slimmer header around the plate');
+  const bare = emails.brandLayout('<p>Hello</p>', { brand, logo: light });
+  assert.ok(!bare.includes('padding:8px 12px;border-radius:6px;'), 'no plate for a light logo');
+  assert.ok(bare.includes(`<td bgcolor="${NAVY}" style="background:${NAVY};padding:20px 32px;`) && bare.includes('<img src="https://portal.example.com/'));
+  const legacy = emails.brandLayout('<p>Hello</p>', { brand, logo: { url: dark.url, width: 144, height: 48 } });
+  assert.ok(!legacy.includes('padding:8px 12px;border-radius:6px;'), 'no ink profile (older caller) → as before');
+});
+
 group('settings routes over HTTP (stubbed models)');
 const Setting = require('../../models/Setting');
 const BrandAsset = require('../../models/BrandAsset');
@@ -964,7 +1152,8 @@ function stubModels() {
     return { deletedCount: 1 };
   };
   BrandAsset.findOne = () => ({ select: () => ({ lean: async () => (routeState.asset ? { sha256: routeState.asset.sha256 } : null) }) });
-  AlarmContract.distinct = async () => routeState.inUse;
+  // inUse: the same list for every distinct() call, or (field, filter) => list.
+  AlarmContract.distinct = async (field, filter) => (typeof routeState.inUse === 'function' ? routeState.inUse(field, filter) : routeState.inUse);
   AlarmContract.exists = async () => (routeState.assigned ? { _id: 'x' } : null);
 }
 function restoreModels() {
@@ -1118,6 +1307,37 @@ t('PATCH /alarm/brand: validation 400, otherwise merged brand in the view', asyn
   assert.strictEqual(ok.body.logoCustom, false);
   assert.strictEqual(routeState.doc.alarm.brand.companyName, 'Acme Security');
 });
+t('PATCH /alarm/brand: the monitoring centre certification (R6-08) is checked, cleaned, shown in the view and clears the legal confirmation when it changes', async () => {
+  const notText = await request('PATCH', '/api/settings/alarm/brand', { json: { monitoringCentreCertification: 42 } });
+  assert.strictEqual(notText.status, 400);
+  assert.strictEqual(notText.body.field, 'monitoringCentreCertification');
+  const long = await request('PATCH', '/api/settings/alarm/brand', { json: { monitoringCentreCertification: 'x'.repeat(201) } });
+  assert.strictEqual(long.status, 400);
+  assert.strictEqual(long.body.field, 'monitoringCentreCertification');
+  assert.ok(!routeState.doc.alarm.brand.monitoringCentreCertification, 'nothing stored on a 400');
+  routeState.doc.alarm.legalDetailsConfirmedAt = new Date('2026-12-01T12:00:00Z');
+  routeState.doc.alarm.legalDetailsConfirmedBy = 'Tester';
+  const ok = await quiet(() => request('PATCH', '/api/settings/alarm/brand', { json: { monitoringCentreCertification: '  listed by ULC for residential intrusion\nalarm monitoring under CAN/ULC-S301.  ' } }));
+  assert.strictEqual(ok.status, 200, JSON.stringify(ok.body).slice(0, 300));
+  const cleaned = 'listed by ULC for residential intrusion alarm monitoring under CAN/ULC-S301';
+  assert.strictEqual(routeState.doc.alarm.brand.monitoringCentreCertification, cleaned);
+  assert.strictEqual(ok.body.brand.monitoringCentreCertification, cleaned);
+  assert.strictEqual(ok.body.brandDefaults.monitoringCentreCertification, '');
+  assert.strictEqual(ok.body.legal.confirmed, false, 'the agreement wording changed: confirm again');
+  // The same value again is no change: the confirmation stays.
+  routeState.doc.alarm.legalDetailsConfirmedAt = new Date('2026-12-02T12:00:00Z');
+  const same = await quiet(() => request('PATCH', '/api/settings/alarm/brand', { json: { monitoringCentreCertification: `${cleaned}.` } }));
+  assert.strictEqual(same.status, 200);
+  assert.strictEqual(same.body.legal.confirmed, true);
+  // Blank (or null) clears it, and that is a change again.
+  const cleared = await quiet(() => request('PATCH', '/api/settings/alarm/brand', { json: { monitoringCentreCertification: null } }));
+  assert.strictEqual(cleared.status, 200);
+  assert.strictEqual(routeState.doc.alarm.brand.monitoringCentreCertification, '');
+  assert.strictEqual(cleared.body.brand.monitoringCentreCertification, '');
+  assert.strictEqual(cleared.body.legal.confirmed, false);
+  const get = await request('GET', '/api/settings');
+  assert.strictEqual(get.body.alarm.brand.monitoringCentreCertification, '');
+});
 t('POST /alarm/brand/logo: sniffed types only, inert SVG only, 2 MB cap, stored + logoAsset set; DELETE resets', async () => {
   const png = fs.readFileSync(branding.LOGO_PATH);
   const gif = await request('POST', '/api/settings/alarm/brand/logo', { multipart: { filename: 'logo.png', type: 'image/png', data: Buffer.from('GIF89a' + 'x'.repeat(100)) } });
@@ -1223,7 +1443,10 @@ t('PATCH /alarm/packages: 400 on bad rows, 400 when the signing form cannot offe
     assert.strictEqual(used.status, 409);
     assert.strictEqual(used.body.error, 'invalid_state');
     assert.deepStrictEqual(used.body.inUse, ['smart']);
-    assert.ok(/disable instead of removing/.test(used.body.message));
+    // Named by its label, with advice the owner can follow (the plan is in the list).
+    assert.deepStrictEqual(used.body.inUseLabels, ['S']);
+    assert.ok(/^“S” is still used by existing contracts, so it cannot be removed\. Switch it off instead/.test(used.body.message), used.body.message);
+    assert.ok(!/[!—]/.test(used.body.message), used.body.message);
     routeState.inUse = [];
     const ok = await quiet(() =>
       request('PATCH', '/api/settings/alarm/packages', {
@@ -1252,6 +1475,138 @@ t('PATCH /alarm/packages: 400 on bad rows, 400 when the signing form cannot offe
     assert.strictEqual(view.body.alarm.warnings.length, 1, view.body.alarm.warnings.join(' | '));
     assert.ok(/"Smart" must stay enabled/.test(view.body.alarm.warnings[0]), view.body.alarm.warnings[0]);
   } finally {
+    settingsRouter._deps.signableKeys = savedSignable;
+    pricing.resetToDefaults();
+  }
+});
+t('PATCH /alarm/packages: custom plans on contracts never block a save (R4-01); plans an open agreement still offers cannot be removed', async () => {
+  const savedSignable = settingsRouter._deps.signableKeys;
+  try {
+    settingsRouter._deps.signableKeys = () => null;
+    const catalog = [{ key: 'basic', label: 'Basic monitoring', unitCents: 2499 }, { key: 'smart', label: 'Smart home monitoring', unitCents: 3299 }];
+    // A client signed a custom plan (c_ key, no Settings entry): it shows up
+    // as a contract package, in open offers and in a sent price table.
+    const calls = [];
+    routeState.inUse = (field, filter) => {
+      calls.push({ field, filter });
+      if (field === 'package') return ['c_abc123'];
+      if (field === 'offer.key') return ['basic', 'c_abc123', 'c_def456'];
+      if (field === 'priceTable.package') return ['basic', 'c_zzz999'];
+      return [];
+    };
+    const same = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1300, taxLabel: 'HST' } }));
+    assert.strictEqual(same.status, 200, JSON.stringify(same.body));
+    // A tax-only change is saved too.
+    const tax = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(tax.status, 200, JSON.stringify(tax.body));
+    assert.strictEqual(routeState.doc.alarm.taxBps, 1500);
+    assert.strictEqual(pricing.getTax().taxBps, 1500);
+    // Adding a plan is saved too.
+    const added = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: [...catalog, { key: 'seasonal', label: 'Cottage seasonal', unitCents: 1999 }], taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(added.status, 200, JSON.stringify(added.body));
+    assert.deepStrictEqual(added.body.packages.map((p) => p.key), ['basic', 'smart', 'seasonal']);
+    // The offer and price-table checks only look at open agreements.
+    const offerCall = calls.find((c) => c.field === 'offer.key');
+    assert.deepStrictEqual(offerCall.filter.status, { $in: ['draft', 'sent'] });
+    assert.strictEqual(offerCall.filter.offer.$elemMatch.source, 'catalog');
+    assert.deepStrictEqual(calls.find((c) => c.field === 'priceTable.package').filter, { status: 'sent' });
+    // Removing a catalog plan a sent agreement still offers is refused, by name.
+    routeState.inUse = (field) => (field === 'priceTable.package' ? ['c_zzz999', 'seasonal'] : field === 'package' ? ['c_abc123'] : []);
+    const removed = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(removed.status, 409, JSON.stringify(removed.body));
+    assert.deepStrictEqual(removed.body.inUse, ['seasonal']);
+    assert.deepStrictEqual(removed.body.inUseLabels, ['Cottage seasonal']);
+    assert.ok(/^“Cottage seasonal” is still used by existing contracts/.test(removed.body.message), removed.body.message);
+    assert.deepStrictEqual(routeState.doc.alarm.packages.map((p) => p.key), ['basic', 'smart', 'seasonal'], 'nothing was saved');
+    // Switching it off instead is saved.
+    const off = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: [...catalog, { key: 'seasonal', label: 'Cottage seasonal', unitCents: 1999, enabled: false }], taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(off.status, 200, JSON.stringify(off.body));
+    // Two plans in use are listed together.
+    routeState.inUse = (field) => (field === 'package' ? ['smart', 'basic'] : []);
+    const both = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: [{ key: 'other', label: 'Other', unitCents: 1000 }] } }));
+    assert.strictEqual(both.status, 409);
+    assert.deepStrictEqual(both.body.inUse, ['basic', 'smart']);
+    assert.ok(/^“Basic monitoring” and “Smart home monitoring” are still used by existing contracts, so they cannot be removed\. Switch them off instead/.test(both.body.message), both.body.message);
+  } finally {
+    routeState.inUse = [];
+    settingsRouter._deps.signableKeys = savedSignable;
+    pricing.resetToDefaults();
+  }
+});
+t('PATCH /alarm/packages: a new tax rate waits while sent or signed unpaid agreements show the current one (R4-01); the label and an unchanged rate always save', async () => {
+  const savedSignable = settingsRouter._deps.signableKeys;
+  try {
+    settingsRouter._deps.signableKeys = () => null;
+    const catalog = [{ key: 'basic', label: 'Basic monitoring', unitCents: 2499 }, { key: 'smart', label: 'Smart home monitoring', unitCents: 3299 }];
+    const calls = [];
+    let held = { sent: ['NW-2026-00013'], unpaid: ['NW-2026-00021', 'NW-2026-00017'] };
+    routeState.inUse = (field, filter) => {
+      calls.push({ field, filter });
+      if (field === 'package') return ['c_abc123']; // a custom plan never blocks
+      if (field !== 'number') return [];
+      if (filter.status === 'sent') return held.sent;
+      if (filter.status === 'awaiting_payment') return held.unpaid;
+      return [];
+    };
+    // The same rate with a new label: saved, and no agreement is looked up.
+    const label = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1300, taxLabel: 'Sales tax' } }));
+    assert.strictEqual(label.status, 200, JSON.stringify(label.body));
+    assert.strictEqual(routeState.doc.alarm.taxLabel, 'Sales tax');
+    assert.ok(!calls.some((c) => c.field === 'number'), 'an unchanged rate checks nothing');
+    // A new rate: refused with the agreements that show the current one, nothing saved.
+    const r = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(r.status, 409, JSON.stringify(r.body));
+    assert.strictEqual(r.body.error, 'invalid_state');
+    assert.strictEqual(r.body.field, 'taxBps');
+    assert.strictEqual(r.body.inUse, undefined, 'not a plan refusal: the form shows this message as it is');
+    assert.deepStrictEqual(r.body.agreements, ['NW-2026-00013', 'NW-2026-00017', 'NW-2026-00021']);
+    assert.deepStrictEqual(r.body.taxBps, { from: 1300, to: 1500 });
+    assert.strictEqual(
+      r.body.message,
+      'The tax rate cannot change from 13% to 15% yet: 1 sent agreement waiting for signature and 2 signed agreements waiting for payment show 13% (NW-2026-00013, NW-2026-00017 and NW-2026-00021), and their clients could not pay at 15%. Change the rate after they are paid, or cancel them first.'
+    );
+    assert.ok(!/[!—]/.test(r.body.message), r.body.message);
+    assert.strictEqual(routeState.doc.alarm.taxBps, 1300, 'nothing was saved');
+    assert.strictEqual(routeState.doc.alarm.taxLabel, 'Sales tax');
+    assert.strictEqual(pricing.getTax().taxBps, 1300);
+    // Sent agreements count by their printed rows, signed ones by the price
+    // they will be charged; live subscriptions and legacy rows without a price never count.
+    const sentCall = calls.find((c) => c.field === 'number' && c.filter.status === 'sent');
+    assert.deepStrictEqual(sentCall.filter.priceTable, { $elemMatch: { unitCents: { $gt: 0 }, taxBps: { $ne: 1500 } } });
+    const unpaidCall = calls.find((c) => c.field === 'number' && c.filter.status === 'awaiting_payment');
+    assert.deepStrictEqual(unpaidCall.filter['pricing.taxBps'], { $ne: 1500 });
+    assert.deepStrictEqual(unpaidCall.filter['pricing.unitCents'], { $gt: 0 });
+    assert.deepStrictEqual(unpaidCall.filter['billing.subscriptionId'], { $in: [null, ''] });
+    assert.ok(!calls.some((c) => c.field === 'number' && /active|past_due|unpaid/.test(JSON.stringify(c.filter.status))), 'live subscriptions are not checked');
+    // One agreement: the words follow.
+    held = { sent: [], unpaid: ['NW-2026-00021'] };
+    const one = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1350, taxLabel: 'HST' } }));
+    assert.strictEqual(one.status, 409);
+    assert.strictEqual(
+      one.body.message,
+      'The tax rate cannot change from 13% to 13.5% yet: 1 signed agreement waiting for payment shows 13% (NW-2026-00021), and that client could not pay at 13.5%. Change the rate after it is paid, or cancel it first.'
+    );
+    // Many: five numbers and a count.
+    held = { sent: ['NW-2026-00001', 'NW-2026-00002', 'NW-2026-00003', 'NW-2026-00004'], unpaid: ['NW-2026-00005', 'NW-2026-00006', 'NW-2026-00007'] };
+    const many = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(many.status, 409);
+    assert.ok(/show 13% \(NW-2026-00001, NW-2026-00002, NW-2026-00003, NW-2026-00004, NW-2026-00005 and 2 more\)/.test(many.body.message), many.body.message);
+    assert.strictEqual(many.body.agreements.length, 7);
+    // Once they are paid or cancelled, the new rate is saved and goes live.
+    held = { sent: [], unpaid: [] };
+    const saved = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxBps: 1500, taxLabel: 'HST' } }));
+    assert.strictEqual(saved.status, 200, JSON.stringify(saved.body));
+    assert.strictEqual(routeState.doc.alarm.taxBps, 1500);
+    assert.strictEqual(pricing.getTax().taxBps, 1500);
+    // A form without the rate keeps it and checks nothing.
+    calls.length = 0;
+    held = { sent: ['NW-2026-00013'], unpaid: [] };
+    const noRate = await quiet(() => request('PATCH', '/api/settings/alarm/packages', { json: { packages: catalog, taxLabel: 'HST' } }));
+    assert.strictEqual(noRate.status, 200, JSON.stringify(noRate.body));
+    assert.strictEqual(routeState.doc.alarm.taxBps, 1500);
+    assert.ok(!calls.some((c) => c.field === 'number'));
+  } finally {
+    routeState.inUse = [];
     settingsRouter._deps.signableKeys = savedSignable;
     pricing.resetToDefaults();
   }

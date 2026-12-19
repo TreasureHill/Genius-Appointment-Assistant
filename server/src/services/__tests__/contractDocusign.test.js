@@ -90,12 +90,12 @@ t('three buyers → sequential routing 1..3, only the first owns the package', (
 
 t('a couple sharing one inbox both sign; the same person twice is deduped', () => {
   const s = signers.buildSigners([
-    P('Esmat Shafiee', 'home@x.com'),
-    P('Orang Cheshmehkhezr', 'HOME@x.com'),
-    P('  esmat   shafiee ', 'home@x.com'),
+    P('Jane Example', 'home@x.com'),
+    P('John Example', 'HOME@x.com'),
+    P('  jane   example ', 'home@x.com'),
   ]);
   assert.strictEqual(s.length, 2);
-  assert.deepStrictEqual(s.map((x) => x.name), ['Esmat Shafiee', 'Orang Cheshmehkhezr']);
+  assert.deepStrictEqual(s.map((x) => x.name), ['Jane Example', 'John Example']);
   assert.strictEqual(s[1].email, 'home@x.com');
 });
 
@@ -130,11 +130,21 @@ t('signerKey: case and whitespace insensitive', () => {
 // ===========================================================================
 group('buildEventNotification / buildEnvelopeDefinition');
 
+// A lot client with the two-row price table the agreement PDF printed: two
+// rows = a plan to choose, so recipient 1 gets one radio per row.
+const PRICE_ROWS = [
+  { package: 'basic', label: 'Basic monitoring', unitCents: 2500, taxBps: 1300, taxCents: 325, totalCents: 2825 },
+  { package: 'smart', label: 'Smart monitoring', unitCents: 3500, taxBps: 1300, taxCents: 455, totalCents: 3955 },
+];
 const contract = {
   _id: '6560a0000000000000000001',
   number: 'GA-2026-00006',
-  property: { projectName: 'SERENO BUILDING CORP', lotNumber: '0006' },
+  clientType: 'lot',
+  property: { projectName: 'Example Heights', lotNumber: '0006' },
+  priceTable: PRICE_ROWS,
 };
+// A fictional brand: the subject and the carbon copy are named after it.
+const BRAND = { alarm: { brand: { companyName: 'Acme Alarms' } } };
 
 t('eventNotification is JSON SIM with includeData inside eventData and no legacy arrays', () => {
   const n = docusign.buildEventNotification('https://app.example.com/api/webhooks/docusign');
@@ -154,8 +164,15 @@ t('default URL is APP_URL + /api/webhooks/docusign', () => {
 });
 
 function definition(opts = {}) {
-  const list = signers.buildSigners([P('Esmat Shafiee', 'home@x.com'), P('Orang Cheshmehkhezr', 'home@x.com')], opts);
-  return docusign.buildEnvelopeDefinition({ contract, pdf: Buffer.from('%PDF-1.3 test'), signers: list, ccEmail: opts.cc });
+  const list = signers.buildSigners([P('Jane Example', 'home@x.com'), P('John Example', 'home@x.com')], opts);
+  return docusign.buildEnvelopeDefinition({
+    contract: opts.contract || contract,
+    pdf: Buffer.from('%PDF-1.3 test'),
+    signers: list,
+    ccEmail: opts.cc,
+    priceTable: opts.priceTable,
+    setting: 'setting' in opts ? opts.setting : BRAND,
+  });
 }
 
 t('envelope: sent, one PDF document, contractId custom field, subject ≤ 100', () => {
@@ -164,7 +181,9 @@ t('envelope: sent, one PDF document, contractId custom field, subject ≤ 100', 
   assert.strictEqual(d.documents.length, 1);
   assert.strictEqual(d.documents[0].documentId, '1');
   assert.strictEqual(Buffer.from(d.documents[0].documentBase64, 'base64').toString(), '%PDF-1.3 test');
-  assert.strictEqual(d.emailSubject, 'Genius Alarm Monitoring Agreement – Lot 0006, SERENO BUILDING CORP');
+  assert.strictEqual(d.emailSubject, 'Acme Alarms alarm monitoring agreement – Lot 0006, Example Heights');
+  assert.ok(d.emailBlurb.startsWith('Please review your Acme Alarms alarm monitoring agreement, choose your monitoring plan and sign it.'));
+  assert.ok(d.emailBlurb.endsWith('If anything is wrong, do not sign — reply to this email.'));
   const f = d.customFields.textCustomFields.find((x) => x.name === 'contractId');
   assert.strictEqual(f.value, contract._id);
   assert.strictEqual(f.show, 'false');
@@ -208,7 +227,37 @@ t('signers: sequential string routing, anchors fail loudly, radio group on recip
     assert.strictEqual(r.anchorUnits, 'pixels');
     assert.strictEqual(r.selected, undefined); // nothing preselected
   }
-  assert.deepStrictEqual(g[0].radios.map((r) => r.anchorString), ['\\gpkb\\', '\\gpks\\']);
+  // Radio n sits on the PDF's plan anchor n (agreementPdf.planAnchor).
+  assert.deepStrictEqual(g[0].radios.map((r) => r.anchorString), ['\\gpk1\\', '\\gpk2\\']);
+  assert.deepStrictEqual(g[0].radios.map((r) => r.anchorString), [signers.ANCHORS.packageFor(1), signers.ANCHORS.packageFor(2)]);
+});
+
+t('a custom plan row gets a radio like a catalog row; one row (a fixed plan) gets no radios', () => {
+  const custom = definition({ priceTable: [PRICE_ROWS[0], { ...PRICE_ROWS[1], package: 'c_gold01', label: 'Gold' }] });
+  const radios = custom.recipients.signers[0].tabs.radioGroupTabs[0].radios;
+  assert.deepStrictEqual(radios.map((r) => [r.value, r.anchorString]), [
+    ['basic', '\\gpk1\\'],
+    ['c_gold01', '\\gpk2\\'],
+  ]);
+  const fixed = definition({ priceTable: [PRICE_ROWS[0]] });
+  for (const s of fixed.recipients.signers) assert.strictEqual(s.tabs.radioGroupTabs, undefined);
+  // No plan to choose → the blurb does not ask for one.
+  assert.ok(fixed.emailBlurb.startsWith('Please review your Acme Alarms alarm monitoring agreement and sign it.'));
+});
+
+t('subject and blurb from Settings with {{company}} / {{property}}; a custom client is named by its address', () => {
+  const setting = {
+    alarm: {
+      brand: { companyName: 'Acme Alarms' },
+      docusignSubject: '{{company}}: your agreement for {{property}} {{unknown}}',
+      docusignBlurb: 'Hello from {{company}}.',
+    },
+  };
+  const d = definition({ setting });
+  assert.strictEqual(d.emailSubject, 'Acme Alarms: your agreement for Lot 0006, Example Heights');
+  assert.strictEqual(d.emailBlurb, 'Hello from Acme Alarms. If anything is wrong, do not sign — reply to this email.');
+  const customClient = { ...contract, clientType: 'custom', property: { address: '1 Example Street', city: 'Toronto' } };
+  assert.strictEqual(definition({ contract: customClient }).emailSubject, 'Acme Alarms alarm monitoring agreement – 1 Example Street, Toronto');
 });
 
 t('in_person signers carry clientUserId', () => {
@@ -219,7 +268,7 @@ t('in_person signers carry clientUserId', () => {
 t('ccEmail → one carbon copy routed last; none without it', () => {
   const d = definition({ cc: 'Contracts@Example.com' });
   assert.deepStrictEqual(d.recipients.carbonCopies, [
-    { email: 'contracts@example.com', name: 'Genius Contracts', recipientId: '100', routingOrder: '3' },
+    { email: 'contracts@example.com', name: 'Acme Alarms', recipientId: '100', routingOrder: '3' },
   ]);
   assert.deepStrictEqual(definition().recipients.carbonCopies, []);
 });
@@ -334,7 +383,7 @@ t('userinfo: default account and its regional base_uri; DOCUSIGN_ACCOUNT_ID hono
     const a = await docusign.getAccount();
     assert.deepStrictEqual(a, {
       accountId: 'acc-0000',
-      accountName: 'Genius Smart Home',
+      accountName: 'Acme Alarms Ltd.',
       baseUri: 'https://ca.docusign.net',
       basePath: BASE,
     });
@@ -388,7 +437,7 @@ t('verifyDocusign ok → account name and base URI', async () => {
     const v = await docusign.verifyDocusign();
     assert.strictEqual(v.ok, true);
     assert.strictEqual(v.accountId, 'acc-0000');
-    assert.ok(v.message.includes('Genius Smart Home'));
+    assert.ok(v.message.includes('Acme Alarms Ltd.'));
   });
 });
 
@@ -520,14 +569,51 @@ t('void, resend (only unfinished signers) and the recipient view', async () => {
     assert.deepStrictEqual(put.data.signers.map((s) => s.recipientId), ['2']);
     const v = await docusign.createRecipientView('env-0001', {
       recipientId: '1',
-      name: 'Esmat Shafiee',
-      email: 'esmat@example.com',
+      name: 'Jane Example',
+      email: 'home@example.com',
       clientUserId: 'c-1',
       returnUrl: 'https://app/contracts/c/signing-return',
     });
     assert.strictEqual(v.url, 'https://demo.docusign.net/Signing/x');
     assert.strictEqual(calls.at(-1).data.authenticationMethod, 'none');
-    assert.strictEqual(calls.at(-1).data.userName, 'Esmat Shafiee');
+    assert.strictEqual(calls.at(-1).data.userName, 'Jane Example');
+    // An app-sent link proves the email ("email"); a staff countersignature
+    // is behind the app login ("password"); anything else is "none".
+    const view = (authenticationMethod) =>
+      docusign.createRecipientView('env-0001', {
+        recipientId: '1',
+        name: 'Jane Example',
+        email: 'home@example.com',
+        clientUserId: 'c-1',
+        returnUrl: 'x',
+        authenticationMethod,
+      });
+    await view('email');
+    assert.strictEqual(calls.at(-1).data.authenticationMethod, 'email');
+    await view('password');
+    assert.strictEqual(calls.at(-1).data.authenticationMethod, 'password');
+    await view('sms');
+    assert.strictEqual(calls.at(-1).data.authenticationMethod, 'none');
+  });
+});
+
+t('updateSigner (R3-04): PUT /recipients with the same recipientId and clientUserId; a refusal in a 200 answer or an error status throws envelope_failed', async () => {
+  await withStubs(async () => {
+    configure();
+    let answer = ok({ recipientUpdateResults: [{ recipientId: '3', errorDetails: { errorCode: 'SUCCESS', message: '' } }] });
+    const calls = fakeHttp(apiRoutes({ [`PUT ${BASE}/envelopes/env-0001/recipients`]: (cfg, all) => answer(cfg, all) }));
+    await docusign.updateSigner('env-0001', { recipientId: 3, name: 'Robin Example', email: 'robin@example.com', clientUserId: 'r3-c1' });
+    const put = calls.at(-1);
+    assert.strictEqual(put.method.toUpperCase(), 'PUT');
+    assert.deepStrictEqual(put.data, { signers: [{ recipientId: '3', name: 'Robin Example', email: 'robin@example.com', clientUserId: 'r3-c1' }] });
+    assert.strictEqual(put.params, undefined, 'no resend: an embedded signer is never emailed');
+    answer = ok({ recipientUpdateResults: [{ recipientId: '3', errorDetails: { errorCode: 'RECIPIENT_UPDATE_FAILED', message: 'Recipient has already signed' } }] });
+    await assert.rejects(
+      docusign.updateSigner('env-0001', { recipientId: '3', name: 'R', email: 'r@x.com', clientUserId: 'r3-c1' }),
+      (e) => e.code === 'envelope_failed' && /RECIPIENT_UPDATE_FAILED/.test(e.message) && e.docusignErrorCode === 'RECIPIENT_UPDATE_FAILED'
+    );
+    answer = fail(400, { errorCode: 'INVALID_REQUEST_PARAMETER', message: 'bad' });
+    await assert.rejects(docusign.updateSigner('env-0001', { recipientId: '3', name: 'R', email: 'r@x.com', clientUserId: 'r3-c1' }), (e) => e.code === 'envelope_failed');
   });
 });
 
@@ -574,6 +660,21 @@ t('extractPackageChoice on recipient fixtures', () => {
 // ===========================================================================
 group('planEnvelopeSync (pure)');
 
+// A paper agreement is recorded with the details a direct agreement states
+// (R6-02); the manual-signed route records who signed it for us as
+// companySigner before the upload runs.
+const PAPER_RECORDED = () => ({
+  signingDetails: {
+    place: 'Client home, Anytown',
+    solicitedBy: 'No one (you contacted us first)',
+    negotiatedBy: 'Sam Staff',
+    concludedBy: '',
+    representativeTitle: 'Sales representative',
+    negotiatedInPerson: false,
+  },
+  companySigner: { name: 'Sam Staff', title: 'Sales representative', signStatus: 'signed', signedAt: new Date('2026-10-20T12:00:00Z') },
+});
+
 const sentContract = () => ({
   _id: 'c1',
   number: 'GA-2026-00006',
@@ -583,8 +684,8 @@ const sentContract = () => ({
   signedAt: null,
   envelope: { id: 'env-0001', status: 'sent', sentAt: new Date('2026-11-01T14:00:00Z') },
   purchasers: [
-    { name: 'Esmat Shafiee', email: 'esmat@example.com', recipientId: '1', signStatus: 'sent' },
-    { name: 'Orang Cheshmehkhezr', email: 'esmat@example.com', recipientId: '2', signStatus: 'created' },
+    { name: 'Jane Example', email: 'home@example.com', recipientId: '1', signStatus: 'sent' },
+    { name: 'John Example', email: 'home@example.com', recipientId: '2', signStatus: 'created' },
   ],
 });
 
@@ -643,17 +744,43 @@ t('signers matched by email+name when recipientId is missing', () => {
 group('applyEnvelopeStatus / completeEnvelope (stubbed models)');
 
 // Shared stub set for the flow tests. Returns the recorded calls.
-function flowStubs({ contract: c, recipients = fixture('recipients-completed-smart.json'), claim = true }) {
-  const rec = { updates: [], events: [], alerts: [], docs: [], invites: [], upserts: [] };
+function flowStubs({ contract: c, recipients = fixture('recipients-completed-smart.json'), claim = true, inviteResults = null }) {
+  const rec = { updates: [], events: [], alerts: [], docs: [], invites: [], upserts: [], sends: [], tails: [], linked: [] };
+  // documents.* written by the flow show up in the later re-read, as they
+  // would in the database (the welcome waits for the stored signed PDF).
+  const documents = { ...(c.documents || {}) };
   stub(AlarmContract, 'findOne', () => q(c));
-  stub(AlarmContract, 'findById', () => q({ ...c, envelope: { ...c.envelope, status: 'completed' } }));
+  stub(AlarmContract, 'findById', () => q({ ...c, envelope: { ...c.envelope, status: 'completed' }, documents: { ...documents } }));
   stub(AlarmContract, 'findOneAndUpdate', (filter, update) => {
     rec.updates.push({ filter, update, op: 'findOneAndUpdate' });
     return q(claim ? { ...c, envelope: { ...c.envelope, status: 'completed' } } : null);
   });
   stub(AlarmContract, 'updateOne', async (filter, update) => {
     rec.updates.push({ filter, update, op: 'updateOne' });
+    for (const [k, v] of Object.entries((update && update.$set) || {})) {
+      if (k.startsWith('documents.')) documents[k.slice('documents.'.length)] = v;
+    }
     return { modifiedCount: 1 };
+  });
+  stub(ContractDocument, 'findById', () => q({ data: Buffer.from('%PDF-signed'), contentType: 'application/pdf' }));
+  // The alarm-account tail (contractDocuments, tested there), whether Alarm
+  // Monitoring email can go out (DocuSign delivery unless a test says so)
+  // and the portal re-link after a send.
+  stub(envelopeSync._deps, 'onContractCompleted', async (id) => {
+    rec.tails.push(String(id));
+    return { ok: true };
+  });
+  stub(envelopeSync._deps, 'monitoringEmailConfigured', () => false);
+  // Settings as on a fresh install (nothing published); a test that needs
+  // others stubs getSingleton again after this.
+  stub(Setting, 'getSingleton', async () => ({ alarm: {} }));
+  stub(portalTokens, 'linkExistingUsers', async (x) => {
+    rec.linked.push(x);
+    return { linked: 0 };
+  });
+  stub(emails, 'sendContractEmail', async (a) => {
+    rec.sends.push(a);
+    return { ok: true, messageId: `msg-${rec.sends.length}` };
   });
   stub(AlarmContract, 'refreshStatus', async () => ({ from: 'sent', to: 'awaiting_payment', changed: true }));
   stub(ContractDocument, 'findOneAndUpdate', (filter, update) => {
@@ -674,7 +801,7 @@ function flowStubs({ contract: c, recipients = fixture('recipients-completed-sma
   });
   stub(portalTokens, 'inviteContractUsers', async (x, o) => {
     rec.invites.push({ x, o });
-    return { sent: 1, results: [] };
+    return { sent: 1, results: inviteResults || [] };
   });
   stub(docusign, 'getEnvelope', async () => fixture('envelope-completed.json'));
   stub(docusign, 'getRecipientsWithTabs', async () => recipients);
@@ -699,7 +826,7 @@ t('unknown envelope → ignored (Connect still gets a 200)', async () => {
 
 t('completed envelope: CAS write, signer events, package smart, documents with sha256, portal users + welcome, milestone once', async () => {
   await withStubs(async () => {
-    const rec = flowStubs({ contract: sentContract() });
+    const rec = flowStubs({ contract: sentContract(), inviteResults: [{ email: 'home@example.com', ok: true, messageId: 'msg-w1' }] });
     const r = await envelopeSync.applyEnvelopeStatus('env-0001', { actor: 'docusign' });
     assert.deepStrictEqual(r, {
       ok: true,
@@ -707,6 +834,7 @@ t('completed envelope: CAS write, signer events, package smart, documents with s
       envelopeStatus: 'completed',
       status: 'awaiting_payment',
       changed: true,
+      signersChanged: true,
       completed: true,
     });
     const cas = rec.updates.find((u) => u.update.$set && u.update.$set['envelope.status'] === 'completed');
@@ -723,7 +851,18 @@ t('completed envelope: CAS write, signer events, package smart, documents with s
     assert.strictEqual(signed.sha256, crypto.createHash('sha256').update('%PDF-signed').digest('hex'));
     assert.strictEqual(rec.docs[0].filter.singleton, true);
     assert.strictEqual(rec.upserts.length, 1);
+    // The welcome goes once the signed PDF is stored (it carries the copy),
+    // and every welcome that went out is recorded as a copy (§7.5).
     assert.strictEqual(rec.invites.length, 1);
+    assert.strictEqual(rec.invites[0].x.documents.signed, 'doc-agreement_signed');
+    const copies = rec.updates.find((u) => u.update.$push && u.update.$push['documents.copies']);
+    assert.deepStrictEqual(
+      copies.update.$push['documents.copies'].$each.map((x) => [x.email, x.kind, x.messageId]),
+      [['home@example.com', 'welcome', 'msg-w1']]
+    );
+    const copySent = rec.updates.find((u) => u.update.$set && u.update.$set['documents.copySentAt']);
+    assert.strictEqual(copySent.filter['documents.copySentAt'], null);
+    assert.deepStrictEqual(rec.sends, []); // no separate agreement_copy
     const done = rec.updates.find((u) => u.update.$set && u.update.$set['envelope.completionDoneAt']);
     assert.strictEqual(done.filter['envelope.completionDoneAt'], null);
     const types = rec.events.map((e) => e.type);
@@ -735,7 +874,7 @@ t('completed envelope: CAS write, signer events, package smart, documents with s
   });
 });
 
-t('no package chosen → package_missing + admin alert, no welcome email', async () => {
+t('no package chosen → package_missing + admin alert, no welcome email, but the signed copy still goes out', async () => {
   await withStubs(async () => {
     const rec = flowStubs({ contract: sentContract(), recipients: fixture('recipients-completed-none.json') });
     const r = await envelopeSync.completeEnvelope('c1', { actor: 'docusign_poller' });
@@ -746,6 +885,56 @@ t('no package chosen → package_missing + admin alert, no welcome email', async
     assert.strictEqual(rec.invites.length, 0);
     assert.strictEqual(rec.upserts.length, 1);
     assert.ok(rec.events.some((e) => e.type === 'package_missing'));
+    // needsAttention never blocks the copy (§7.5): one agreement_copy per
+    // signer inbox, the PDF attached, recorded in documents.copies.
+    assert.deepStrictEqual(rec.sends.map((x) => [x.kind, x.to]), [['agreement_copy', 'home@example.com']]);
+    assert.strictEqual(rec.sends[0].attachments[0].content.toString(), '%PDF-signed');
+    assert.strictEqual(rec.sends[0].attachments[0].filename, 'GA-2026-00006-signed.pdf');
+    const copies = rec.updates.find((u) => u.update.$push && u.update.$push['documents.copies']);
+    assert.deepStrictEqual(copies.update.$push['documents.copies'].$each.map((x) => [x.email, x.kind]), [['home@example.com', 'agreement_copy']]);
+  });
+});
+
+t('one plan offered (a fixed plan): signing the agreement chooses it, DocuSign tabs are not read', async () => {
+  await withStubs(async () => {
+    const c = { ...sentContract(), priceTable: [PRICE_ROWS[1]] };
+    const rec = flowStubs({ contract: c });
+    stub(docusign, 'getRecipientsWithTabs', async () => {
+      throw new Error('a fixed plan needs no radio read');
+    });
+    stub(docusign, 'getFormData', async () => {
+      throw new Error('a fixed plan needs no form data');
+    });
+    const r = await envelopeSync.completeEnvelope('c1', { actor: 'docusign' });
+    assert.deepStrictEqual(r, { done: true, package: 'smart', needsAttention: '' });
+    const pkg = rec.updates.find((u) => u.update.$set && u.update.$set.package);
+    assert.strictEqual(pkg.update.$set.packageSource, 'docusign');
+    assert.strictEqual(pkg.update.$set.pricing.totalCents, 3955);
+    assert.strictEqual(rec.invites.length, 1);
+  });
+});
+
+t('a custom c_ plan chosen in DocuSign completes like a catalog one: snapshot from its printed row, labelled from it', async () => {
+  await withStubs(async () => {
+    const table = [PRICE_ROWS[0], { ...PRICE_ROWS[1], package: 'c_gold01', label: 'Gold', unitCents: 4000, taxCents: 520, totalCents: 4520 }];
+    const c = { ...sentContract(), priceTable: table };
+    const recipients = {
+      signers: [
+        {
+          recipientId: '1',
+          status: 'completed',
+          signedDateTime: '2026-11-02T09:41:00Z',
+          tabs: { radioGroupTabs: [{ groupName: 'monitoringPackage', radios: [{ value: 'basic', selected: 'false' }, { value: 'c_gold01', selected: 'true' }] }] },
+        },
+      ],
+    };
+    const rec = flowStubs({ contract: c, recipients });
+    const r = await envelopeSync.completeEnvelope('c1', { actor: 'docusign' });
+    assert.strictEqual(r.package, 'c_gold01');
+    const pkg = rec.updates.find((u) => u.update.$set && u.update.$set.package);
+    assert.deepStrictEqual([pkg.update.$set.pricing.totalCents, pkg.update.$set.pricing.label], [4520, 'Gold']);
+    assert.ok(rec.events.find((e) => e.type === 'completed').message.includes('Gold'));
+    assert.deepStrictEqual(rec.alerts, []);
   });
 });
 
@@ -812,15 +1001,125 @@ t('a duplicate delivery that loses the CAS logs nothing', async () => {
   });
 });
 
+group('changeCompanySigner (R3-04)');
+
+const SENT_DIRECT = () => ({
+  _id: 'c-r304',
+  number: 'GA-2026-00304',
+  status: 'sent',
+  signingMode: 'remote',
+  signingDetails: { negotiatedInPerson: true, place: 'Toronto', solicitedBy: 'Sam Staff', negotiatedBy: 'Sam Staff', concludedBy: '', representativeTitle: '' },
+  envelope: { id: 'env-304', status: 'delivered' },
+  purchasers: [P('Jane Example', 'home@example.com', { recipientId: '1', signStatus: 'completed' })],
+  companySigner: { name: 'Sam Staff', title: 'Sales representative', email: 'sam@example.com', userId: '64b0000000000000000000aa', recipientId: '2', clientUserId: 'r2-c-r304', signStatus: 'sent' },
+});
+const ROBIN = { _id: '64b0000000000000000000bb', username: 'robin', name: 'Robin  Example', email: 'Robin@Example.com', role: 'member', modules: { monitoring: 'staff' }, active: true };
+
+function signerStubs(contract, { modified = 1 } = {}) {
+  const rec = { updates: [], events: [], docusign: [] };
+  stub(AlarmContract, 'findById', () => q(contract));
+  stub(AlarmContract, 'updateOne', async (filter, update) => {
+    rec.updates.push({ filter, update, at: rec.docusign.length });
+    return { modifiedCount: modified };
+  });
+  stub(Setting, 'getSingleton', async () => ({ alarm: { brand: { email: 'office@example.com' } } }));
+  stub(eventLogger, 'logContractEvent', async (ev) => {
+    rec.events.push(ev);
+    return ev;
+  });
+  stub(env.docusign, 'dispatchable', true);
+  stub(envelopeSync._deps, 'findUserById', async (id) => (String(id) === ROBIN._id ? { ...ROBIN } : null));
+  stub(docusign, 'updateSigner', async (envelopeId, r) => {
+    rec.docusign.push({ envelopeId, ...r });
+  });
+  return rec;
+}
+
+t('DocuSign first, then the mirror (compare-and-set while the company has not signed); the printed "completed by" and title stay the first representative\'s; one admin_action event', async () => {
+  await withStubs(async () => {
+    const c = SENT_DIRECT();
+    const rec = signerStubs(c);
+    const r = await envelopeSync.changeCompanySigner('c-r304', { userId: ROBIN._id, title: 'Office manager', by: 'admin.example' });
+    assert.deepStrictEqual(rec.docusign, [{ envelopeId: 'env-304', recipientId: '2', name: 'Robin Example', email: 'robin@example.com', clientUserId: 'r2-c-r304' }]);
+    assert.strictEqual(rec.updates.length, 1);
+    assert.strictEqual(rec.updates[0].at, 1, 'the contract changes only after DocuSign accepted');
+    assert.deepStrictEqual(rec.updates[0].filter, {
+      _id: 'c-r304',
+      status: 'sent',
+      'envelope.id': 'env-304',
+      'companySigner.recipientId': '2',
+      'companySigner.signStatus': { $nin: ['signed', 'completed', 'declined'] },
+    });
+    assert.deepStrictEqual(rec.updates[0].update.$set, {
+      'companySigner.name': 'Robin Example',
+      'companySigner.email': 'robin@example.com',
+      'companySigner.userId': ROBIN._id,
+      'companySigner.title': 'Office manager',
+      'signingDetails.concludedBy': 'Sam Staff',
+      'signingDetails.representativeTitle': 'Sales representative',
+    });
+    assert.deepStrictEqual(r, { from: { name: 'Sam Staff', userId: '64b0000000000000000000aa' }, to: { name: 'Robin Example', email: 'robin@example.com', userId: ROBIN._id, title: 'Office manager' } });
+    assert.strictEqual(rec.events.length, 1);
+    assert.strictEqual(rec.events[0].type, 'admin_action');
+    assert.strictEqual(rec.events[0].actorName, 'admin.example');
+    assert.strictEqual(rec.events[0].message, 'Robin Example now countersigns for the company instead of Sam Staff');
+    assert.strictEqual(rec.events[0].meta.kind, 'countersigner_changed');
+  });
+  // Details typed at send stay as typed; an account without an email signs
+  // with the brand's address (as at send).
+  await withStubs(async () => {
+    const c = SENT_DIRECT();
+    c.signingDetails.concludedBy = 'Sam Staff';
+    c.signingDetails.representativeTitle = 'Sales lead';
+    const rec = signerStubs(c);
+    stub(envelopeSync._deps, 'findUserById', async () => ({ ...ROBIN, email: '' }));
+    await envelopeSync.changeCompanySigner('c-r304', { userId: ROBIN._id });
+    assert.strictEqual(rec.docusign[0].email, 'office@example.com');
+    assert.ok(!('signingDetails.concludedBy' in rec.updates[0].update.$set));
+    assert.ok(!('signingDetails.representativeTitle' in rec.updates[0].update.$set));
+  });
+});
+
+t('refusals: company already signed (409), not out for signature, no countersignature, DocuSign not configured, unknown or inactive user, a user without Alarm Monitoring, the same user; DocuSign refusing leaves the contract alone', async () => {
+  const refuse = async (mutate, check, opts = {}) => {
+    await withStubs(async () => {
+      const c = SENT_DIRECT();
+      mutate(c);
+      const rec = signerStubs(c);
+      if (opts.user !== undefined) stub(envelopeSync._deps, 'findUserById', async () => opts.user);
+      if (opts.dispatchable === false) stub(env.docusign, 'dispatchable', false);
+      if (opts.docusignFails) {
+        stub(docusign, 'updateSigner', async () => {
+          throw Object.assign(new Error('DocuSign recipient update failed (RECIPIENT_UPDATE_FAILED)'), { code: 'envelope_failed', status: 502 });
+        });
+      }
+      await assert.rejects(envelopeSync.changeCompanySigner('c-r304', { userId: opts.userId || ROBIN._id }), check);
+      assert.strictEqual(rec.updates.length + rec.events.length, 0, 'nothing written');
+      if (!opts.docusignFails) assert.strictEqual(rec.docusign.length, 0, 'DocuSign not asked');
+    });
+  };
+  await refuse((c) => (c.companySigner.signStatus = 'completed'), (e) => e.code === 'invalid_state' && e.status === 409 && /already countersigned/.test(e.message));
+  await refuse((c) => (c.status = 'awaiting_payment'), (e) => e.code === 'invalid_state');
+  await refuse((c) => (c.envelope.status = 'completed'), (e) => e.code === 'invalid_state');
+  await refuse((c) => (c.companySigner = {}), (e) => e.code === 'invalid_state' && /no company countersignature/.test(e.message));
+  await refuse(() => {}, (e) => e.code === 'not_configured', { dispatchable: false });
+  await refuse(() => {}, (e) => e.code === 'validation_failed' && e.field === 'userId', { user: null });
+  await refuse(() => {}, (e) => e.code === 'validation_failed' && e.field === 'userId', { user: { ...ROBIN, active: false } });
+  await refuse(() => {}, (e) => e.code === 'validation_failed' && /Alarm Monitoring/.test(e.message), { user: { ...ROBIN, modules: { appointments: 'manager', monitoring: 'none' } } });
+  await refuse((c) => (c.companySigner.userId = ROBIN._id), (e) => e.code === 'validation_failed' && /already countersigns/.test(e.message));
+  await refuse(() => {}, (e) => e.code === 'envelope_failed', { docusignFails: true });
+});
+
 group('send / paper / set package guards');
 
-t('paper upload validates package, PDF magic and size before touching the DB', async () => {
+t('paper upload validates the plan, PDF magic and size before touching the DB; a plan the agreement did not offer is refused before any claim', async () => {
   await withStubs(async () => {
     stub(AlarmContract, 'findById', () => {
       throw new Error('must not query');
     });
     const pdf = Buffer.from('%PDF-1.4 signed');
-    await assert.rejects(envelopeSync.completePaperSigning('c1', { pdf, package: 'gold' }), (e) => e.code === 'invalid_package');
+    await assert.rejects(envelopeSync.completePaperSigning('c1', { pdf, package: '' }), (e) => e.code === 'invalid_package');
+    await assert.rejects(envelopeSync.completePaperSigning('c1', { pdf, package: 5 }), (e) => e.code === 'invalid_package');
     await assert.rejects(
       envelopeSync.completePaperSigning('c1', { pdf: Buffer.from('GIF89a'), package: 'basic' }),
       (e) => e.code === 'invalid_document'
@@ -834,11 +1133,23 @@ t('paper upload validates package, PDF magic and size before touching the DB', a
       (e) => e.code === 'validation_failed'
     );
   });
+  // Which plans are valid depends on the agreement (offer.isOfferedKey: its
+  // frozen table, custom c_… rows included), so that check needs the contract
+  // — but it runs before the send claim is taken.
+  await withStubs(async () => {
+    const draft = { ...sentContract(), status: 'draft', signingMode: 'remote', envelope: { status: null }, priceTable: PRICE_ROWS };
+    stub(AlarmContract, 'findById', () => q(draft));
+    stub(AlarmContract, 'findOneAndUpdate', () => {
+      throw new Error('must not claim');
+    });
+    const pdf = Buffer.from('%PDF-1.4 signed');
+    await assert.rejects(envelopeSync.completePaperSigning('c1', { pdf, package: 'gold' }), (e) => e.code === 'invalid_package');
+  });
 });
 
 t('paper upload on a draft: stores the upload, completes the mirror, runs the tail', async () => {
   await withStubs(async () => {
-    const draft = { ...sentContract(), status: 'draft', signingMode: 'remote', envelope: { status: null } };
+    const draft = { ...sentContract(), ...PAPER_RECORDED(), status: 'draft', signingMode: 'remote', envelope: { status: null } };
     const rec = flowStubs({ contract: draft });
     // Claims return the contract as it is after the paper update.
     stub(AlarmContract, 'findOneAndUpdate', (filter, update) => {
@@ -848,30 +1159,73 @@ t('paper upload on a draft: stores the upload, completes the mirror, runs the ta
     let reads = 0;
     stub(AlarmContract, 'findById', () => {
       reads += 1;
-      // 1st read: the guard (draft); later reads: after the update.
+      // 1st read: the guard (draft); later reads: after the update (which
+      // stored the upload as documents.signed).
       if (reads === 1) return q(draft);
-      return q({ ...draft, signingMode: 'paper', status: 'awaiting_payment', package: 'basic', envelope: { status: 'completed' } });
+      return q({
+        ...draft,
+        signingMode: 'paper',
+        status: 'awaiting_payment',
+        package: 'basic',
+        envelope: { status: 'completed' },
+        documents: { signed: 'doc-agreement_signed' },
+      });
     });
     const out = await envelopeSync.completeManualSigned(draft, {
       pdfBuffer: Buffer.from('%PDF-1.4 paper'),
       package: 'basic',
       signedAt: '2026-10-20',
       note: 'Signed at closing',
-      actor: 'mariyam',
+      actor: 'staff.example',
     });
     assert.strictEqual(out.status, 'awaiting_payment');
     assert.strictEqual(rec.docs[0].filter.kind, 'agreement_signed');
     assert.strictEqual(rec.docs[0].update.$set.source, 'upload');
-    assert.strictEqual(rec.docs[0].update.$set.uploadedBy, 'mariyam');
+    assert.strictEqual(rec.docs[0].update.$set.uploadedBy, 'staff.example');
     const upd = rec.updates.find((u) => u.update.$set && u.update.$set.signingMode === 'paper');
     assert.strictEqual(upd.update.$set['envelope.status'], 'completed');
     assert.strictEqual(upd.update.$set.packageSource, 'paper');
     assert.strictEqual(upd.update.$set.pricing.totalCents, 2824);
-    assert.ok(rec.events.some((e) => e.type === 'paper_signed' && e.actorName === 'mariyam'));
+    assert.ok(rec.events.some((e) => e.type === 'paper_signed' && e.actorName === 'staff.example'));
+    assert.strictEqual(upd.update.$set['documents.signed'], 'doc-agreement_signed');
     // Paper: no DocuSign downloads and no second "completed" milestone.
     assert.ok(!rec.events.some((e) => e.type === 'completed'));
     assert.strictEqual(rec.docs.length, 1);
+    // The welcome (with the uploaded copy) goes from the completion tail.
     assert.strictEqual(rec.invites.length, 1);
+  });
+});
+
+t('paper upload accepts a custom plan row the agreement offered and snapshots its printed price', async () => {
+  // The draft's offer has a custom row; the agreement preview staff printed
+  // froze the table with its price.
+  const offer = [
+    { key: 'basic', source: 'catalog' },
+    { key: 'c_gold01', source: 'custom', label: 'Gold', unitCents: 4000 },
+  ];
+  const table = [PRICE_ROWS[0], { ...PRICE_ROWS[1], package: 'c_gold01', label: 'Gold', unitCents: 4000, taxCents: 520, totalCents: 4520 }];
+  await withStubs(async () => {
+    const draft = { ...sentContract(), ...PAPER_RECORDED(), status: 'draft', signingMode: 'remote', envelope: { status: null }, offer, priceTable: table };
+    const rec = flowStubs({ contract: draft });
+    stub(AlarmContract, 'findOneAndUpdate', (filter, update) => {
+      rec.updates.push({ filter, update, op: 'findOneAndUpdate' });
+      return q({ ...draft, signingMode: 'paper', package: 'c_gold01', envelope: { status: 'completed' } });
+    });
+    let reads = 0;
+    stub(AlarmContract, 'findById', () => {
+      reads += 1;
+      return q(
+        reads === 1
+          ? draft
+          : { ...draft, signingMode: 'paper', status: 'awaiting_payment', package: 'c_gold01', envelope: { status: 'completed' }, documents: { signed: 'doc-agreement_signed' } }
+      );
+    });
+    await envelopeSync.completeManualSigned(draft, { pdfBuffer: Buffer.from('%PDF-1.4 paper'), package: 'c_gold01', actor: 'staff.example' });
+    const upd = rec.updates.find((u) => u.update.$set && u.update.$set.signingMode === 'paper');
+    assert.strictEqual(upd.update.$set.package, 'c_gold01');
+    assert.strictEqual(upd.update.$set.pricing.totalCents, 4520);
+    assert.strictEqual(upd.update.$set.pricing.label, 'Gold');
+    assert.strictEqual(upd.update.$set.priceTable, undefined); // the frozen table stands
   });
 });
 
@@ -905,7 +1259,7 @@ t('completion snapshots the price PRINTED on the agreement (frozen priceTable), 
 t('paper upload snapshots the price from the table frozen by the agreement preview staff printed', async () => {
   const printed = [{ package: 'basic', label: 'Basic Monitoring', desc: '', unitCents: 2199, taxBps: 1300, taxCents: 286, totalCents: 2485, taxLabel: 'HST', currency: 'cad' }];
   await withStubs(async () => {
-    const draft = { ...sentContract(), status: 'draft', signingMode: 'remote', envelope: { status: null }, priceTable: printed };
+    const draft = { ...sentContract(), ...PAPER_RECORDED(), status: 'draft', signingMode: 'remote', envelope: { status: null }, priceTable: printed };
     const rec = flowStubs({ contract: draft });
     stub(AlarmContract, 'findOneAndUpdate', (filter, update) => {
       rec.updates.push({ filter, update, op: 'findOneAndUpdate' });
@@ -914,11 +1268,55 @@ t('paper upload snapshots the price from the table frozen by the agreement previ
     let reads = 0;
     stub(AlarmContract, 'findById', () => {
       reads += 1;
-      return q(reads === 1 ? draft : { ...draft, signingMode: 'paper', status: 'awaiting_payment', package: 'basic', envelope: { status: 'completed' } });
+      return q(
+        reads === 1
+          ? draft
+          : { ...draft, signingMode: 'paper', status: 'awaiting_payment', package: 'basic', envelope: { status: 'completed' }, documents: { signed: 'doc-agreement_signed' } }
+      );
     });
-    await envelopeSync.completeManualSigned(draft, { pdfBuffer: Buffer.from('%PDF-1.4 paper'), package: 'basic', signedAt: '2026-10-20', actor: 'mariyam' });
+    await envelopeSync.completeManualSigned(draft, { pdfBuffer: Buffer.from('%PDF-1.4 paper'), package: 'basic', signedAt: '2026-10-20', actor: 'staff.example' });
     const upd = rec.updates.find((u) => u.update.$set && u.update.$set.signingMode === 'paper');
     assert.deepStrictEqual(upd.update.$set.pricing, { unitCents: 2199, taxBps: 1300, taxCents: 286, totalCents: 2485, currency: 'cad', label: 'Basic Monitoring', taxLabel: 'HST' });
+  });
+});
+
+t('paper upload freezes the send snapshot (published agreement → legal rules 2, refund policy, codes mode); a custom client without the published agreement is refused before any claim', async () => {
+  const published = { termsVersion: '2026-12', publishedAt: new Date('2026-12-01T15:00:00Z'), publishedBy: 'staff.example' };
+  await withStubs(async () => {
+    const draft = { ...sentContract(), ...PAPER_RECORDED(), status: 'draft', signingMode: 'remote', envelope: { status: null } };
+    const rec = flowStubs({ contract: draft });
+    stub(Setting, 'getSingleton', async () => ({ alarm: { agreementApproval: published, cancelRefundPolicy: 'unused_days', codesSource: 'generated' } }));
+    stub(AlarmContract, 'findOneAndUpdate', (filter, update) => {
+      rec.updates.push({ filter, update, op: 'findOneAndUpdate' });
+      return q({ ...draft, signingMode: 'paper', package: 'basic', envelope: { status: 'completed' } });
+    });
+    let reads = 0;
+    stub(AlarmContract, 'findById', () => {
+      reads += 1;
+      return q(
+        reads === 1
+          ? draft
+          : { ...draft, signingMode: 'paper', status: 'awaiting_payment', package: 'basic', envelope: { status: 'completed' }, documents: { signed: 'doc-agreement_signed' } }
+      );
+    });
+    await envelopeSync.completeManualSigned(draft, { pdfBuffer: Buffer.from('%PDF-1.4 paper'), package: 'basic', signedAt: '2026-12-10', actor: 'staff.example' });
+    const upd = rec.updates.find((u) => u.update.$set && u.update.$set.signingMode === 'paper');
+    assert.strictEqual(upd.update.$set.termsVersion, '2026-12');
+    assert.strictEqual(upd.update.$set.legalRules, 2);
+    assert.strictEqual(upd.update.$set.cancelPolicy, 'unused_days');
+    assert.strictEqual(upd.update.$set['alarm.codesMode'], 'generated');
+  });
+  await withStubs(async () => {
+    const draft = { ...sentContract(), lot: null, project: null, clientType: 'custom', clientKey: 'client:c1', status: 'draft', signingMode: 'paper', envelope: { status: null } };
+    stub(AlarmContract, 'findById', () => q(draft));
+    stub(AlarmContract, 'findOneAndUpdate', () => {
+      throw new Error('must not claim');
+    });
+    stub(Setting, 'getSingleton', async () => ({ alarm: {} }));
+    await assert.rejects(
+      envelopeSync.completePaperSigning('c1', { pdf: Buffer.from('%PDF-1.4 paper'), package: 'basic' }),
+      (e) => e.code === 'agreement_not_published' && e.status === 409
+    );
   });
 });
 
@@ -929,8 +1327,8 @@ t('send freezes the printed price table on the draft (compare-and-set on status 
     status: 'draft',
     signingMode: 'remote',
     envelope: { status: null },
-    property: { projectName: 'SERENO BUILDING CORP', lotNumber: '0006' },
-    purchasers: [P('Esmat Shafiee', 'esmat@example.com')],
+    property: { projectName: 'Example Heights', lotNumber: '0006' },
+    purchasers: [P('Jane Example', 'home@example.com')],
   };
   await withStubs(async () => {
     const rec = flowStubs({ contract: draft });
@@ -939,7 +1337,7 @@ t('send freezes the printed price table on the draft (compare-and-set on status 
     stub(Setting, 'getSingleton', async () => ({ alarm: { termsVersion: '2026-11' } }));
     stub(agreementPdf._deps, 'dbReady', () => true);
     stub(docusign, 'createEnvelope', async () => ({ envelopeId: 'env-new', status: 'sent', statusDateTime: '2026-11-01T14:00:00Z' }));
-    await envelopeSync.sendContract('c1', { user: 'mariyam' });
+    await envelopeSync.sendContract('c1', { user: 'staff.example' });
     const freeze = rec.updates.find((u) => u.update.$set && u.update.$set.priceTable);
     assert.ok(freeze, 'price table frozen');
     assert.deepStrictEqual(freeze.filter, { _id: 'c1', status: 'draft' });
@@ -951,6 +1349,43 @@ t('send freezes the printed price table on the draft (compare-and-set on status 
     const mirror = rec.updates.find((u) => u.update.$set && u.update.$set['envelope.id'] === 'env-new');
     assert.ok(rec.updates.indexOf(freeze) < rec.updates.indexOf(mirror), 'frozen before the envelope is recorded');
   });
+});
+
+t('send stores each signer name exactly as the envelope has it, so every recipient view matches (R3-02)', async () => {
+  const agreementPdf = require('../contracts/agreementPdf');
+  const draftWith = (purchasers) => ({
+    ...sentContract(),
+    status: 'draft',
+    signingMode: 'remote',
+    envelope: { status: null },
+    property: { projectName: 'Example Heights', lotNumber: '0006' },
+    purchasers,
+  });
+  for (const [purchasers, stored] of [
+    [[P('Jane\u00A0 Example', 'Home@Example.com'), P('John\tExample', 'john@example.com')], ['Jane Example', 'John Example']],
+    [[P('Jane Example', 'home@example.com')], [undefined]],
+  ]) {
+    const draft = draftWith(purchasers);
+    await withStubs(async () => {
+      const rec = flowStubs({ contract: draft });
+      stub(AlarmContract, 'findById', () => q(draft));
+      stub(env.docusign, 'dispatchable', true);
+      stub(agreementPdf._deps, 'dbReady', () => true);
+      stub(Setting, 'getSingleton', async () => ({ alarm: { termsVersion: '2026-11' } }));
+      let sent;
+      stub(docusign, 'createEnvelope', async (a) => {
+        sent = a;
+        return { envelopeId: 'env-new', status: 'sent', statusDateTime: '2026-11-01T14:00:00Z' };
+      });
+      await envelopeSync.sendContract('c1', { user: 'staff.example' });
+      const mirror = rec.updates.find((u) => u.update.$set && u.update.$set['envelope.id'] === 'env-new');
+      stored.forEach((name, i) => {
+        assert.strictEqual(mirror.update.$set[`purchasers.${i}.name`], name);
+        if (name) assert.strictEqual(sent.signers[i].name, name);
+      });
+      assert.strictEqual(sent.signers[0].email, 'home@example.com');
+    });
+  }
 });
 
 t('send refuses non-drafts and an unconfigured DocuSign', async () => {
@@ -966,25 +1401,27 @@ t('send refuses non-drafts and an unconfigured DocuSign', async () => {
 });
 
 t('send: claim → envelope → mirror + unsigned PDF; DocuSign failure rolls the claim back', async () => {
+  const agreementPdf = require('../contracts/agreementPdf');
   const draft = {
     ...sentContract(),
     status: 'draft',
     signingMode: 'remote',
     envelope: { status: null },
-    property: { projectName: 'SERENO BUILDING CORP', lotNumber: '0006' },
-    purchasers: [P('Esmat Shafiee', 'esmat@example.com'), P('Nobody', '')],
+    property: { projectName: 'Example Heights', lotNumber: '0006' },
+    purchasers: [P('Jane Example', 'home@example.com'), P('Nobody', '')],
   };
   await withStubs(async () => {
     const rec = flowStubs({ contract: draft });
     stub(AlarmContract, 'findById', () => q(draft));
     stub(env.docusign, 'dispatchable', true);
+    stub(agreementPdf._deps, 'dbReady', () => true);
     stub(Setting, 'getSingleton', async () => ({ alarm: { termsVersion: '2026-11', contractsCcEmail: 'cc@x.com' } }));
     let sent;
     stub(docusign, 'createEnvelope', async (a) => {
       sent = a;
       return { envelopeId: 'env-new', status: 'sent', statusDateTime: '2026-11-01T14:00:00Z' };
     });
-    await envelopeSync.sendContract('c1', { user: 'mariyam' });
+    await envelopeSync.sendContract('c1', { user: 'staff.example' });
     assert.strictEqual(sent.ccEmail, 'cc@x.com');
     assert.strictEqual(sent.pdf.subarray(0, 4).toString(), '%PDF');
     assert.strictEqual(sent.signers.length, 1);
@@ -995,13 +1432,27 @@ t('send: claim → envelope → mirror + unsigned PDF; DocuSign failure rolls th
     assert.strictEqual(mirror.update.$set['purchasers.0.recipientId'], '1');
     assert.strictEqual(mirror.update.$set['purchasers.1.recipientId'], '');
     assert.strictEqual(mirror.update.$set.termsVersion, '2026-11');
+    // Settings say app delivery but Resend is not configured: DocuSign
+    // emails the links, and the send event says why.
+    assert.strictEqual(mirror.update.$set['envelope.delivery'], 'docusign');
+    assert.strictEqual(mirror.update.$set['purchasers.0.clientUserId'], '');
+    assert.strictEqual(sent.signers[0].clientUserId, null);
+    assert.strictEqual(sent.setting.alarm.contractsCcEmail, 'cc@x.com');
+    assert.deepStrictEqual(sent.priceTable.map((r) => r.package), ['basic', 'smart']);
     assert.strictEqual(rec.docs[0].filter.kind, 'agreement_unsigned');
-    assert.ok(rec.events.some((e) => e.type === 'sent' && e.actorName === 'mariyam'));
+    const ev = rec.events.find((e) => e.type === 'sent' && e.actorName === 'staff.example');
+    assert.ok(ev);
+    assert.strictEqual(ev.meta.delivery, 'docusign');
+    assert.ok(ev.meta.deliveryReason);
+    assert.strictEqual(ev.meta.plans, 2);
+    // Start again (§3.6): portal users whose email matches a signer are linked.
+    assert.strictEqual(rec.linked.length, 1);
   });
   await withStubs(async () => {
     const rec = flowStubs({ contract: draft });
     stub(AlarmContract, 'findById', () => q(draft));
     stub(env.docusign, 'dispatchable', true);
+    stub(agreementPdf._deps, 'dbReady', () => true);
     stub(Setting, 'getSingleton', async () => ({ alarm: { termsVersion: '2026-11' } }));
     stub(docusign, 'createEnvelope', async () => {
       throw Object.assign(new Error('consent'), { code: 'docusign_consent_required', consentUrl: 'u' });
@@ -1016,6 +1467,7 @@ t('send: claim → envelope → mirror + unsigned PDF; DocuSign failure rolls th
     const rec = flowStubs({ contract: draft });
     stub(AlarmContract, 'findById', () => q(draft));
     stub(env.docusign, 'dispatchable', true);
+    stub(agreementPdf._deps, 'dbReady', () => true);
     stub(Setting, 'getSingleton', async () => ({ alarm: { termsVersion: '2026-11' } }));
     stub(docusign, 'createEnvelope', async () => {
       throw Object.assign(new Error('timeout'), { code: 'envelope_failed', ambiguous: true });
@@ -1025,7 +1477,7 @@ t('send: claim → envelope → mirror + unsigned PDF; DocuSign failure rolls th
       lookedUp = a;
       return [{ envelopeId: 'env-late', status: 'sent', statusDateTime: '2026-11-01T14:00:00Z' }];
     });
-    await envelopeSync.sendContract('c1', { user: 'mariyam' });
+    await envelopeSync.sendContract('c1', { user: 'staff.example' });
     assert.strictEqual(lookedUp.contractId, String(draft._id));
     const mirror = rec.updates.find((u) => u.update.$set && u.update.$set['envelope.id'] === 'env-late');
     assert.ok(mirror, 'the late envelope is recorded');
@@ -1036,6 +1488,7 @@ t('send: claim → envelope → mirror + unsigned PDF; DocuSign failure rolls th
     const rec = flowStubs({ contract: draft });
     stub(AlarmContract, 'findById', () => q(draft));
     stub(env.docusign, 'dispatchable', true);
+    stub(agreementPdf._deps, 'dbReady', () => true);
     stub(Setting, 'getSingleton', async () => ({ alarm: { termsVersion: '2026-11' } }));
     stub(docusign, 'createEnvelope', async () => {
       throw Object.assign(new Error('timeout'), { code: 'envelope_failed', ambiguous: true });
@@ -1047,12 +1500,177 @@ t('send: claim → envelope → mirror + unsigned PDF; DocuSign failure rolls th
   });
 });
 
-t('setPackageManually needs a valid package and a note', async () => {
+t('direct agreement: the company countersigns last (embedded, its own anchors, never the plan radios), recorded as companySigner', async () => {
+  const agreementPdf = require('../contracts/agreementPdf');
+  const draft = {
+    ...sentContract(),
+    status: 'draft',
+    signingMode: 'remote',
+    signingDetails: { negotiatedInPerson: true, representativeTitle: 'Sales', place: 'Example Heights sales centre', solicitedBy: 'Pat Builder', negotiatedBy: 'Sam Staff' },
+    envelope: { status: null },
+    property: { projectName: 'Example Heights', lotNumber: '0006' },
+    purchasers: [P('Jane Example', 'home@example.com')],
+  };
   await withStubs(async () => {
-    await assert.rejects(envelopeSync.setPackageManually('c1', { package: 'x', note: 'n' }), (e) => e.code === 'invalid_package');
+    const rec = flowStubs({ contract: draft });
+    stub(AlarmContract, 'findById', () => q(draft));
+    stub(env.docusign, 'dispatchable', true);
+    stub(agreementPdf._deps, 'dbReady', () => true);
+    stub(Setting, 'getSingleton', async () => ({ alarm: { termsVersion: '2026-11' } }));
+    let sent;
+    stub(docusign, 'createEnvelope', async (a) => {
+      sent = a;
+      return { envelopeId: 'env-direct', status: 'sent', statusDateTime: '2026-11-01T14:00:00Z' };
+    });
+    await envelopeSync.sendContract('c1', { user: 'sam', staff: { name: 'Sam Staff', email: 'Sam@Example.com', userId: 'u-1' } });
+    const company = sent.signers.at(-1);
+    assert.deepStrictEqual(
+      [company.isCompany, company.recipientId, company.routingOrder, company.email, company.clientUserId],
+      [true, '2', 2, 'sam@example.com', 'r2-c1']
+    );
+    const def = docusign.buildEnvelopeDefinition({ contract: { ...draft, priceTable: PRICE_ROWS }, pdf: Buffer.from('%PDF'), signers: sent.signers, priceTable: PRICE_ROWS });
+    const tabs = def.recipients.signers[1].tabs;
+    assert.strictEqual(def.recipients.signers[1].clientUserId, 'r2-c1');
+    assert.strictEqual(tabs.signHereTabs[0].anchorString, signers.ANCHORS.companySignHere);
+    assert.strictEqual(tabs.fullNameTabs[0].anchorString, signers.ANCHORS.companyName);
+    assert.strictEqual(tabs.dateSignedTabs[0].anchorString, signers.ANCHORS.companyDate);
+    assert.strictEqual(tabs.radioGroupTabs, undefined);
+    assert.ok(def.recipients.signers[0].tabs.radioGroupTabs);
+    const mirror = rec.updates.find((u) => u.update.$set && u.update.$set['envelope.id'] === 'env-direct');
+    assert.deepStrictEqual(mirror.update.$set.companySigner, {
+      name: 'Sam Staff',
+      title: 'Sales',
+      email: 'sam@example.com',
+      userId: 'u-1',
+      recipientId: '2',
+      clientUserId: 'r2-c1',
+      signStatus: 'created',
+      signedAt: null,
+    });
+    const ev = rec.events.find((e) => e.type === 'sent');
+    assert.ok(ev.message.includes('Sam Staff countersigns for the company'));
+    assert.strictEqual(ev.meta.countersign, true);
+  });
+  // No email for the countersignature (no user email, no brand email): refused before any envelope.
+  assert.throws(() => signers.companySignerSpec({ name: 'Sam Staff', email: '' }, { after: 1, contractId: 'c1' }), (e) => e.code === 'validation_failed');
+});
+
+t('R6-02: a direct agreement goes out only with the details it prints (400 naming the first missing one, before any claim); the send PDF names the countersigner with their title, never "Not recorded"', async () => {
+  const agreementPdf = require('../contracts/agreementPdf');
+  const staff = { name: 'Sam Staff', email: 'sam@example.com', userId: 'u-1' };
+  const base = {
+    ...sentContract(),
+    status: 'draft',
+    signingMode: 'in_person',
+    envelope: { status: null },
+    property: { projectName: 'Example Heights', lotNumber: '0006' },
+    purchasers: [P('Jane Example', 'home@example.com')],
+  };
+  const empty = { place: '', solicitedBy: '', negotiatedBy: '', concludedBy: '', representativeTitle: '', negotiatedInPerson: false };
+  for (const draft of [
+    { ...base, signingDetails: empty },
+    // Remote but explained in person: a direct agreement too.
+    { ...base, signingMode: 'remote', signingDetails: { ...empty, negotiatedInPerson: true } },
+  ]) {
+    await withStubs(async () => {
+      stub(AlarmContract, 'findById', () => q(draft));
+      stub(AlarmContract, 'findOneAndUpdate', () => {
+        throw new Error('must not claim');
+      });
+      stub(env.docusign, 'dispatchable', true);
+      stub(Setting, 'getSingleton', async () => ({ alarm: {} }));
+      stub(envelopeSync._deps, 'monitoringEmailConfigured', () => false);
+      stub(docusign, 'createEnvelope', async () => {
+        throw new Error('must not create an envelope');
+      });
+      await assert.rejects(envelopeSync.sendContract('c1', { user: 'sam', staff }), (e) => {
+        assert.strictEqual(e.code, 'validation_failed');
+        assert.strictEqual(e.field, 'signingDetails.place');
+        assert.ok(/^Enter where the agreement is signed/.test(e.message), e.message);
+        // "Completed by" is the countersigner (the staff user sending); the rest must be entered.
+        assert.deepStrictEqual(
+          e.problems.map((x) => x.field),
+          ['signingDetails.place', 'signingDetails.solicitedBy', 'signingDetails.negotiatedBy', 'signingDetails.representativeTitle']
+        );
+        return true;
+      });
+    });
+  }
+  // An internet agreement needs none of them.
+  assert.deepStrictEqual(envelopeSync.directDetailsProblems({ ...base, signingMode: 'remote', signingDetails: empty }), []);
+
+  // Complete: the PDF sent to DocuSign prints who completes it for us (the
+  // countersigner, with the title entered), not "Not recorded".
+  await withStubs(async () => {
+    const draft = {
+      ...base,
+      signingDetails: { ...empty, place: 'Client home, Anytown', solicitedBy: 'No one (you contacted us first)', negotiatedBy: 'Sam Staff', representativeTitle: 'Sales representative' },
+    };
+    flowStubs({ contract: draft });
+    stub(AlarmContract, 'findById', () => q(draft));
+    stub(env.docusign, 'dispatchable', true);
+    stub(agreementPdf._deps, 'dbReady', () => true);
+    stub(Setting, 'getSingleton', async () => ({ alarm: { termsVersion: '2026-11' } }));
+    const real = agreementPdf.renderAgreementForContract;
+    let rendered = null;
+    stub(agreementPdf, 'renderAgreementForContract', async (c, opts) => {
+      rendered = c;
+      return real(c, opts);
+    });
+    stub(docusign, 'createEnvelope', async () => ({ envelopeId: 'env-ip', status: 'sent', statusDateTime: '2026-11-01T14:00:00Z' }));
+    await envelopeSync.sendContract('c1', { user: 'sam', staff });
+    assert.deepStrictEqual([rendered.companySigner.name, rendered.companySigner.title], ['Sam Staff', 'Sales representative']);
+    const data = agreementPdf.agreementData(rendered, { setting: {}, priceTable: PRICE_ROWS });
+    const rows = {};
+    for (const b of data.blocks) for (const r of b.rows || []) rows[r.term] = r.text;
+    assert.strictEqual(rows['Place signed'], 'Client home, Anytown');
+    assert.strictEqual(rows['First contacted you about this service'], 'No one (you contacted us first)');
+    assert.strictEqual(rows['Explained this agreement to you'], 'Sam Staff, Sales representative');
+    assert.strictEqual(rows['Completed this agreement with you for us'], 'Sam Staff, Sales representative');
+    assert.ok(!/Not recorded/.test(JSON.stringify(data.blocks)));
+  });
+});
+
+t('R6-02: a paper agreement is recorded only with the details it states, before any claim', async () => {
+  await withStubs(async () => {
+    const draft = { ...sentContract(), status: 'draft', signingMode: 'paper', envelope: { status: null }, signingDetails: {}, companySigner: {} };
+    stub(AlarmContract, 'findById', () => q(draft));
+    stub(AlarmContract, 'findOneAndUpdate', () => {
+      throw new Error('must not claim');
+    });
+    stub(Setting, 'getSingleton', async () => ({ alarm: {} }));
+    await assert.rejects(envelopeSync.completePaperSigning('c1', { pdf: Buffer.from('%PDF-1.4 paper'), package: 'basic' }), (e) => {
+      assert.strictEqual(e.code, 'validation_failed');
+      assert.strictEqual(e.field, 'signingDetails.place');
+      // Nobody is known to have signed it for us: "completed by" is needed too.
+      assert.deepStrictEqual(
+        e.problems.map((x) => x.field),
+        ['signingDetails.place', 'signingDetails.solicitedBy', 'signingDetails.negotiatedBy', 'signingDetails.concludedBy', 'signingDetails.representativeTitle']
+      );
+      return true;
+    });
+  });
+});
+
+t('setPackageManually needs a plan the agreement offered and a note', async () => {
+  await withStubs(async () => {
+    stub(AlarmContract, 'findById', () => {
+      throw new Error('must not query');
+    });
+    await assert.rejects(envelopeSync.setPackageManually('c1', { package: '', note: 'n' }), (e) => e.code === 'invalid_package');
     await assert.rejects(envelopeSync.setPackageManually('c1', { package: 'smart', note: '  ' }), (e) => e.code === 'validation_failed');
+  });
+  await withStubs(async () => {
     stub(AlarmContract, 'findById', () => q({ ...sentContract(), status: 'awaiting_payment', needsAttention: '' }));
     await assert.rejects(envelopeSync.setPackageManually('c1', { package: 'smart', note: 'Called the buyer' }), (e) => e.code === 'invalid_state');
+  });
+  // Which plans count comes from the signed agreement's frozen table.
+  await withStubs(async () => {
+    stub(AlarmContract, 'findById', () => q({ ...sentContract(), status: 'awaiting_payment', needsAttention: 'package_missing', priceTable: PRICE_ROWS }));
+    stub(AlarmContract, 'findOneAndUpdate', () => {
+      throw new Error('must not write');
+    });
+    await assert.rejects(envelopeSync.setPackageManually('c1', { package: 'gold', note: 'Called the buyer' }), (e) => e.code === 'invalid_package');
   });
 });
 

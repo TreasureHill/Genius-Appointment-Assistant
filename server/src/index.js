@@ -21,6 +21,11 @@ const {
   migrateAlarmDefaults,
   migrateAlarmSendWindows,
   seedDocumentTemplates,
+  migrateContractClients,
+  ensureSetupFeatureStart,
+  migrateLegacySetup,
+  migrateCustomConnected,
+  upgradeTemplateDefaults,
 } = require('./scripts/seedBoot');
 const pricing = require('./services/contracts/pricing');
 const { startWorkers } = require('./workers');
@@ -45,12 +50,27 @@ const reportsRoutes = require('./routes/reports');
 const reviewsRoutes = require('./routes/reviews');
 const adminRoutes = require('./routes/admin');
 const portalRoutes = require('./routes/portal');
+const portalSignRoutes = require('./routes/portalSign');
 const brandRoutes = require('./routes/brand');
 const contractTemplatesRoutes = require('./routes/contractTemplates');
 const contractsExtraRoutes = require('./routes/contractsExtra');
+const contractSetupRoutes = require('./routes/contractSetup');
 const contractsRoutes = require('./routes/contracts');
 
 const app = express();
+
+// Security headers on every answer (API, portal pages, the SPA): no MIME
+// sniffing, never framed by another page (clickjacking; the app's own
+// previews use srcdoc and blob: URLs, which these headers do not touch), and
+// HSTS once the public URL is https (never on a plain-http dev or test box,
+// where it would pin the browser to https). No x-powered-by banner.
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('X-Frame-Options', 'DENY');
+  if (/^https:\/\//i.test(String(env.appUrl || ''))) res.set('Strict-Transport-Security', 'max-age=31536000');
+  next();
+});
 
 // Production runs behind Caddy on the same box (docs/vps-deploy-runbook.md
 // §0: reverse_proxy to localhost / 127.0.0.1:4000). X-Forwarded-For is only
@@ -116,6 +136,12 @@ app.use('/api/auth', authRoutes);
 // ElevenLabs' servers mid-call, so they sit OUTSIDE the auth wall — guarded by
 // the shared ARIA_TOOL_SECRET instead. Must be mounted before requireAuth.
 app.use('/api/aria', ariaRoutes);
+
+// Signing pages of the app-delivered agreement (docs/clients-portal-design.md
+// §7.2): a signer opens them from the signing email with the token in the
+// URL fragment, no portal login. Mounted before /api/portal so the portal
+// router (and its session checks) never sees these paths.
+app.use('/api/portal/sign', portalSignRoutes);
 
 // Homeowner portal API. Has its own login (psid cookie, see
 // middleware/portalAuth) and its own requirePortalAuth on the protected
@@ -184,6 +210,10 @@ app.use('/api/contracts', monitoringStaff, contractsExtraRoutes.requireManagerPa
 // routes would otherwise swallow /templates, /clients, /analytics, /webhooks…
 app.use('/api/contracts/templates', contractTemplatesRoutes.requireTemplateEditor, contractTemplatesRoutes);
 app.use('/api/contracts', contractsExtraRoutes);
+// Monitoring setup (contacts, codes, notes) and portal requests, staff side
+// (§4.4): behind the same monitoring guards as every /api/contracts path; a
+// route needing a manager adds its own route-level guard.
+app.use('/api/contracts', contractSetupRoutes);
 app.use('/api/contracts', contractsRoutes);
 
 // Serve built client in production
@@ -235,9 +265,20 @@ async function main() {
   await migrateGeniusEmailTemplate();
   await seedReviewReps();
   await migrateAlarmDefaults();
+  // Clients and monitoring setup (docs/clients-portal-design.md §12), after
+  // migrateAlarmDefaults: the feature start is a raw write into the alarm
+  // group, which must exist by then. The start date comes first so that only
+  // contracts signed before it are labelled legacy. Custom clients already
+  // live are then marked connected (they need the type and the start date).
+  await migrateContractClients();
+  const setupStart = await ensureSetupFeatureStart();
+  await migrateLegacySetup({ startedAt: setupStart.startedAt });
+  await migrateCustomConnected();
   // Monitoring v2: editable document/email templates (inserts only the
-  // missing keys) and the package list / tax rate configured in Settings.
+  // missing keys), their upgrade to the current defaults when this build has
+  // one, and the package list / tax rate configured in Settings.
   await seedDocumentTemplates();
+  await upgradeTemplateDefaults();
   await pricing.loadConfiguredPricing();
   const onListen = () => {
     console.log(`[server] listening on ${env.host || '*'}:${env.port} (${env.nodeEnv})`);

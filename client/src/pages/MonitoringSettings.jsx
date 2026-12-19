@@ -14,6 +14,9 @@ import EmailProviderCard from '../components/contracts/settings/EmailProviderCar
 import TemplateList from '../components/contracts/settings/TemplateList.jsx';
 import TemplateEditor from '../components/contracts/settings/TemplateEditor.jsx';
 import WebhookLog from '../components/contracts/settings/WebhookLog.jsx';
+import AgreementLegalCard from '../components/contracts/settings/AgreementLegalCard.jsx';
+import MonitoringSetupCard from '../components/contracts/settings/MonitoringSetupCard.jsx';
+import SigningCard from '../components/contracts/settings/SigningCard.jsx';
 import { useBeforeUnload } from '../components/contracts/settings/shared.jsx';
 import '../components/contracts/ct-admin.css';
 import '../components/contracts/settings/ct-settings.css';
@@ -30,26 +33,31 @@ import '../components/contracts/settings/ct-settings.css';
 
 const TAB_GROUPS = [
   {
-    group: 'Set-up',
+    group: 'Company and plans',
     items: [
       { key: 'branding', label: 'Branding', icon: 'brand' },
-      { key: 'packages', label: 'Packages & pricing', icon: 'tag' },
-      { key: 'reminders', label: 'Reminders & emails', icon: 'bell' },
+      { key: 'packages', label: 'Plans and pricing', icon: 'tag' },
+      { key: 'agreement', label: 'Agreement & legal', icon: 'scale' },
+    ],
+  },
+  {
+    group: 'Client journey',
+    items: [
+      { key: 'signing', label: 'Signing', icon: 'pen' },
+      { key: 'setup', label: 'Monitoring setup', icon: 'shield' },
+      { key: 'reminders', label: 'Reminders & email hours', icon: 'bell' },
       { key: 'install', label: 'Installation defaults', icon: 'panel' },
     ],
   },
   {
     group: 'Content',
-    items: [
-      { key: 'email-templates', label: 'Email templates', icon: 'mail' },
-      { key: 'document-templates', label: 'Document templates', icon: 'doc' },
-    ],
+    items: [{ key: 'templates', label: 'Emails and documents', icon: 'doc' }],
   },
   {
     group: 'Connections',
     items: [
       { key: 'email', label: 'Email (Resend)', icon: 'send' },
-      { key: 'integrations', label: 'Integrations', icon: 'plug' },
+      { key: 'integrations', label: 'Stripe and DocuSign', icon: 'plug' },
       { key: 'webhooks', label: 'Webhook log', icon: 'activity' },
     ],
   },
@@ -57,10 +65,13 @@ const TAB_GROUPS = [
 const TABS = TAB_GROUPS.flatMap((g) => g.items);
 const TAB_KEYS = TABS.map((t) => t.key);
 const DEFAULT_TAB = 'branding';
-const tabOf = (search) => {
-  const t = new URLSearchParams(search || '').get('tab') || '';
-  return TAB_KEYS.includes(t) ? t : DEFAULT_TAB;
+// Older links (and bookmarks) to the two template tabs open the merged one.
+const TAB_ALIASES = { 'email-templates': 'templates', 'document-templates': 'templates' };
+const resolveTab = (t) => {
+  const key = TAB_ALIASES[t] || t;
+  return TAB_KEYS.includes(key) ? key : DEFAULT_TAB;
 };
+const tabOf = (search) => resolveTab(new URLSearchParams(search || '').get('tab') || '');
 const templateOf = (search) => new URLSearchParams(search || '').get('template') || '';
 
 // "Unsaved changes" before a blocked navigation (useBlocker): to another tab,
@@ -171,6 +182,24 @@ function TabIcon({ name }) {
       </>
     ),
     activity: <path d="M3 12h4l3 8 4-16 3 8h4" />,
+    scale: (
+      <>
+        <path d="M12 3v18M7 21h10M5 7h14" />
+        <path d="M5 7l-3 6a3 3 0 0 0 6 0zM19 7l-3 6a3 3 0 0 0 6 0z" />
+      </>
+    ),
+    pen: (
+      <>
+        <path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z" />
+        <path d="M13.5 6.5l4 4" />
+      </>
+    ),
+    shield: (
+      <>
+        <path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z" />
+        <path d="M9 12l2 2 4-4" />
+      </>
+    ),
   };
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -208,9 +237,11 @@ export default function MonitoringSettings() {
   const [dirty, setDirty] = useState({});
   const tabRefs = useRef({});
 
-  const tabParam = searchParams.get('tab') || '';
-  const tab = TAB_KEYS.includes(tabParam) ? tabParam : DEFAULT_TAB;
+  const tab = resolveTab(searchParams.get('tab') || '');
   const templateKey = searchParams.get('template') || '';
+  // An open template editor takes the full width (no section rail).
+  const focusEditor = tab === 'templates' && Boolean(templateKey);
+  const asRegion = narrow || focusEditor;
 
   // Resolves true once the settings are read, false when that failed.
   const load = useCallback(
@@ -260,13 +291,20 @@ export default function MonitoringSettings() {
 
   // Tab switches replace the history entry (like the other monitoring
   // filters) so Back does not replay every click.
-  function go(next) {
+  function go(next, extra = {}) {
     const p = new URLSearchParams(searchParams);
     p.set('tab', next);
     p.delete('template');
     p.delete('status');
+    for (const [k, v] of Object.entries(extra)) if (v) p.set(k, v);
     setSearchParams(p, { replace: true });
   }
+  // Cards link to other sections ("Edit in Branding", "Edit the agreement
+  // template"); with unsaved changes the blocker asks first.
+  const navigate = (next, extra) => {
+    go(next, extra);
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo({ top: 0 });
+  };
   // With unsaved changes the blocker stops the switch and asks first.
   function selectTab(next) {
     if (next === tab) return;
@@ -326,16 +364,22 @@ export default function MonitoringSettings() {
     const zone = settings.timezone || (settings.schedule && settings.schedule.timezone) || tz;
     panel = <RemindersForm alarm={alarm} onSaved={load} onReload={load} onDirty={dirtyFor.reminders} timezone={zone} timezoneSource={settings.schedule && settings.schedule.timezoneSource} />;
   } else if (tab === 'install') panel = <InstallDefaultsForm alarm={alarm} onSaved={load} onDirty={dirtyFor.install} />;
+  else if (tab === 'agreement') panel = <AgreementLegalCard alarm={alarm} onSaved={load} onDirty={dirtyFor.agreement} onNavigate={navigate} tz={tz} />;
+  else if (tab === 'setup') panel = <MonitoringSetupCard alarm={alarm} onSaved={load} onDirty={dirtyFor.setup} />;
+  else if (tab === 'signing') panel = <SigningCard alarm={alarm} onSaved={load} onDirty={dirtyFor.signing} onNavigate={navigate} />;
   else if (tab === 'email') panel = <EmailProviderCard email={settings.email || {}} resend={settings.resend || {}} onSaved={load} tz={tz} />;
-  else if (tab === 'email-templates' || tab === 'document-templates') {
-    const kind = tab === 'email-templates' ? 'email' : 'pdf';
-    panel = templateKey ? <TemplateEditor key={templateKey} templateKey={templateKey} kind={kind} onBack={() => openTemplate('')} onDirty={dirtyFor[tab]} tz={tz} /> : <TemplateList kind={kind} onOpen={openTemplate} tz={tz} />;
+  else if (tab === 'templates') {
+    panel = templateKey ? (
+      <TemplateEditor key={templateKey} templateKey={templateKey} onBack={() => openTemplate('')} onDirty={dirtyFor.templates} tz={tz} />
+    ) : (
+      <TemplateList onOpen={openTemplate} tz={tz} />
+    );
   } else if (tab === 'webhooks') panel = <WebhookLog tz={tz} />;
   else if (tab === 'integrations') {
     panel = (
       <>
         <StripeCard stripe={settings.stripe || {}} onSaved={load} />
-        <DocuSignCard docusign={settings.docusign || {}} onSaved={load} />
+        <DocuSignCard docusign={settings.docusign || {}} poll={alarm.docusignPoll} onSaved={load} />
       </>
     );
   }
@@ -347,12 +391,11 @@ export default function MonitoringSettings() {
         <div>
           <h1 style={{ margin: 0 }}>Alarm Monitoring settings</h1>
           <div className="muted" style={{ fontSize: 13 }}>
-            Branding, packages and pricing, reminder cadence and email hours, installation defaults, email and document templates, Resend, Stripe and DocuSign, and the
-            webhook log.{' '}
+            How the monitoring side looks, what it offers and how it talks to clients. The{' '}
             <GuardedLink module="appointments" level="manager" to="/settings">
               Genius Appointments settings
             </GuardedLink>{' '}
-            (schedule, SMTP, Calendly, Aria) are separate.
+            are separate.
           </div>
         </div>
         {anyDirty && (
@@ -374,8 +417,25 @@ export default function MonitoringSettings() {
         </div>
       )}
 
-      <div className="cts-layout">
-        <nav className="cts-tabs" role="tablist" aria-label="Alarm Monitoring settings sections" aria-orientation={narrow ? 'horizontal' : 'vertical'} onKeyDown={onTabKey}>
+      <div className={`cts-layout${focusEditor ? ' is-focus' : ''}`}>
+        {narrow && !focusEditor && (
+          <div className="cts-section-picker">
+            <label htmlFor="cts-section-select">Section</label>
+            <select id="cts-section-select" value={tab} onChange={(e) => selectTab(e.target.value)}>
+              {TAB_GROUPS.map((g) => (
+                <optgroup key={g.group} label={g.group}>
+                  {g.items.map((t) => (
+                    <option key={t.key} value={t.key}>
+                      {t.label}
+                      {dirty[t.key] ? ' (unsaved)' : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+          </div>
+        )}
+        <nav className="cts-tabs" role="tablist" aria-label="Alarm Monitoring settings sections" aria-orientation="vertical" onKeyDown={onTabKey} hidden={asRegion}>
           {TAB_GROUPS.map((g) => (
             <div key={g.group} style={{ display: 'contents' }}>
               <div className="cts-tab-group" aria-hidden="true">
@@ -404,7 +464,7 @@ export default function MonitoringSettings() {
             </div>
           ))}
         </nav>
-        <section className="cts-panel" id="cts-panel" role="tabpanel" aria-labelledby={`cts-tab-${current.key}`}>
+        <section className="cts-panel" id="cts-panel" role={asRegion ? 'region' : 'tabpanel'} aria-labelledby={asRegion ? undefined : `cts-tab-${current.key}`} aria-label={asRegion ? current.label : undefined}>
           {panel}
         </section>
       </div>

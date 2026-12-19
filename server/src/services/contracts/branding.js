@@ -36,11 +36,19 @@ const DEFAULT_BRAND = Object.freeze({
   emailFromName: '',
   logoAsset: '',
   portalTitle: 'Homeowner portal',
+  // The monitoring centre's own line (the agreement names who answers the
+  // alarms, the code sheet and welcome packet print the number). Blank = the
+  // company phone is used wherever a number must be printed.
+  monitoringCentrePhone: '',
+  monitoringCentrePhoneDigits: '',
+  // "Monday to Friday, 9 am to 5 pm" for the contact card and the footers.
+  officeHours: '',
 });
 
 // Fields Settings → Branding may edit (logoAsset is set by the logo upload).
 const EDITABLE_FIELDS = Object.freeze(Object.keys(DEFAULT_BRAND).filter((k) => k !== 'logoAsset'));
 const COLOR_FIELDS = Object.freeze(['primaryColor', 'darkColor']);
+const DIGIT_FIELDS = Object.freeze(['phoneDigits', 'monitoringCentrePhoneDigits']);
 const MAX_LEN = 120;
 const EMAIL_RE = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/;
 const HEX6_RE = /^#[0-9a-f]{6}$/i;
@@ -90,7 +98,8 @@ function rawBrandOf(setting) {
 /**
  * Complete brand object: defaults overridden by the non-blank stored fields,
  * phoneDigits derived from the phone when blank, plus the derived helpers
- * phoneHref ("tel:+1…") and websiteUrl. Pure.
+ * phoneHref ("tel:+1…"), websiteUrl and monitoringCentrePhoneHref (blank
+ * when no monitoring centre phone is set). Pure.
  */
 function brandFor(setting) {
   const raw = rawBrandOf(setting);
@@ -111,6 +120,13 @@ function brandFor(setting) {
   else brand.phoneDigits = phoneDigitsFrom(brand.phone) || DEFAULT_BRAND.phoneDigits;
   brand.phoneHref = brand.phoneDigits ? `tel:+${brand.phoneDigits}` : '';
   brand.websiteUrl = websiteUrl(brand.website);
+  // The centre's digits follow its own phone (no default to go stale).
+  if (brand.monitoringCentrePhone && !brand.monitoringCentrePhoneDigits) {
+    brand.monitoringCentrePhoneDigits = phoneDigitsFrom(brand.monitoringCentrePhone);
+  } else if (brand.monitoringCentrePhoneDigits) {
+    brand.monitoringCentrePhoneDigits = brand.monitoringCentrePhoneDigits.replace(/\D+/g, '');
+  }
+  brand.monitoringCentrePhoneHref = brand.monitoringCentrePhone && brand.monitoringCentrePhoneDigits ? `tel:+${brand.monitoringCentrePhoneDigits}` : '';
   return brand;
 }
 
@@ -118,8 +134,8 @@ function brandFor(setting) {
  * Clean + validate a Settings → Branding body (pure). Only known fields are
  * returned, only those present in the body; blank = back to the default.
  * Colours must be #rrggbb (#rgb is expanded), the email must be valid, every
- * value is one line of ≤ 120 chars (address ≤ 200). phoneDigits, when given,
- * must be 7–15 digits.
+ * value is one line of ≤ 120 chars (address ≤ 200). phoneDigits and
+ * monitoringCentrePhoneDigits, when given, must be 7–15 digits.
  * @returns {{ brand: object, problems: Array<{field: string, message: string}> }}
  */
 function validateBrandInput(body) {
@@ -159,7 +175,7 @@ function validateBrandInput(body) {
       problems.push({ field: k, message: 'Website must not contain spaces' });
       continue;
     }
-    if (k === 'phoneDigits' && clean) {
+    if (DIGIT_FIELDS.includes(k) && clean) {
       clean = clean.replace(/\D+/g, '');
       if (clean.length < 7 || clean.length > 15) {
         problems.push({ field: k, message: 'Phone digits must be 7–15 digits' });

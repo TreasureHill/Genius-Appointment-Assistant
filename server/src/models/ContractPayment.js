@@ -14,6 +14,23 @@ const EmailClaimSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// A refund a staff cancel made on this invoice (billing.issueRefunds),
+// recorded the moment Stripe accepted it: finishing an interrupted cancel
+// nets these out, so it never refunds the same money twice.
+const CancelRefundSchema = new mongoose.Schema(
+  {
+    refundId: { type: String, default: '' },
+    cents: { type: Number, default: 0 },
+    // succeeded | pending | failed (billing.mapRefundStatus; kept in step by
+    // the refund webhooks)
+    status: { type: String, default: '' },
+    // none | last_payment | unused_days | all_payments (the cancel's choice)
+    kind: { type: String, default: '' },
+    at: { type: Date, default: null },
+  },
+  { _id: false }
+);
+
 const ContractPaymentSchema = new mongoose.Schema(
   {
     contract: { type: mongoose.Schema.Types.ObjectId, ref: 'AlarmContract', required: true, index: true },
@@ -57,6 +74,7 @@ const ContractPaymentSchema = new mongoose.Schema(
     // and the reconciler retries up to 3 attempts.
     receiptEmail: { type: EmailClaimSchema, default: () => ({}) },
     failureEmail: { type: EmailClaimSchema, default: () => ({}) },
+    cancelRefunds: { type: [CancelRefundSchema], default: [] },
   },
   { timestamps: true }
 );

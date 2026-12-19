@@ -15,7 +15,10 @@ const { contractError } = require('./errors');
 //            in the FRAGMENT, so it never reaches server or proxy logs (same
 //            rule as the set-password links in portalTokens).
 //   verify = aud / iss / exp, the PortalUser exists and is not disabled, the
-//            contract is one of theirs, and the tokenVersion matches. The one
+//            contract is one of theirs and still awaiting its first payment
+//            (anything else answers link_not_needed: the page offers sign-in,
+//            §5.4 of docs/clients-portal-design.md), and the tokenVersion
+//            matches. The one
 //            tolerated difference: a link issued BEFORE the user had any
 //            password stays valid across the password set made with the
 //            INVITE link (tokenVersion +1 and PortalUser.passwordSetVia ===
@@ -50,6 +53,8 @@ const MAX_TOKEN_LENGTH = 2000;
 
 const deps = {
   loadPortalUser: (id) => require('../../models/PortalUser').findById(id).lean(),
+  // Only the status: a pay link is accepted while awaiting_payment alone.
+  loadContract: (id) => require('../../models/AlarmContract').findById(id).select('status').lean(),
   AlarmContract: () => require('../../models/AlarmContract'),
   getSetting: () => require('../../models/Setting').getSingleton(),
   portalTokens: () => require('./portalTokens'),
@@ -111,11 +116,15 @@ function decodePayLink(token) {
 }
 
 /**
- * Verify a pay link end to end: token, then the PortalUser behind it.
+ * Verify a pay link end to end: token, then the PortalUser behind it, then
+ * the contract's status. The status check comes last on purpose: only a
+ * genuine, unrevoked link of this user learns that its contract moved on.
  * @param {string} token
- * @returns {Promise<{userId: string, contractId: string, tokenVersion: number, user: object}>}
+ * @returns {Promise<{userId: string, contractId: string, tokenVersion: number, user: object, contractStatus: string}>}
  * @throws invalid_token (bad signature / aud / iss, expired, unknown or disabled
- *   user, contract not theirs, tokenVersion revoked)
+ *   user, contract not theirs or gone, tokenVersion revoked) |
+ *   link_not_needed {status: 409, contractStatus} (the contract is no longer
+ *   awaiting its first payment: paid, cancelled, replaced …)
  */
 async function verifyPayLink(token) {
   const claims = decodePayLink(token);
@@ -143,7 +152,23 @@ async function verifyPayLink(token) {
     new Date(user.passwordSetAt).getTime() >= claims.iat * 1000 - 1000;
   if (current !== claims.tv && !invitePasswordSet) throw invalid('This payment link was replaced. Please log in to continue.');
   if (!(user.contracts || []).some((c) => idStr(c) === claims.cid)) throw invalid();
-  return { userId: String(user._id), contractId: claims.cid, tokenVersion: current, user };
+  let contract = null;
+  try {
+    contract = plainObj(await deps.loadContract(claims.cid));
+  } catch (err) {
+    if (err && err.name === 'CastError') throw invalid();
+    throw err;
+  }
+  if (!contract) throw invalid();
+  if (contract.status !== 'awaiting_payment') {
+    // errors.js does not know this code (portal-only): the HTTP status is
+    // set here, the contract's own status travels as contractStatus.
+    throw contractError('link_not_needed', 'This payment link is no longer needed. Sign in to see your account.', {
+      status: 409,
+      contractStatus: String(contract.status || ''),
+    });
+  }
+  return { userId: String(user._id), contractId: claims.cid, tokenVersion: current, user, contractStatus: contract.status };
 }
 
 /**

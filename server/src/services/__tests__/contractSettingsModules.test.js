@@ -1018,6 +1018,290 @@ t('scripts/reconcileCalendly.js, which saves the Setting singleton, runs the cop
   }
 });
 
+group('agreement & legal and the other v3 alarm settings (docs/clients-portal-design.md §8.1, §7.1, §2.2, §3.3)');
+
+// Fictional company details the new agreement prints.
+const LEGAL_DETAILS = { address: '100 Example Street, Toronto, ON M5V 0A1', monitoringCentrePhone: '416-555-0100' };
+const PRIVACY_CONTACT = 'Privacy Officer, privacy@example.com';
+const POLL_IDLE = { lastRunAt: null, lastOkAt: null, lastError: '', lastErrorAt: null, checked: 0, changed: 0 };
+function legalReadyDoc({ confirmed = false } = {}) {
+  const doc = freshDoc();
+  Object.assign(doc.alarm.brand, LEGAL_DETAILS);
+  doc.alarm.privacyContact = PRIVACY_CONTACT;
+  if (confirmed) {
+    doc.alarm.legalDetailsConfirmedAt = new Date('2026-12-15T15:00:00Z');
+    doc.alarm.legalDetailsConfirmedBy = 'monmanager';
+  }
+  return doc;
+}
+const pick = (obj, keys) => Object.fromEntries(keys.map((k) => [k, obj[k]]));
+
+t('GET /api/settings: the v3 alarm settings with their defaults, the legal checklist, the agreement record and the DocuSign checker; Stripe lists the webhook events to tick', async () => {
+  state.doc = freshDoc();
+  try {
+    const r = await request('GET', '', { as: 'monStaff' });
+    assert.strictEqual(r.status, 200);
+    const a = r.body.alarm;
+    assert.deepStrictEqual(
+      pick(a, ['codesSource', 'setupRemindersEnabled', 'programCustomPanels', 'signingEmail', 'signingEmailEffective', 'signRemindersEnabled', 'docusignSubject', 'docusignBlurb', 'offerDefaults', 'cancelRefundPolicy', 'privacyContact', 'numberPrefix', 'agreementTermsVersion']),
+      {
+        codesSource: 'homeowner',
+        setupRemindersEnabled: true,
+        programCustomPanels: false,
+        signingEmail: 'app',
+        // Resend is not configured: DocuSign emails the signing links.
+        signingEmailEffective: 'docusign',
+        signRemindersEnabled: true,
+        docusignSubject: '',
+        docusignBlurb: '',
+        offerDefaults: [],
+        cancelRefundPolicy: 'end_of_month',
+        privacyContact: '',
+        numberPrefix: 'GA',
+        agreementTermsVersion: '2026-12',
+      }
+    );
+    assert.strictEqual(settingsRouter.AGREEMENT_TERMS_VERSION, '2026-12');
+    assert.strictEqual(a.signingEmailNote, 'Alarm Monitoring email (Resend) is not configured, so DocuSign emails the signing links.');
+    assert.ok(a.falseAlarmFeeText.length > 0, 'the fee clause text starts from the schema default');
+    assert.deepStrictEqual(a.agreementApproval, { published: false, termsVersion: '', publishedAt: null, publishedBy: '', lawyerReviewed: false, reviewedOn: null, note: '' });
+    assert.deepStrictEqual(a.legal, {
+      missing: ['address', 'monitoringCentrePhone', 'privacyContact'],
+      labels: ['Business address', 'Monitoring centre phone', 'Privacy contact'],
+      confirmed: false,
+      confirmedAt: null,
+      confirmedBy: '',
+      canPublish: false,
+    });
+    assert.deepStrictEqual(a.docusignPoll, POLL_IDLE);
+    assert.deepStrictEqual(r.body.docusign.poll, POLL_IDLE);
+    for (const type of ['refund.updated', 'refund.failed', 'invoice.payment_action_required', 'charge.refunded', 'customer.subscription.deleted', 'checkout.session.completed']) {
+      assert.ok(r.body.stripe.webhookEvents.includes(type), `${type} is listed for the Stripe webhook endpoint`);
+    }
+    // Resend configured: the app emails the signing links itself, unless DocuSign was chosen.
+    Object.assign(env.resend, { apiKey: 're_test_key', from: 'no-reply@example.com', configured: true });
+    const on = (await request('GET', '', { as: 'monStaff' })).body.alarm;
+    assert.deepStrictEqual([on.signingEmail, on.signingEmailEffective, on.signingEmailNote], ['app', 'app', '']);
+    state.doc.alarm.signingEmail = 'docusign';
+    const chosen = (await request('GET', '', { as: 'monStaff' })).body.alarm;
+    assert.deepStrictEqual([chosen.signingEmail, chosen.signingEmailEffective, chosen.signingEmailNote], ['docusign', 'docusign', '']);
+  } finally {
+    noProviders();
+  }
+});
+
+t('PATCH /alarm: the v3 fields are checked (400 validation_failed with every problem, nothing stored) and saved as sent', async () => {
+  const pricing = require('../contracts/pricing');
+  state.doc = freshDoc();
+  const enabled = pricing.getPackages({ includeDisabled: false }).map((p) => p.key);
+  assert.ok(enabled.length > 0, 'the default catalog has enabled plans');
+  const bad = await quiet(() =>
+    request('PATCH', '/alarm', {
+      as: 'monManager',
+      json: {
+        codesSource: 'installer',
+        signingEmail: 'fax',
+        cancelRefundPolicy: 'never',
+        docusignSubject: 'Agreement for {{name}}',
+        falseAlarmFeeText: '   ',
+        privacyContact: 42,
+        offerDefaults: ['not_a_plan'],
+        setupRemindersEnabled: 'maybe',
+        numberPrefix: '9X',
+      },
+    })
+  );
+  assert.strictEqual(bad.status, 400);
+  assert.strictEqual(bad.body.error, 'validation_failed');
+  assert.deepStrictEqual(bad.body.problems.map((p) => p.field).sort(), ['cancelRefundPolicy', 'codesSource', 'docusignSubject', 'falseAlarmFeeText', 'numberPrefix', 'offerDefaults', 'privacyContact', 'setupRemindersEnabled', 'signingEmail']);
+  const message = (field) => bad.body.problems.find((p) => p.field === field).message;
+  assert.strictEqual(message('docusignSubject'), 'DocuSign email subject: unknown placeholder {{name}}. Use {{company}} or {{property}}.');
+  assert.strictEqual(message('falseAlarmFeeText'), 'False-alarm fee text is required.');
+  assert.strictEqual(message('privacyContact'), 'Privacy contact must be text.');
+  assert.strictEqual(message('offerDefaults'), 'Not an enabled plan: not_a_plan.');
+  assert.strictEqual(message('signingEmail'), 'Signing emails are sent by the app (app) or by DocuSign (docusign).');
+  assert.deepStrictEqual([state.doc.alarm.codesSource, state.doc.alarm.signingEmail, state.doc.alarm.numberPrefix], ['homeowner', 'app', 'GA'], 'nothing stored');
+
+  const ok = await quiet(() =>
+    request('PATCH', '/alarm', {
+      as: 'monManager',
+      json: {
+        codesSource: 'generated',
+        signingEmail: 'docusign',
+        cancelRefundPolicy: 'unused_days',
+        docusignSubject: '{{company}}: your monitoring agreement for {{ property }}',
+        docusignBlurb: 'Hello,\r\nPlease review and sign.',
+        falseAlarmFeeText: 'False-alarm fees are passed on at cost.',
+        privacyContact: PRIVACY_CONTACT,
+        offerDefaults: [enabled[0], ` ${enabled[0]} `],
+        setupRemindersEnabled: false,
+        signRemindersEnabled: 'false',
+        programCustomPanels: true,
+        numberPrefix: 'ex',
+      },
+    })
+  );
+  assert.strictEqual(ok.status, 200, JSON.stringify(ok.body));
+  assert.deepStrictEqual(
+    pick(ok.body, ['codesSource', 'signingEmail', 'signingEmailEffective', 'cancelRefundPolicy', 'docusignSubject', 'docusignBlurb', 'falseAlarmFeeText', 'privacyContact', 'offerDefaults', 'setupRemindersEnabled', 'signRemindersEnabled', 'programCustomPanels', 'numberPrefix']),
+    {
+      codesSource: 'generated',
+      signingEmail: 'docusign',
+      signingEmailEffective: 'docusign',
+      cancelRefundPolicy: 'unused_days',
+      docusignSubject: '{{company}}: your monitoring agreement for {{ property }}',
+      docusignBlurb: 'Hello,\nPlease review and sign.',
+      falseAlarmFeeText: 'False-alarm fees are passed on at cost.',
+      privacyContact: PRIVACY_CONTACT,
+      offerDefaults: [enabled[0]],
+      setupRemindersEnabled: false,
+      signRemindersEnabled: false,
+      programCustomPanels: true,
+      numberPrefix: 'EX',
+    }
+  );
+  assert.ok(ok.body.nextContractNumber.startsWith('EX-'), ok.body.nextContractNumber);
+  assert.deepStrictEqual([state.doc.alarm.cancelRefundPolicy, state.doc.alarm.docusignBlurb, [...state.doc.alarm.offerDefaults]], ['unused_days', 'Hello,\nPlease review and sign.', [enabled[0]]]);
+  assert.strictEqual((await request('PATCH', '/alarm', { as: 'monStaff', json: { codesSource: 'homeowner' } })).status, 403, 'a manager’s change');
+});
+
+t('POST /alarm/legal/confirm: every printed detail is needed (409 brand_incomplete with the fields); records who confirmed; a change to a printed detail or the privacy contact clears it, other brand changes do not', async () => {
+  state.doc = freshDoc();
+  const confirm = (confirmed, as = 'monManager') => quiet(() => request('POST', '/alarm/legal/confirm', { as, json: { confirmed } }));
+  const bad = await confirm('yes');
+  assert.deepStrictEqual([bad.status, bad.body.error, bad.body.field], [400, 'validation_failed', 'confirmed']);
+  const missing = await confirm(true);
+  assert.strictEqual(missing.status, 409);
+  assert.deepStrictEqual(missing.body, {
+    error: 'brand_incomplete',
+    message: "Complete the company's legal details first: Business address, Monitoring centre phone, Privacy contact.",
+    fields: ['address', 'monitoringCentrePhone', 'privacyContact'],
+  });
+  assert.strictEqual(state.doc.alarm.legalDetailsConfirmedAt, null, 'nothing recorded');
+
+  state.doc = legalReadyDoc();
+  assert.strictEqual((await confirm(true, 'monStaff')).status, 403, 'a manager’s action');
+  const ok = await confirm(true);
+  assert.strictEqual(ok.status, 200, JSON.stringify(ok.body));
+  assert.deepStrictEqual(pick(ok.body.legal, ['missing', 'confirmed', 'confirmedBy', 'canPublish']), { missing: [], confirmed: true, confirmedBy: 'monmanager', canPublish: true });
+  assert.ok(state.doc.alarm.legalDetailsConfirmedAt instanceof Date);
+
+  // The same privacy contact again is no change; a new one needs a new confirmation.
+  const same = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { privacyContact: PRIVACY_CONTACT } }));
+  assert.deepStrictEqual([same.status, same.body.legal.confirmed], [200, true]);
+  const changed = await quiet(() => request('PATCH', '/alarm', { as: 'monManager', json: { privacyContact: 'Privacy Desk, privacy-desk@example.com' } }));
+  assert.deepStrictEqual(pick(changed.body.legal, ['confirmed', 'confirmedAt', 'confirmedBy', 'canPublish']), { confirmed: false, confirmedAt: null, confirmedBy: '', canPublish: false });
+
+  // Branding: a printed legal detail clears it; the display name does not.
+  assert.strictEqual((await confirm(true)).status, 200);
+  const display = await quiet(() => request('PATCH', '/alarm/brand', { as: 'monManager', json: { companyName: 'Example Alarm Co' } }));
+  assert.deepStrictEqual([display.status, display.body.legal.confirmed], [200, true]);
+  const moved = await quiet(() => request('PATCH', '/alarm/brand', { as: 'monManager', json: { address: '200 Example Avenue, Toronto, ON M5V 0A2' } }));
+  assert.deepStrictEqual([moved.status, moved.body.legal.confirmed], [200, false]);
+
+  // {confirmed: false} withdraws it.
+  assert.strictEqual((await confirm(true)).status, 200);
+  const off = await confirm(false);
+  assert.deepStrictEqual([off.status, off.body.legal.confirmed, off.body.legal.confirmedBy], [200, false, '']);
+});
+
+t('POST /alarm/agreement/publish: 409 brand_incomplete until the details are confirmed, 501 not_ready while the templates module cannot publish, then published once with the review record; later calls only update the record', async () => {
+  const calls = [];
+  const publish = (json, as = 'monManager') => quiet(() => request('POST', '/alarm/agreement/publish', { as, json }));
+  try {
+    state.doc = legalReadyDoc();
+    const unconfirmed = await publish({});
+    assert.strictEqual(unconfirmed.status, 409);
+    assert.deepStrictEqual(unconfirmed.body, {
+      error: 'brand_incomplete',
+      message: "Complete the company's legal details first: These details are correct.",
+      fields: ['legalDetailsConfirmed'],
+    });
+    const bad = await publish({ lawyerReviewed: 'yes', reviewedOn: '2026-02-30', note: 7 });
+    assert.strictEqual(bad.status, 400);
+    assert.deepStrictEqual(bad.body.problems.map((p) => p.field), ['lawyerReviewed', 'reviewedOn', 'note']);
+
+    state.doc = legalReadyDoc({ confirmed: true });
+    settingsRouter._deps.templates = () => ({});
+    const notReady = await publish({ lawyerReviewed: true });
+    assert.deepStrictEqual([notReady.status, notReady.body.error], [501, 'not_ready']);
+    assert.strictEqual(state.doc.alarm.agreementApproval.publishedAt, null, 'nothing recorded');
+
+    settingsRouter._deps.templates = () => ({
+      publishNewAgreement: async (opts) => {
+        calls.push(opts);
+        return { termsVersion: '2026-12' };
+      },
+    });
+    assert.strictEqual((await publish({}, 'monStaff')).status, 403, 'a manager’s action');
+    assert.strictEqual(calls.length, 0);
+    const ok = await publish({ lawyerReviewed: true, reviewedOn: '2026-11-30', note: 'Reviewed by outside counsel.' });
+    assert.strictEqual(ok.status, 200, JSON.stringify(ok.body));
+    assert.deepStrictEqual(calls, [{ by: 'monmanager' }]);
+    const record = ok.body.agreementApproval;
+    assert.deepStrictEqual(
+      { ...record, publishedAt: typeof record.publishedAt },
+      { published: true, termsVersion: '2026-12', publishedAt: 'string', publishedBy: 'monmanager', lawyerReviewed: true, reviewedOn: '2026-11-30T12:00:00.000Z', note: 'Reviewed by outside counsel.' }
+    );
+    assert.strictEqual(ok.body.termsVersion, '2026-12', 'contracts sent from now on carry the new terms version');
+
+    // Published: the same call never re-installs the agreement over later edits.
+    const again = await publish({ lawyerReviewed: false, note: 'Second review pending.' });
+    assert.strictEqual(again.status, 200);
+    assert.strictEqual(calls.length, 1, 'publishNewAgreement ran once');
+    assert.deepStrictEqual(again.body.agreementApproval, { ...record, lawyerReviewed: false, reviewedOn: null, note: 'Second review pending.' });
+  } finally {
+    settingsRouter._deps.templates = savedRouterDeps.templates;
+    state.doc = freshDoc();
+  }
+});
+
+t('approvalInput, legalDetailsStatus, offerDefaultsInput, alarmText (pure)', () => {
+  const now = new Date('2026-12-17T15:00:00Z');
+  const { approvalInput, legalDetailsStatus, offerDefaultsInput, alarmText } = settingsRouter;
+  assert.deepStrictEqual(approvalInput({}, now), { value: { lawyerReviewed: false, reviewedOn: null, note: '' }, problems: [] });
+  assert.deepStrictEqual(approvalInput({ reviewedOn: '2026-12-18' }, now).problems, [], 'a day ahead is allowed (time zones)');
+  assert.deepStrictEqual(approvalInput({ reviewedOn: '2026-12-20' }, now).problems, [{ field: 'reviewedOn', message: 'The review date cannot be in the future.' }]);
+  assert.deepStrictEqual(approvalInput({ reviewedOn: '17/12/2026' }, now).problems, [{ field: 'reviewedOn', message: 'The review date must be a date (YYYY-MM-DD).' }]);
+  assert.deepStrictEqual(approvalInput({ note: 'x'.repeat(1001) }, now).problems, [{ field: 'note', message: 'The note must be at most 1000 characters.' }]);
+
+  const ready = legalReadyDoc({ confirmed: true });
+  assert.deepStrictEqual(pick(legalDetailsStatus(ready), ['missing', 'confirmed', 'canPublish']), { missing: [], confirmed: true, canPublish: true });
+  ready.alarm.privacyContact = '   ';
+  assert.deepStrictEqual(pick(legalDetailsStatus(ready), ['missing', 'labels', 'canPublish']), { missing: ['privacyContact'], labels: ['Privacy contact'], canPublish: false });
+  assert.deepStrictEqual(Object.keys(settingsRouter.LEGAL_BRAND_FIELDS), ['legalName', 'address', 'phone', 'email', 'monitoringCentreName', 'monitoringCentrePhone']);
+
+  assert.deepStrictEqual(offerDefaultsInput([]), { value: [] }, '[] = every enabled plan pre-ticked');
+  assert.deepStrictEqual(offerDefaultsInput('basic'), { problem: 'Default plans must be a list of plan keys.' });
+  assert.deepStrictEqual(offerDefaultsInput([1]), { problem: 'Default plans must be a list of plan keys.' });
+
+  const subject = { label: 'DocuSign email subject', max: 100, placeholders: true };
+  assert.deepStrictEqual(alarmText('Sign\nnow', subject), { value: 'Sign now' }, 'one line');
+  assert.deepStrictEqual(alarmText('x'.repeat(101), subject), { problem: 'DocuSign email subject must be at most 100 characters.' });
+  assert.deepStrictEqual(alarmText(null, subject), { value: '' });
+  assert.deepStrictEqual(alarmText('', { label: 'False-alarm fee text', max: 600, required: true }), { problem: 'False-alarm fee text is required.' });
+});
+
+t('POST /test/resend: a sending-only Resend key (the check answers restricted) is reported as restricted, not as a failure (§11)', async () => {
+  const realVerify = mailer.verifyFor;
+  fakeProviders();
+  try {
+    Object.assign(env.resend, { apiKey: 're_test_key', from: 'no-reply@example.com', configured: true });
+    mailer.verifyFor = async (module) => ({ ok: true, restricted: module === 'monitoring', message: 'This key can only send emails, so the domain check was skipped.' });
+    const r = await request('POST', '/test/resend', { as: 'monManager', json: {} });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(r.body, { ok: true, restricted: true, message: 'This key can only send emails, so the domain check was skipped.', provider: 'resend' });
+    assert.strictEqual(state.doc.resendHealth.ok, true);
+    mailer.verifyFor = async () => ({ ok: true, message: 'Resend is ready.' });
+    assert.strictEqual((await request('POST', '/test/resend', { as: 'monManager', json: {} })).body.restricted, false, 'a full-access key');
+  } finally {
+    mailer.verifyFor = realVerify;
+    noProviders();
+    Object.assign(mailer._deps, savedMailerDeps);
+    resend._deps.request = savedResendRequest;
+  }
+});
+
 group('access fallbacks (track A modules missing)');
 t('isMissingModule: only "this very module is missing", never a failure inside it', () => {
   const { isMissingModule } = settingsRouter;

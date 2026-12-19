@@ -1,11 +1,13 @@
-const mongoose = require('mongoose');
 const AlarmContract = require('../../models/AlarmContract');
 const ContractPayment = require('../../models/ContractPayment');
 const ContractDocument = require('../../models/ContractDocument');
 const Project = require('../../models/Project');
+const Setting = require('../../models/Setting');
 const env = require('../../config/env');
 const metrics = require('./metrics');
 const pricing = require('./pricing');
+const { labelsFor, CUSTOM_PLAN_LABEL } = require('./offer');
+const clientLabel = require('./clientLabel');
 const { contractError } = require('./errors');
 const { monthsBetween } = require('./schedule');
 
@@ -37,6 +39,11 @@ const { monthsBetween } = require('./schedule');
 // buildAnalyticsPayload, toClientRow, paymentsToCsv …); the async functions
 // only fetch. No codes or tokens are ever selected: `alarm` holds bookkeeping
 // about the codes, never the codes themselves (they live in AlarmSecret).
+//
+// Custom clients (no builder lot, docs/clients-portal-design.md §1): project
+// and lot are null; per-project numbers put them in one "Custom clients"
+// bucket (metrics.CUSTOM_PROJECT) and the project filters accept it. Custom
+// plans (c_ keys) group as one "Custom plan" row in the package mix.
 
 const MS_DAY = 24 * 60 * 60 * 1000;
 const BILLING_LIVE = ['active', 'past_due', 'unpaid'];
@@ -53,6 +60,9 @@ const CLIENTS_CSV_LIMIT = 20000;
 
 // Statuses the Clients page shows by default (signed homeowners, incl. cancelled).
 const DEFAULT_CLIENT_STATUSES = ['awaiting_payment', 'active', 'past_due', 'unpaid', 'canceled'];
+// The "In progress" chip (status=in_progress): agreements not signed yet, so a
+// draft saved from the New client wizard can be found on the Clients page.
+const IN_PROGRESS_STATUSES = ['draft', 'sent'];
 const INSTALLATION_STATUSES = ['pending', 'scheduled', 'installed'];
 const CLIENT_DOCUMENT_KINDS = ['agreement_signed', 'certificate', 'code_sheet', 'welcome_packet'];
 const DOCUMENT_SLOT = { agreement_signed: 'signed', certificate: 'certificate', code_sheet: 'codeSheet', welcome_packet: 'welcomePacket' };
@@ -89,8 +99,8 @@ function projectionCollisions(fields) {
 }
 
 const ANALYTICS_FIELDS = mergeFields(
-  'number status isCurrent project lot package pricing purchasers.name purchasers.role purchasers.signs',
-  'property.lotNumber property.projectName property.address billing.status billing.startedAt billing.endedAt',
+  'number status isCurrent clientType project lot package pricing purchasers.name purchasers.role purchasers.signs',
+  'property.lotNumber property.projectName property.address property.city billing.status billing.startedAt billing.endedAt',
   'billing.currentPeriodEnd billing.cancelAtPeriodEnd billing.paidCount billing.firstPaidAt billing.customerId signedAt createdAt'
 );
 const PAYMENT_FIELDS = mergeFields(
@@ -102,7 +112,7 @@ const PAYMENT_FIELDS = mergeFields(
 const CLIENT_FIELDS = mergeFields(metrics.ROW_FIELDS, 'reminders alarm payLink portal paymentSetupNudgeSentAt paymentSetupNudgeCount');
 // Summary tiles over the whole filter (clientsSummary) and the CSV's contract columns.
 const CLIENT_TILE_FIELDS = mergeFields('status alarm.accountNumber alarm.installationStatus alarm.documents');
-const CSV_CONTRACT_FIELDS = mergeFields('number purchasers.name project lot property.lotNumber property.projectName');
+const CSV_CONTRACT_FIELDS = mergeFields('number purchasers.name clientType project lot property.lotNumber property.projectName');
 const FIELD_LISTS = Object.freeze({ ANALYTICS_FIELDS, PAYMENT_FIELDS, CLIENT_FIELDS, CLIENT_TILE_FIELDS, CSV_CONTRACT_FIELDS });
 
 // ---------------------------------------------------------------------------
@@ -358,13 +368,19 @@ function computeKpis({ contracts = [], payments = [], now = new Date() } = {}) {
   };
 }
 
-/** Paying customers by package (pure). */
+/**
+ * Paying customers by package (pure). Catalog plans by key with the catalog
+ * label (a per-client price stays under its plan); every custom plan (c_ key)
+ * in one row {key: 'custom', label: 'Custom plan'}.
+ */
 function packageMix(contracts = []) {
   const by = new Map();
   for (const c of contracts) {
     if (c.isCurrent === false || !BILLING_LIVE.includes(c.status)) continue;
-    const key = c.package || 'unknown';
-    const row = by.get(key) || { key, label: packageLabel(c.package) || 'No package', count: 0, mrrCents: 0 };
+    const custom = Boolean(c.package) && labelsFor(c).isCustom;
+    const key = custom ? 'custom' : c.package || 'unknown';
+    const label = custom ? CUSTOM_PLAN_LABEL : packageLabel(c.package) || 'No package';
+    const row = by.get(key) || { key, label, count: 0, mrrCents: 0 };
     row.count += 1;
     row.mrrCents += num(c.pricing && c.pricing.unitCents);
     by.set(key, row);
@@ -372,16 +388,26 @@ function packageMix(contracts = []) {
   return [...by.values()].sort((a, b) => b.mrrCents - a.mrrCents || a.label.localeCompare(b.label));
 }
 
-/** Per-project active count, MRR and all-time collected (pure). */
+/**
+ * Per project (pure): billing accounts (`accounts`: active, past due and
+ * unpaid, the statuses the MRR and the "Billing accounts" tile count; V-07),
+ * `active` (status active only, kept for older pages), every current
+ * agreement (`total`), MRR and all-time collected.
+ */
 function byProject({ contracts = [], payments = [], projectNames = new Map() } = {}) {
   const rows = new Map();
   const projectOf = new Map();
   const rowFor = (c) => {
-    const pid = idStr(c.project);
+    // Custom clients have no project: one "Custom clients" bucket.
+    const custom = clientLabel.isCustomClient(c);
+    const pid = custom ? metrics.CUSTOM_PROJECT : idStr(c.project);
     if (!pid) return null;
     const row = rows.get(pid) || {
       projectId: pid,
-      name: projectNames.get(pid) || (c.project && c.project.name) || (c.property && c.property.projectName) || '',
+      name: custom
+        ? metrics.CUSTOM_PROJECT_NAME
+        : projectNames.get(pid) || (c.project && c.project.name) || (c.property && c.property.projectName) || '',
+      accounts: 0,
       active: 0,
       total: 0,
       mrrCents: 0,
@@ -397,7 +423,10 @@ function byProject({ contracts = [], payments = [], projectNames = new Map() } =
     if (c.isCurrent === false) continue;
     row.total += 1;
     if (c.status === 'active') row.active += 1;
-    if (BILLING_LIVE.includes(c.status)) row.mrrCents += num(c.pricing && c.pricing.unitCents);
+    if (BILLING_LIVE.includes(c.status)) {
+      row.accounts += 1;
+      row.mrrCents += num(c.pricing && c.pricing.unitCents);
+    }
   }
   for (const p of payments) {
     if (!isLive(p) || p.status !== 'paid') continue;
@@ -500,10 +529,23 @@ function groupDocuments(rows = []) {
 const EMPTY_DOCS = Object.freeze({ signed: null, certificate: null, codeSheet: null, welcomePacket: null });
 
 /**
+ * Whether we hold this client's keypad PINs (pure; R4-09): always for a lot
+ * client, for a custom client only when Settings say we program their panel
+ * (alarm.programCustomPanels). The one rule is clientLabel.pinsRequiredFor,
+ * shared with the templates, the setup routes and the code generator
+ * (contractAnalytics.test.js keeps them in step).
+ * @param {object} c lean contract (clientType, lot)
+ * @param {object|null} setting
+ */
+const pinsRequiredFor = clientLabel.pinsRequiredFor;
+
+/**
  * One Clients row (pure): the dashboard row + the alarm account, documents,
  * pay link and reminder bookkeeping. Nothing secret: PINs are in AlarmSecret.
+ * `pinsRequired` (pinsRequiredFor over `setting`) tells the reveal dialog
+ * whether this client has keypad PINs before anything is decrypted.
  */
-function toClientRow(c, { now = new Date(), documents = EMPTY_DOCS } = {}) {
+function toClientRow(c, { now = new Date(), documents = EMPTY_DOCS, setting = null } = {}) {
   const row = metrics.toRow(c, now);
   const a = c.alarm || {};
   const sys = a.system || {};
@@ -516,7 +558,9 @@ function toClientRow(c, { now = new Date(), documents = EMPTY_DOCS } = {}) {
     homeowner: homeownerName(c),
     address: (c.property && c.property.address) || '',
     closingDate: (c.property && c.property.closingDate) || null,
-    packageLabel: packageLabel(c.package),
+    // What the homeowner signed (offer.labelsFor via the dashboard row: the
+    // snapshot label of a custom plan), else the catalog label.
+    packageLabel: row.packageLabel || packageLabel(c.package),
     alarm: {
       accountNumber: a.accountNumber || '',
       accountAssignedAt: a.accountAssignedAt || null,
@@ -532,6 +576,7 @@ function toClientRow(c, { now = new Date(), documents = EMPTY_DOCS } = {}) {
       welcomePacketSentAt: docs.welcomePacketSentAt || null,
     },
     codesVersion: num(a.codesVersion),
+    pinsRequired: pinsRequiredFor(c, setting),
     documents: {
       signed: documents.signed || null,
       certificate: documents.certificate || null,
@@ -550,37 +595,78 @@ function toClientRow(c, { now = new Date(), documents = EMPTY_DOCS } = {}) {
   };
 }
 
-/** Summary tiles for the Clients page over every row in the filter (pure). */
-function clientsSummary(rows = []) {
-  const s = { total: 0, withAccount: 0, installed: 0, scheduled: 0, awaitingInstall: 0, awaitingPayment: 0, active: 0, pastDue: 0, documentsMissing: 0 };
+// Signed agreements still running (not cancelled): the only ones that can
+// be waiting for an install or a connection (V-04).
+const INSTALL_WAIT_STATUSES = Object.freeze(['awaiting_payment', 'active', 'past_due', 'unpaid']);
+
+/**
+ * Summary tiles for the Clients page over every row in the filter (pure).
+ * `inProgress` (draft / sent, for the "In progress" chip) is counted
+ * separately by clientsRows, because the default filter excludes them.
+ * awaitingInstall = running agreements (INSTALL_WAIT_STATUSES) not installed
+ * or connected yet; of those, pendingInstall have nothing scheduled (the
+ * "Awaiting install or connection" tile) and scheduledInstall have an install
+ * or test scheduled (its hint). A cancelled client never waits for one.
+ * installedRunning = running agreements installed or connected (the
+ * "Installed" / "Connected" tile), so installedRunning + awaitingInstall =
+ * the running agreements (the Accounts tile). `installed` and `scheduled`
+ * count every status (kept for older pages).
+ */
+function clientsSummary(rows = [], { inProgress = 0 } = {}) {
+  const s = {
+    total: 0,
+    withAccount: 0,
+    installed: 0,
+    installedRunning: 0,
+    scheduled: 0,
+    awaitingInstall: 0,
+    pendingInstall: 0,
+    scheduledInstall: 0,
+    awaitingPayment: 0,
+    active: 0,
+    pastDue: 0,
+    documentsMissing: 0,
+    inProgress,
+  };
   for (const c of rows) {
     const a = c.alarm || {};
     s.total += 1;
     if (a.accountNumber) s.withAccount += 1;
     const inst = a.installationStatus || 'pending';
-    if (inst === 'installed') s.installed += 1;
-    else {
+    if (inst === 'installed') {
+      s.installed += 1;
+      if (INSTALL_WAIT_STATUSES.includes(c.status)) s.installedRunning += 1;
+    } else {
       if (inst === 'scheduled') s.scheduled += 1;
-      if (['active', 'past_due', 'unpaid', 'awaiting_payment'].includes(c.status)) s.awaitingInstall += 1;
+      if (INSTALL_WAIT_STATUSES.includes(c.status)) {
+        s.awaitingInstall += 1;
+        if (inst === 'scheduled') s.scheduledInstall += 1;
+        else s.pendingInstall += 1;
+      }
     }
     if (c.status === 'awaiting_payment') s.awaitingPayment += 1;
     if (c.status === 'active') s.active += 1;
     if (DELINQUENT.includes(c.status)) s.pastDue += 1;
+    // Only the welcome packet can be missing: the code sheet is made on
+    // demand and never stored (clients-portal-design §4.6).
     const docs = a.documents || {};
-    if (BILLING_LIVE.includes(c.status) && (!docs.welcomePacket || !docs.codeSheet)) s.documentsMissing += 1;
+    if (BILLING_LIVE.includes(c.status) && !docs.welcomePacket) s.documentsMissing += 1;
   }
   return s;
 }
 
 /**
  * Mongo filter for the Clients list (pure): metrics.buildListFilter plus
- * installation / account / docs. Signed statuses by default; status=all lifts it.
+ * installation / account / docs. Signed statuses by default; status=all lifts
+ * it; status=in_progress = draft + sent. clientType=custom|lot and the
+ * project bucket 'custom' come from buildListFilter.
  * @throws validation_failed for unknown filter values
  */
 function clientsFilter(f = {}, now = new Date()) {
   const q = { ...f };
   if (q.status == null || q.status === '') q.status = DEFAULT_CLIENT_STATUSES;
   else if (String(q.status) === 'all') delete q.status;
+  else if (String(q.status) === 'in_progress') q.status = IN_PROGRESS_STATUSES;
   const filter = metrics.buildListFilter(q, now);
   const extra = [];
   // Single string values only: an array or an object (a smuggled operator) is refused.
@@ -599,7 +685,8 @@ function clientsFilter(f = {}, now = new Date()) {
     extra.push(account === '1' ? { 'alarm.accountNumber': { $nin: ['', null] } } : { 'alarm.accountNumber': { $in: ['', null] } });
   }
   if (pick('docs', ['missing'], 'docs must be "missing"')) {
-    extra.push({ $or: [{ 'alarm.documents.welcomePacket': null }, { 'alarm.documents.codeSheet': null }] });
+    // The welcome packet only, like clientsSummary (§4.6: no stored code sheet).
+    extra.push({ 'alarm.documents.welcomePacket': null });
   }
   if (extra.length) filter.$and = [...(filter.$and || []), ...extra];
   return filter;
@@ -730,13 +817,15 @@ function parseRange(f = {}) {
 // Fetching
 // ---------------------------------------------------------------------------
 
+// Project filter values: project ids and 'custom' (the Custom clients bucket).
 function validProjectIds(projectIds) {
-  return metrics.toList(projectIds).filter((p) => mongoose.isValidObjectId(p));
+  return metrics.projectFilterValues(projectIds);
 }
+// Mongo match for those values ({} = everything).
 function projectScope(projectIds) {
-  const ids = validProjectIds(projectIds);
-  return ids.length ? { project: { $in: ids.map((p) => new mongoose.Types.ObjectId(p)) } } : {};
+  return metrics.projectClause(projectIds, { cast: true }) || {};
 }
+const scoped = (scope) => Object.keys(scope).length > 0;
 
 /**
  * @param {{projectIds?: string|string[], months?: number, now?: Date}} [f]
@@ -749,7 +838,7 @@ async function analytics({ projectIds, months = DEFAULT_MONTHS, now = new Date()
     Project.find({}).select('name').lean(),
   ]);
   const payQuery = { status: { $ne: 'draft' } };
-  if (scope.project) payQuery.contract = { $in: contracts.map((c) => c._id) };
+  if (scoped(scope)) payQuery.contract = { $in: contracts.map((c) => c._id) };
   const payments = await ContractPayment.find(payQuery).select(PAYMENT_FIELDS).limit(CSV_LIMIT).lean();
   const projectNames = new Map(projects.map((p) => [String(p._id), p.name || '']));
   return buildAnalyticsPayload({ contracts, payments, projectNames, now, months, projectIds: validProjectIds(projectIds) });
@@ -777,7 +866,10 @@ async function clientsRows(f = {}) {
   const now = new Date();
   const filter = clientsFilter(f, now);
   const { limit, page, skip } = metrics.pageParams(f);
-  const [docs, total, tileRows] = await Promise.all([
+  // The "In progress" chip counts drafts + sent agreements under the same
+  // other filters (search, project, client type …).
+  const inProgressFilter = clientsFilter({ ...f, status: 'in_progress' }, now);
+  const [docs, total, tileRows, inProgress, setting] = await Promise.all([
     AlarmContract.find(filter)
       .select(CLIENT_FIELDS)
       .sort(clientsSortSpec(f.sort))
@@ -788,15 +880,18 @@ async function clientsRows(f = {}) {
       .lean(),
     AlarmContract.countDocuments(filter),
     AlarmContract.find(filter).select(CLIENT_TILE_FIELDS).limit(CLIENTS_CSV_LIMIT).lean(),
+    AlarmContract.countDocuments(inProgressFilter),
+    // alarm.programCustomPanels, for each row's pinsRequired.
+    Setting.getSingleton(),
   ]);
   const grouped = await documentsFor(docs.map((c) => c._id));
   return {
-    items: docs.map((c) => toClientRow(c, { now, documents: grouped.get(String(c._id)) || EMPTY_DOCS })),
+    items: docs.map((c) => toClientRow(c, { now, documents: grouped.get(String(c._id)) || EMPTY_DOCS, setting })),
     total,
     page,
     pages: Math.max(1, Math.ceil(total / limit)),
     limit,
-    summary: clientsSummary(tileRows),
+    summary: clientsSummary(tileRows, { inProgress }),
   };
 }
 
@@ -833,9 +928,9 @@ async function paymentsCsv(f = {}) {
   const { from, toExclusive } = parseRange(f);
   const q = { status: { $ne: 'draft' } };
   const scope = projectScope(f.project || f.projectIds);
-  if (scope.project) {
-    const scoped = await AlarmContract.find(scope).select('_id').lean();
-    q.contract = { $in: scoped.map((c) => c._id) };
+  if (scoped(scope)) {
+    const inScope = await AlarmContract.find(scope).select('_id').lean();
+    q.contract = { $in: inScope.map((c) => c._id) };
   }
   if (from || toExclusive) {
     const range = {};
@@ -882,13 +977,16 @@ module.exports = {
   buildAnalyticsPayload,
   groupDocuments,
   toClientRow,
+  pinsRequiredFor,
   clientsSummary,
+  INSTALL_WAIT_STATUSES,
   clientsFilter,
   clientsSortSpec,
   paymentsToCsv,
   parseRange,
   validProjectIds,
   DEFAULT_CLIENT_STATUSES,
+  IN_PROGRESS_STATUSES,
   INSTALLATION_STATUSES,
   CLIENT_DOCUMENT_KINDS,
   MIN_MONTHS,

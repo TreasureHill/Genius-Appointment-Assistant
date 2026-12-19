@@ -133,6 +133,31 @@ const CONTRACT_STATUS_META = Object.freeze({
 // Admin / portal action guards. Each takes the contract (status must already be
 // derived) and returns true when the action is allowed right now.
 const st = (c) => (c && c.status) || deriveContractStatus(c || {});
+const SIGNED_LIVE = Object.freeze(['awaiting_payment', 'active', 'past_due', 'unpaid']);
+// A cancellation staff still have to finish (docs/clients-portal-design.md
+// §3.5): the client's own "cancel today" from the portal ended the service
+// and left the refund to staff, or an earlier cancel stopped before its
+// email went out (cancel.emailPending).
+function cancelToFinish(c) {
+  if (!c) return false;
+  const r = c.cancelRequest || {};
+  return Boolean((r.requestedAt && !r.handledAt) || (c.cancel && c.cancel.emailPending));
+}
+// A remote direct agreement whose clients have all signed waits for the
+// company's countersignature (§7.4): the same turn rule as
+// envelopeSync.currentTurn, which this module cannot require (envelopeSync
+// requires it). In person the representative signs on the same tablet
+// (signing_view); POST /:id/countersign checks the turn again itself.
+const SIGNER_DONE = new Set(['signed', 'completed']);
+function countersignOpen(c) {
+  if (!c || st(c) !== 'sent' || c.signingMode === 'in_person') return false;
+  const e = c.envelope || {};
+  if (!e.id || !['sent', 'delivered'].includes(e.status)) return false;
+  const cs = c.companySigner || {};
+  if (!cs.recipientId || !cs.clientUserId || SIGNER_DONE.has(cs.signStatus) || cs.signStatus === 'declined') return false;
+  const signers = (c.purchasers || []).filter((p) => p && p.recipientId && p.signs !== false);
+  return !signers.some((p) => p.signStatus === 'declined') && signers.every((p) => SIGNER_DONE.has(p.signStatus));
+}
 const ACTION_GUARDS = Object.freeze({
   // Draft-only edits of purchasers / property / signing mode.
   edit: (c) => st(c) === 'draft',
@@ -145,9 +170,14 @@ const ACTION_GUARDS = Object.freeze({
   void: (c) => st(c) === 'sent',
   refresh: (c) => Boolean(c && c.envelope && c.envelope.id),
   signing_view: (c) => st(c) === 'sent' && c.signingMode === 'in_person',
+  countersign: (c) => countersignOpen(c),
   // A dead contract (declined, voided, or cancelled: the homeowner wants to
-  // restart, or the house changed hands) is replaced by a fresh draft.
-  regenerate: (c) => ['declined', 'voided', 'canceled'].includes(st(c)),
+  // restart, or the house changed hands) is replaced by a fresh draft, once
+  // (a replaced one is not current any more). A cancellation still to finish
+  // (the refund and the client's one cancel email, §3.4/§3.5) goes through
+  // the Cancel dialog first; its `restart` option starts again in the same step.
+  regenerate: (c) =>
+    ['declined', 'voided', 'canceled'].includes(st(c)) && c.isCurrent !== false && !(st(c) === 'canceled' && cancelToFinish(c)),
   set_package: (c) => c && c.needsAttention === 'package_missing',
   // Fix or add a purchaser's email / phone after signing (paper contracts can
   // be recorded without one; typos happen). Re-invites the portal account.
@@ -158,12 +188,29 @@ const ACTION_GUARDS = Object.freeze({
     st(c) === 'awaiting_payment' &&
     !c.needsAttention &&
     !(c.billing && c.billing.subscriptionId && LIVE_BILLING_STATUSES.includes(c.billing.status)),
-  billing_portal: (c) => Boolean(c && c.billing && c.billing.customerId),
-  send_reminder: (c) => ['active', 'past_due'].includes(st(c)),
-  // awaiting_payment too: a signed contract whose homeowner never sets up
-  // payment must be closable (billing.cancelWithoutSubscription).
-  cancel: (c) => ['awaiting_payment', 'active', 'past_due', 'unpaid'].includes(st(c)),
-  sync_stripe: (c) => Boolean(c && c.billing && c.billing.customerId),
+  // A Stripe customer of its own: signed (or ended) agreements only. A
+  // restart draft carries the previous agreement's customer id (§3.6) but has
+  // no billing yet, so it gets neither the portal nor the sync.
+  billing_portal: (c) => Boolean(c && c.billing && c.billing.customerId) && [...SIGNED_LIVE, 'canceled'].includes(st(c)),
+  // "Your next payment" now. Not once the service ends at the end of the
+  // paid period: no payment is coming (the reminder worker skips those too).
+  send_reminder: (c) => ['active', 'past_due'].includes(st(c)) && !(c.billing && c.billing.cancelAtPeriodEnd),
+  // The Cancel dialog (§3.1): sent → the envelope is voided; awaiting_payment
+  // too (a signed contract whose homeowner never sets up payment must be
+  // closable); a cancelled contract only while a cancel is left to finish
+  // (portal "cancel today", or an unfinished staff cancel).
+  cancel: (c) => ['sent', ...SIGNED_LIVE].includes(st(c)) || (st(c) === 'canceled' && cancelToFinish(c)),
+  sync_stripe: (c) => Boolean(c && c.billing && c.billing.customerId) && [...SIGNED_LIVE, 'canceled'].includes(st(c)),
+  // §8.6: staff mark the monitoring live once, on a signed current contract.
+  // A signed one already cancelled, while its cancellation is still to
+  // finish, may get its real (past) start date: the late-start check of that
+  // cancel reads it (R1-07; the route then requires the day and sends no email).
+  monitoring_live: (c) =>
+    c.isCurrent !== false &&
+    !c.monitoringStartedAt &&
+    (SIGNED_LIVE.includes(st(c)) || (st(c) === 'canceled' && Boolean(c.signedAt) && cancelToFinish(c))),
+  // §7.4: "Copy given to the client?" after an in-person / paper signing.
+  copy_received: (c) => [...SIGNED_LIVE, 'canceled'].includes(st(c)) && Boolean(c.signedAt),
   // Monitoring v2 — the alarm account. A live contract (not dead, not replaced)
   // can get its account number and panel codes at any stage; the welcome
   // packet goes out once the agreement is signed.
@@ -187,6 +234,16 @@ function assertCan(action, contract) {
   }
   if (action === 'send' && contract && contract.signingMode === 'paper' && st(contract) === 'draft') {
     throw contractError('invalid_state', 'This is a paper contract: upload the signed PDF instead of sending it through DocuSign');
+  }
+  if (action === 'monitoring_live' && contract && contract.monitoringStartedAt) {
+    throw contractError('invalid_state', 'Monitoring is already marked live for this agreement');
+  }
+  if (action === 'send_reminder' && contract && contract.billing && contract.billing.cancelAtPeriodEnd && ['active', 'past_due'].includes(st(contract))) {
+    throw contractError('invalid_state', 'No payment is coming: the service ends at the end of the paid period');
+  }
+  if (action === 'regenerate' && contract && ['declined', 'voided', 'canceled'].includes(st(contract))) {
+    if (contract.isCurrent === false) throw contractError('invalid_state', 'This contract has already been replaced');
+    throw contractError('invalid_state', "Finish the cancellation first (Cancel): the refund and the client's cancel email are still open");
   }
   throw contractError('invalid_state', `Cannot ${action.replace(/_/g, ' ')} a contract that is ${st(contract)}`);
 }
@@ -214,4 +271,5 @@ module.exports = {
   canPerform,
   assertCan,
   canReopenLot,
+  cancelToFinish,
 };

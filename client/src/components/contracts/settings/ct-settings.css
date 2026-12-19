@@ -80,13 +80,18 @@
 .cts-panel {
   min-width: 0;
 }
+/* An open template editor uses the whole width (its back button returns to
+   the list, where the section rail shows again). */
+.cts-layout.is-focus {
+  grid-template-columns: minmax(0, 1fr);
+}
 .cts-panel > .card:last-child {
   margin-bottom: 0;
 }
 @media (max-width: 900px) {
   .cts-layout {
-    grid-template-columns: 1fr;
-    gap: 14px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
   }
   .cts-tabs {
     flex-direction: row;
@@ -106,8 +111,8 @@
 /* ---- Forms ------------------------------------------------------------- */
 .cts-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-  gap: 2px 18px;
+  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+  gap: 0 16px;
 }
 .cts-grid .cts-wide {
   grid-column: 1 / -1;
@@ -166,6 +171,18 @@
   background: var(--warn-soft);
   border-color: rgba(180, 83, 9, 0.3);
 }
+/* Unknown placeholders under the template body (TemplateEditor). */
+.cts-unknown {
+  margin: 10px 0 0;
+}
+.cts-unknown code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.cts-unknown ul {
+  margin: 4px 0 6px;
+  padding-left: 20px;
+}
 /* Validation problems under a form (shared.jsx Problems): red while the
    user edits, amber when the saved values already fail a check. */
 .cts-problems {
@@ -209,6 +226,15 @@
   gap: 8px;
   align-items: center;
   flex-wrap: wrap;
+}
+/* A field with a button beside it ("Fill in"): the field gives up the room,
+   the button keeps its label on one line. */
+.cts-inline > input {
+  min-width: 0;
+}
+.cts-inline > input + button {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .cts-num {
   text-align: right;
@@ -415,34 +441,58 @@
   background: var(--panel-subtle);
   border-bottom: 1px solid var(--border);
 }
+/* The PDF header band: logo on the dark colour, the title in black or white
+   (whichever reads on it) and the subtitle in the primary colour (made
+   lighter or darker only when it would not read there), over a primary rule
+   (documentPdf.drawHeader). The preview column can be as
+   narrow as 280 px: the logo stays small and the title wraps under it. */
 .cts-doc-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 14px 18px 12px;
+  gap: 8px 12px;
+  padding: 12px 18px;
+  background: var(--cts-dark, #0b0b0b);
   border-bottom: 3px solid var(--cts-primary, #f5a800);
   font-family: Helvetica, Arial, sans-serif;
-}
-.cts-doc-head img {
-  height: 34px;
-  max-width: 160px;
-  object-fit: contain;
 }
 .cts-doc-head .cts-doc-title {
   font-weight: 700;
   font-size: 15px;
-  color: var(--cts-dark, #0b0b0b);
+  color: var(--cts-on-dark, #fff);
 }
 .cts-doc-head .cts-doc-sub {
   font-size: 11px;
-  color: #6b7280;
+  color: var(--cts-primary-on-dark, var(--cts-primary, #f5a800));
 }
 .cts-doc-head .cts-doc-note {
-  font-size: 11px;
-  color: #6b7280;
+  margin-left: auto;
   text-align: right;
   white-space: nowrap;
+}
+/* The logo as PDFs and emails draw it on the dark colour; a see-through
+   logo with dark lettering sits on a white plate (templateDefaults.logoNeedsPlate). */
+.cts-band-logo {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+.cts-band-logo img {
+  display: block;
+  height: 32px;
+  max-width: 120px;
+  object-fit: contain;
+}
+.cts-band-logo.is-plated {
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: #fff;
+}
+.cts-band-logo.is-plated img {
+  height: 26px;
 }
 .cts-doc-foot {
   display: flex;
@@ -454,6 +504,15 @@
   color: #6b7280;
   border-top: 1px solid #e5e7eb;
 }
+.cts-doc-foot > span:last-child {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.cts-email-band {
+  padding: 14px 18px;
+  background: var(--cts-dark, #0b0b0b);
+  border-bottom: 4px solid var(--cts-primary, #f5a800);
+}
 .cts-email-mock {
   padding: 16px 18px;
   font-family: Arial, Helvetica, sans-serif;
@@ -463,14 +522,6 @@
 }
 .cts-email-mock p {
   margin: 0 0 10px;
-}
-.cts-email-brand {
-  font-weight: 700;
-  font-size: 15px;
-  padding-bottom: 8px;
-  margin-bottom: 12px;
-  border-bottom: 2px solid var(--cts-primary, #f5a800);
-  color: var(--cts-dark, #0b0b0b);
 }
 .cts-email-btn {
   display: inline-block;
@@ -487,25 +538,28 @@
   padding-top: 10px;
   margin-top: 14px;
 }
+/* The portal header is white: logo, a thin divider, then the portal title
+   (portal.css .pt-header). */
 .cts-portal-bar {
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 10px 16px;
-  color: #fff;
+  color: var(--text-soft);
   font-weight: 600;
-  background: var(--cts-dark, #0b0b0b);
+  background: #fff;
+  border-bottom: 1px solid var(--border);
 }
 .cts-portal-bar img {
-  height: 24px;
-  max-width: 110px;
+  height: 28px;
+  max-width: 120px;
   object-fit: contain;
 }
 .cts-portal-bar i {
-  width: 6px;
-  height: 22px;
-  border-radius: 3px;
-  background: var(--cts-primary, #f5a800);
+  width: 1px;
+  height: 20px;
+  flex-shrink: 0;
+  background: var(--border);
   display: inline-block;
 }
 .cts-brand-grid {
@@ -516,7 +570,7 @@
 }
 @media (max-width: 1100px) {
   .cts-brand-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -614,7 +668,7 @@
 }
 @media (max-width: 1100px) {
   .cts-editor {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 .cts-editor-head {
@@ -623,12 +677,16 @@
   gap: 10px;
   flex-wrap: wrap;
 }
-.cts-editor-head .cts-editor-title {
+.main .cts-editor-head .cts-editor-title {
   margin: 0;
   font-size: 20px;
+  font-weight: 650;
+  color: var(--text);
+  text-transform: none;
+  letter-spacing: -0.2px;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 .cts-body {
@@ -1042,4 +1100,787 @@
 .cts-fieldset:disabled .cts-switch {
   cursor: not-allowed;
   opacity: 0.6;
+}
+
+/* ---- v3 cards: agreement, monitoring setup, signing (shared.jsx kit) ---- */
+.cts-field-error {
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.45;
+  margin-top: 4px;
+}
+.cts-counter {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cts-counter.is-near {
+  color: var(--warn);
+}
+.cts-counter.is-over {
+  color: var(--danger);
+  font-weight: 600;
+}
+.cts-field-foot {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+.cts-field-foot > .cts-help {
+  flex: 1;
+  min-width: 0;
+}
+.cts-field-foot > .cts-counter {
+  margin-top: 4px;
+}
+input[aria-invalid='true'],
+textarea[aria-invalid='true'],
+select[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.cts-choice {
+  border: 0;
+  margin: 16px 0 0;
+  padding: 0;
+  min-width: 0;
+}
+.cts-choice legend {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  padding: 0;
+  margin-bottom: 4px;
+}
+.cts-choice-help {
+  margin: 0 0 8px;
+}
+.cts-choice-list {
+  display: grid;
+  gap: 8px;
+}
+.cts-choice-card {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  cursor: pointer;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text);
+}
+.cts-choice-card:hover {
+  border-color: var(--primary);
+}
+.cts-choice-card.is-on {
+  border-color: var(--primary);
+  background: var(--primary-softer);
+  box-shadow: inset 0 0 0 1px var(--primary);
+}
+.cts-choice-card input {
+  width: auto;
+  margin: 2px 0 0;
+  flex: 0 0 auto;
+  accent-color: var(--primary);
+}
+.cts-choice-card:focus-within {
+  box-shadow: var(--ring);
+}
+.cts-choice-card.is-on:focus-within {
+  box-shadow: inset 0 0 0 1px var(--primary), var(--ring);
+}
+.cts-choice-label {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.cts-choice-text {
+  display: block;
+  font-size: 12.5px;
+  color: var(--text-soft);
+  line-height: 1.45;
+  margin-top: 2px;
+}
+.cts-choice:disabled .cts-choice-card {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+/* Key facts: a two-column list that stacks on phones. */
+.cts-facts {
+  display: grid;
+  grid-template-columns: minmax(150px, 220px) minmax(0, 1fr);
+  margin: 8px 0 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.cts-facts > div {
+  display: contents;
+}
+.cts-facts dt,
+.cts-facts dd {
+  margin: 0;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 1.45;
+  min-width: 0;
+}
+.cts-facts > div:first-child dt,
+.cts-facts > div:first-child dd {
+  border-top: 0;
+}
+.cts-facts dt {
+  color: var(--muted);
+  background: var(--panel-subtle);
+}
+.cts-facts dd {
+  color: var(--text);
+  overflow-wrap: anywhere;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: center;
+}
+@media (max-width: 560px) {
+  .cts-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cts-facts dt {
+    padding-bottom: 2px;
+    border-top: 1px solid var(--border);
+  }
+  .cts-facts dd {
+    border-top: 0;
+    padding-top: 2px;
+  }
+}
+
+/* Status tiles at the top of a card. */
+.cts-status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+  gap: 8px;
+  margin: 8px 0 0;
+}
+.cts-status-tile {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--panel-subtle);
+  min-width: 0;
+}
+.cts-status-tile .cts-status-label {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.cts-status-tile .cts-status-value {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.cts-status-tile .cts-status-sub {
+  font-size: 12px;
+  color: var(--text-soft);
+  margin-top: 2px;
+}
+
+/* A tick box that is an action on its own ("These details are correct"). */
+.cts-check {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text);
+  cursor: pointer;
+}
+.cts-check input {
+  width: auto;
+  margin: 2px 0 0;
+  accent-color: var(--primary);
+}
+.cts-check.is-disabled {
+  cursor: not-allowed;
+  background: var(--panel-subtle);
+}
+.cts-check:focus-within {
+  box-shadow: var(--ring);
+}
+.cts-check-label {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+/* Numbered set-up steps (Stripe webhook, DocuSign Connect). */
+.cts-steps {
+  margin: 8px 0 0;
+  padding-left: 22px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-soft);
+}
+.cts-steps > li + li {
+  margin-top: 6px;
+}
+.cts-steps strong {
+  color: var(--text);
+}
+.cts-event-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.cts-event-list li {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--panel-subtle);
+  color: var(--text-soft);
+}
+.cts-subhead {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin: 16px 0 4px;
+}
+.cts-example {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel-subtle);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.cts-example .cts-example-label {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 2px;
+}
+.cts-number-preview {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  color: var(--text);
+}
+
+/* Under 900 px the section rail becomes one select (MonitoringSettings). */
+.cts-tabs[hidden] {
+  display: none !important;
+}
+.cts-section-picker {
+  margin: 0 0 4px;
+  min-width: 0;
+}
+.cts-section-picker label {
+  margin-top: 0;
+}
+.cts-section-picker select {
+  width: 100%;
+  font-size: 15px;
+  padding: 10px 12px;
+}
+
+/* ---- Template list (TemplateList.jsx) ---------------------------------- */
+.cts-tlist-filter {
+  margin: 4px 0 4px;
+  max-width: 360px;
+}
+.cts-tgroup {
+  margin-top: 16px;
+}
+.cts-tgroup > h3 {
+  margin: 0 0 2px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.cts-tgroup-count {
+  font-size: 12px;
+  font-weight: 500;
+}
+.cts-tgroup > .cts-help {
+  margin: 0 0 8px;
+}
+.cts-tlist2 {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.cts-tlist2 > li + li {
+  border-top: 1px solid var(--border);
+}
+button.cts-trow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 0;
+  background: var(--panel);
+  color: var(--text);
+  text-align: left;
+  font-weight: 400;
+  box-shadow: none;
+  cursor: pointer;
+}
+button.cts-trow:hover {
+  background: var(--primary-softer);
+}
+button.cts-trow:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+.cts-trow-icon {
+  flex: none;
+  display: inline-flex;
+  width: 32px;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--text-soft);
+}
+.cts-trow-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cts-trow-name {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.cts-trow-desc {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.cts-trow-meta {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  max-width: 45%;
+}
+.cts-trow-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.cts-trow-when {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.cts-trow-go {
+  flex: none;
+  font-size: 20px;
+  line-height: 1;
+  color: var(--muted-light);
+}
+@media (max-width: 560px) {
+  button.cts-trow {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .cts-trow-icon {
+    display: none;
+  }
+  .cts-trow-main {
+    flex-basis: calc(100% - 24px);
+  }
+  .cts-trow-meta {
+    order: 3;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    max-width: none;
+    width: 100%;
+  }
+  .cts-trow-chips {
+    justify-content: flex-start;
+  }
+  .cts-trow-go {
+    align-self: center;
+  }
+}
+
+/* ---- Template editor additions (TemplateEditor.jsx) -------------------- */
+.cts-seg {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.cts-seg button {
+  margin: 0;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 0;
+  background: var(--panel);
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: none;
+}
+.cts-seg button + button {
+  border-left: 1px solid var(--border-strong);
+}
+.cts-seg button[aria-pressed='true'] {
+  background: var(--primary-soft);
+  color: var(--primary-dark);
+  font-weight: 600;
+}
+.cts-seg button:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+.cts-sample-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 12.5px;
+}
+.cts-sample-label {
+  font-weight: 600;
+  color: var(--text-soft);
+}
+.cts-sample-bar select {
+  width: auto;
+  font-size: 12.5px;
+  padding: 5px 8px;
+}
+.cts-sample-bar .cts-picker {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.cts-email-frame {
+  margin: 0 auto;
+  border-radius: inherit;
+}
+.cts-email-frame.is-phone {
+  max-width: 390px;
+  padding: 12px 0;
+}
+.cts-email-frame.is-phone iframe {
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  box-shadow: var(--shadow-md);
+}
+.cts-snippets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  font-size: 12.5px;
+}
+.cts-snippets button {
+  margin: 0;
+}
+.cts-locked-list {
+  list-style: none;
+  margin: 6px 0 4px;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+  gap: 6px;
+}
+.cts-locked-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-subtle);
+  color: var(--text-soft);
+}
+.cts-locked-item.is-err {
+  border-color: rgba(220, 38, 38, 0.45);
+  background: #fff7f7;
+}
+.cts-locked-text {
+  flex: 1 1 160px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.cts-locked-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.cts-locked-text code {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.cts-compare-summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.cts-compare-subject {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+.cts-compare-subject .ct-label {
+  display: inline;
+  margin-right: 6px;
+}
+.cts-compare-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  font-size: 12.5px;
+  margin-bottom: 6px;
+}
+.cts-diff-key.is-del {
+  color: #9f1239;
+}
+.cts-diff-key.is-add {
+  color: var(--ok);
+}
+.cts-diff {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  max-height: 520px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--panel);
+}
+.cts-diff-row {
+  display: flex;
+  min-width: 0;
+}
+.cts-diff-mark {
+  flex: none;
+  width: 22px;
+  text-align: center;
+  color: var(--muted);
+  user-select: none;
+}
+.cts-diff-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-right: 8px;
+}
+.cts-diff-row.is-del {
+  background: #fff1f2;
+  color: #881337;
+}
+.cts-diff-row.is-del .cts-diff-mark {
+  color: #9f1239;
+  font-weight: 700;
+}
+.cts-diff-row.is-add {
+  background: #ecfdf5;
+  color: #065f46;
+}
+.cts-diff-row.is-add .cts-diff-mark {
+  color: var(--ok);
+  font-weight: 700;
+}
+.cts-diff-row.is-fold {
+  color: var(--muted);
+  background: var(--panel-subtle);
+  font-style: italic;
+}
+.cts-compare-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 12px;
+}
+
+/* ---- Plans (PackagesForm.jsx): one card per plan ------------------------ */
+.cts-plans {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+}
+.cts-plan {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--panel);
+  padding: 12px 16px 10px;
+  min-width: 0;
+}
+.cts-plan.is-off {
+  background: var(--panel-subtle);
+}
+.cts-plan.is-off .cts-plan-title {
+  color: var(--text-soft);
+}
+.cts-plan-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.cts-plan-pos {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+.cts-plan-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.cts-plan-head .cts-switch {
+  margin: 0;
+}
+.cts-plan-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 0 16px;
+}
+.cts-plan-grid .cts-wide {
+  grid-column: 1 / -1;
+}
+.cts-plan-grid textarea {
+  min-height: 0;
+}
+.cts-plan-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.cts-plan-stripe {
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.cts-plan-empty {
+  margin-top: 12px;
+  padding: 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  text-align: center;
+  font-size: 13px;
+}
+@media (max-width: 560px) {
+  .cts-plan {
+    padding: 12px;
+  }
+  .cts-plan-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* A shorter body editor on phones (the page scrolls anyway). */
+@media (max-width: 560px) {
+  .cts-body {
+    min-height: 360px;
+  }
+}
+
+/* Template editor: "Send a test to" (email templates). */
+.cts-test-send {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+.cts-test-send label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-soft);
+}
+.cts-test-send input {
+  width: 220px;
+  padding: 7px 10px;
+}
+@media (max-width: 560px) {
+  .cts-test-send {
+    margin-left: 0;
+    width: 100%;
+  }
+  .cts-test-send label {
+    width: 100%;
+  }
+  .cts-test-send input {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+}
+
+/* Text boxes that grow with their text where the browser supports it
+   (elsewhere they keep their rows and scroll). */
+.cts-autogrow {
+  field-sizing: content;
+  min-height: 7em;
+  max-height: 24em;
 }

@@ -8,6 +8,10 @@ const PortalUserSchema = new mongoose.Schema(
   {
     email: { type: String, required: true, unique: true, trim: true, lowercase: true },
     name: { type: String, default: '' },
+    // Edited on the portal Profile page (docs/clients-portal-design.md §5.2),
+    // which also copies it to purchasers[i].phone on the user's current
+    // contracts. '' = never set here.
+    phone: { type: String, trim: true, default: '' },
     // bcryptjs (cost 12). Empty until the invite link is used.
     passwordHash: { type: String, default: '' },
     contracts: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'AlarmContract' }], default: [], index: true },

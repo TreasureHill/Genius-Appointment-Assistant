@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../../api';
-import { fmtDateTime } from '../../../time';
-import { errText } from '../fmt.js';
+import { errText, whenText } from '../fmt.js';
 import '../ct-admin.css';
 import './ct-settings.css';
 
@@ -101,9 +100,12 @@ export function Switch({ checked, onChange, label, help, disabled, id }) {
 }
 
 export function SaveBar({ busy, dirty, msg, onSave, saveLabel = 'Save', busyLabel = 'Saving…', disabled, children }) {
+  // Hover text that says why Save is unavailable (the problems themselves are
+  // listed on the page).
+  const why = busy ? undefined : !dirty ? 'No changes to save yet.' : disabled ? 'Fix the problems shown on this page first.' : undefined;
   return (
     <div className="cts-savebar">
-      <button type="button" onClick={onSave} disabled={busy || disabled || !dirty}>
+      <button type="button" onClick={onSave} disabled={busy || disabled || !dirty} title={why}>
         {busy ? busyLabel : saveLabel}
       </button>
       {children}
@@ -271,9 +273,10 @@ export function listOf(r, ...keys) {
   return [];
 }
 
+// "Dec 17, 3:45 p.m." in office time (the year only when it is not this one).
 export function fmtWhen(d, tz) {
   if (!d) return '';
-  return fmtDateTime(d, tz);
+  return whenText(d, tz);
 }
 
 // errText plus the other validation problems the route listed (data.problems).
@@ -296,4 +299,104 @@ export function dollarsToCents(s) {
   const n = Number(String(s).replace(/[^0-9.]/g, ''));
   if (!Number.isFinite(n)) return NaN;
   return Math.round(n * 100);
+}
+
+// ---- Small form kit for the v3 cards (agreement, setup, signing) ------------
+
+/**
+ * Form state seeded from a settings slice. `seed(source)` must return plain
+ * JSON values and be a stable (module-level) function. When the slice changes
+ * (another card saved and the page re-read /api/settings) a clean form takes
+ * the new values; a form with edits keeps them. `markSaved()` before the
+ * reload makes the next change re-seed even though the form was dirty.
+ */
+export function useSeededForm(source, seed) {
+  const baseline = useMemo(() => JSON.stringify(seed(source)), [source]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [form, setForm] = useState(() => JSON.parse(baseline));
+  const prev = useRef(baseline);
+  const saved = useRef(false);
+  const formRef = useRef(form);
+  formRef.current = form;
+  useEffect(() => {
+    if (prev.current === baseline) return;
+    const wasClean = JSON.stringify(formRef.current) === prev.current;
+    if (wasClean || saved.current) setForm(JSON.parse(baseline));
+    saved.current = false;
+    prev.current = baseline;
+  }, [baseline]);
+  const dirty = JSON.stringify(form) !== baseline;
+  return {
+    form,
+    setForm,
+    set: (k, v) => setForm((f) => ({ ...f, [k]: v })),
+    dirty,
+    reset: () => setForm(JSON.parse(baseline)),
+    markSaved: () => {
+      saved.current = true;
+    },
+  };
+}
+
+// { field: message } from a validation_failed answer (data.problems) or a
+// single-field error (data.field), so each message can sit at its field.
+export function problemsByField(e) {
+  const out = {};
+  const d = (e && e.data) || {};
+  if (Array.isArray(d.problems)) {
+    for (const p of d.problems) if (p && p.field && p.message && !out[p.field]) out[p.field] = p.message;
+  }
+  if (d.field && !out[d.field]) out[d.field] = d.message || errText(e);
+  return out;
+}
+
+// A message under one field (linked with aria-describedby by the caller).
+export function FieldError({ id, children }) {
+  if (!children) return null;
+  return (
+    <div className="cts-field-error" id={id} role="alert">
+      {children}
+    </div>
+  );
+}
+
+// "120 / 600" under a text field; amber near the limit, red past it.
+export function Counter({ value, max, id }) {
+  const n = String(value || '').length;
+  const tone = n > max ? ' is-over' : n > max * 0.9 ? ' is-near' : '';
+  return (
+    <span className={`cts-counter${tone}`} id={id}>
+      {n.toLocaleString()} / {max.toLocaleString()}
+    </span>
+  );
+}
+
+/**
+ * A radio group drawn as choice cards: [{ value, label, help }]. The legend
+ * is the question; each card says what the choice means in one sentence.
+ */
+export function Choice({ name, legend, help, value, onChange, options, disabled }) {
+  return (
+    <fieldset className="cts-choice" disabled={disabled}>
+      <legend>{legend}</legend>
+      {help && <div className="cts-help cts-choice-help">{help}</div>}
+      <div className="cts-choice-list">
+        {options.map((o) => {
+          const id = `${name}-${o.value}`;
+          return (
+            <label key={o.value} htmlFor={id} className={`cts-choice-card${value === o.value ? ' is-on' : ''}`}>
+              <input type="radio" id={id} name={name} value={o.value} checked={value === o.value} onChange={() => onChange(o.value)} aria-describedby={o.help ? `${id}-help` : undefined} />
+              <span>
+                <span className="cts-choice-label">{o.label}</span>
+                {o.help && (
+                  <span className="cts-choice-text" id={`${id}-help`}>
+                    {o.help}
+                  </span>
+                )}
+              </span>
+            </label>
+          );
+        })}
+      </div>
+    </fieldset>
+  );
 }

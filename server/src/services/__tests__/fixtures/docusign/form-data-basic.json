@@ -5,8 +5,8 @@
   "recipientFormData": [
     {
       "recipientId": "1",
-      "name": "Esmat Shafiee",
-      "email": "esmat@example.com",
+      "name": "Jane Example",
+      "email": "home@example.com",
       "formData": [{ "name": "monitoringPackage", "value": "basic" }]
     }
   ]

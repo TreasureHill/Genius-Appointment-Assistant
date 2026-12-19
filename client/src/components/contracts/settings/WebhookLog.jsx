@@ -170,8 +170,8 @@ export default function WebhookLog({ tz }) {
           {status
             ? `No ${status} events.`
             : noneConfigured
-              ? 'No webhook events yet: neither Stripe nor DocuSign is configured on this server (see Integrations). Events arrive once their keys and webhook endpoints are set up.'
-              : 'No webhook events received yet. Stripe and DocuSign post here once the endpoints in Integrations are set up.'}
+              ? 'No webhook events yet: neither Stripe nor DocuSign is configured on this server (see Stripe and DocuSign). Events arrive once their keys and webhook endpoints are set up.'
+              : 'No webhook events received yet. Stripe and DocuSign post here once the endpoints under Stripe and DocuSign are set up.'}
         </div>
       )}
       {!err && rows && rows.length > 0 && (

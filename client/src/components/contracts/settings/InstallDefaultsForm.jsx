@@ -97,7 +97,7 @@ export default function InstallDefaultsForm({ alarm = {}, onSaved, onDirty }) {
       <Section title="System">
         <div className="cts-grid">
           <Field label="Installer name" htmlFor="in-installer" help="Who installs by default; shown as “installed by” until changed per contract.">
-            <input id="in-installer" value={form.installerName} onChange={set('installerName')} placeholder="Genius Smart Home" maxLength={120} />
+            <input id="in-installer" value={form.installerName} onChange={set('installerName')} placeholder="Example Home Security" maxLength={120} />
           </Field>
           <Field label="Panel model" htmlFor="in-panel">
             <input id="in-panel" value={form.panelModel} onChange={set('panelModel')} placeholder="Qolsys IQ Panel 4" maxLength={120} />
@@ -125,7 +125,7 @@ export default function InstallDefaultsForm({ alarm = {}, onSaved, onDirty }) {
           <Field label="Digits" htmlFor="in-digits" help="3 to 8. The counter is padded with zeros to this width.">
             <input id="in-digits" type="number" min={3} max={8} value={form.accountDigits} onChange={set('accountDigits')} className="cts-small-input" aria-invalid={!digitsOk || undefined} style={{ borderColor: digitsOk ? undefined : 'var(--danger)' }} />
           </Field>
-          <Field label="Counter (last number used)" htmlFor="in-seq" help="Only changeable until the first account number is assigned; the server refuses afterwards. Default 84500 continues the existing Apex numbering.">
+          <Field label="Counter (last number used)" htmlFor="in-seq" help="Only changeable until the first account number is assigned; the server refuses afterwards.">
             <input id="in-seq" type="number" min={0} step={1} value={form.accountSeq} onChange={set('accountSeq')} className="cts-small-input ct-mono" aria-invalid={!seqOk || undefined} style={{ borderColor: seqOk ? undefined : 'var(--danger)' }} />
           </Field>
         </div>
