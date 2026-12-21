@@ -3,6 +3,7 @@ import { api } from '../../../api';
 import { GuardedLink } from '../../Access.jsx';
 import { EMAIL_RE, errDetail as errText } from './shared.jsx';
 import { Dot, HealthLine, Help, Msg } from './shared.jsx';
+import { sentence } from '../fmt.js';
 
 // Alarm Monitoring settings → Email (Resend). Every Alarm Monitoring email
 // goes out through Resend only: there is no provider choice and no fallback
@@ -59,7 +60,12 @@ export default function EmailProviderCard({ email = {}, resend = {}, onSaved, tz
     try {
       const r = await api.post('/api/settings/test/resend', to ? { to } : {});
       if (r && r.ok === false) setTestMsg(`Test failed: ${r.message || 'Resend did not accept the request.'}`);
-      else setTestMsg(`Resend ok: ${(r && r.message) || 'API key accepted'}${to ? ` · test email sent to ${to}` : ''}${r && r.messageId ? ` (message ${r.messageId})` : ''}`);
+      else {
+        // A sending-only key cannot read the domain list, so Resend skips that
+        // check (restricted: true) but the key works and the test email goes out.
+        const head = r && r.restricted ? 'Resend accepted the key. The domain check was skipped because this is a sending-only key.' : `Resend accepted the key.${r && r.message ? ` ${sentence(r.message)}` : ''}`;
+        setTestMsg(`${head}${to ? ` A test email was sent to ${to}.` : ''}`);
+      }
     } catch (e) {
       setTestMsg(`Test failed: ${errText(e)}`);
     } finally {
@@ -91,7 +97,7 @@ export default function EmailProviderCard({ email = {}, resend = {}, onSaved, tz
           packets (contracts activated in the last 7 days), receipts and failed-payment notices wait and go out once Resend is set up and the server
           restarted; scheduled reminders go out when next due. Cancellation notices, password resets, internal alerts, test sends and pay links sent by
           hand are not sent. To turn it on: create an API key at resend.com, verify your sending domain there, then add{' '}
-          <span className="kbd">RESEND_API_KEY=re_…</span> and <span className="kbd">RESEND_FROM=&quot;Apex Surveillance &lt;info@yourdomain&gt;&quot;</span> to
+          <span className="kbd">RESEND_API_KEY=re_…</span> and <span className="kbd">RESEND_FROM=&quot;Example Home Security &lt;info@example.com&gt;&quot;</span> to
           .env and restart the server.
         </div>
       )}

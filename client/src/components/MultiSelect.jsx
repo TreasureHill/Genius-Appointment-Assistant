@@ -7,16 +7,24 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 //   options     — [{ value, label }]
 //   placeholder — shown when nothing is selected
 //   allLabel    — label for the "select all" affordance
+//   label       — optional: what the list picks ("Projects"); names the
+//                 button and the search box for screen readers
+//   showSingle  — optional: with exactly one value selected, show that
+//                 option's label instead of "1 selected"
+// Escape closes the open list and puts focus back on the button.
 export default function MultiSelect({
   value = [],
   onChange,
   options = [],
   placeholder = 'Select…',
   allLabel = 'All',
+  label = '',
+  showSingle = false,
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const wrapRef = useRef(null);
+  const controlRef = useRef(null);
   const selectedSet = useMemo(() => new Set(value.map(String)), [value]);
 
   const filtered = useMemo(() => {
@@ -55,17 +63,41 @@ export default function MultiSelect({
     onChange([]);
   }
 
+  function onKeyDown(e) {
+    if (e.key !== 'Escape' || !open) return;
+    e.stopPropagation();
+    setOpen(false);
+    setQuery('');
+    if (controlRef.current) controlRef.current.focus();
+  }
+
+  const single = showSingle && value.length === 1 ? options.find((o) => String(o.value) === String(value[0])) : null;
   const summary =
     value.length === 0
       ? placeholder
       : value.length === options.length
         ? `${allLabel} (${options.length})`
-        : `${value.length} selected`;
+        : single
+          ? String(single.label)
+          : `${value.length} selected`;
+  // A long single label is cut with an ellipsis (full text on hover) so the
+  // toolbar does not jump when one item is picked.
+  const summaryStyle = showSingle ? { minWidth: 0, maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } : undefined;
 
   return (
-    <div ref={wrapRef} className={`multiselect${open ? ' is-open' : ''}`}>
-      <button type="button" className="multiselect-control" onClick={() => setOpen((o) => !o)}>
-        <span className={value.length === 0 ? 'muted' : ''}>{summary}</span>
+    <div ref={wrapRef} className={`multiselect${open ? ' is-open' : ''}`} onKeyDown={onKeyDown}>
+      <button
+        type="button"
+        ref={controlRef}
+        className="multiselect-control"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        aria-label={label ? `${label}: ${summary}` : undefined}
+        title={single ? summary : undefined}
+      >
+        <span className={value.length === 0 ? 'muted' : ''} style={summaryStyle}>
+          {summary}
+        </span>
         <span className="multiselect-caret" aria-hidden="true">▾</span>
       </button>
       {open && (
@@ -75,6 +107,7 @@ export default function MultiSelect({
             type="text"
             value={query}
             placeholder="Search…"
+            aria-label={label ? `Search ${label.toLowerCase()}` : undefined}
             autoFocus
             onChange={(e) => setQuery(e.target.value)}
           />

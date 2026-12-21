@@ -143,8 +143,10 @@ router.post('/stripe', express.raw({ type: 'application/json', limit: '1mb' }), 
 // every X-DocuSign-Signature-N header (key rotation). Fails CLOSED in
 // production without a key. The payload is only a hint: envelopeSync re-fetches
 // the envelope from DocuSign. Processed synchronously (a few seconds, well
-// inside Connect's timeout); a 500 makes Connect retry, and the poller is the
-// backstop.
+// inside Connect's timeout); a 500 makes Connect retry, and the poller (every
+// 5 minutes) is the backstop. For an app-delivered agreement (§7.2) a
+// recipient-completed message is what hands the next signer their signing
+// email (applyEnvelopeStatus → sendSignRequests).
 router.post(
   '/docusign',
   express.json({ limit: '5mb', verify: (req, _res, buf) => { req.rawBody = buf; } }),

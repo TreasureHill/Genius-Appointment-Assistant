@@ -3,13 +3,12 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { GuardedLink } from '../components/Access.jsx';
 import { api } from '../api';
 import { useTimezone } from '../timezone.jsx';
-import { fmtDateTime } from '../time';
 import Tile from '../components/Tile.jsx';
 import MultiSelect from '../components/MultiSelect.jsx';
 import MonitoringNav, { MonIcon, UnavailableCard, apiUnavailable } from '../components/contracts/MonitoringNav.jsx';
 import { ActivationsChurnChart, CollectedFailedChart, MrrLineChart, PackageMixBars, monthLong } from '../components/contracts/AnalyticsCharts.jsx';
 import { downloadFile, fmtMoney } from '../components/contracts/bits.jsx';
-import { errText, fmtDayIn, plural } from '../components/contracts/fmt.js';
+import { errText, fmtDayIn, plural, whenText } from '../components/contracts/fmt.js';
 import '../components/contracts/ct-admin.css';
 import '../components/contracts/ct-monitoring.css';
 
@@ -21,6 +20,7 @@ import '../components/contracts/ct-monitoring.css';
 // tax.
 
 const RANGES = [12, 24];
+const CUSTOM_PROJECT = 'custom'; // the server's bucket for clients without a lot
 const AGING = [
   { key: 'd0_30', label: '0–30 days', level: 1 },
   { key: 'd31_60', label: '31–60 days', level: 2 },
@@ -152,7 +152,11 @@ export default function Revenue() {
 
   const series = useMemo(() => (data && Array.isArray(data.months) ? data.months : []), [data]);
   const k = (data && data.kpis) || {};
-  const byProject = (data && Array.isArray(data.byProject) ? data.byProject : []).slice().sort((a, b) => (b.mrrCents || 0) - (a.mrrCents || 0) || (b.active || 0) - (a.active || 0));
+  // Accounts per project = billing accounts (active, past due, unpaid), the
+  // statuses the MRR column and the "Billing accounts" tile count. An older
+  // server without `accounts` sends active only.
+  const accountsOf = (p) => Number(p.accounts != null ? p.accounts : p.active) || 0;
+  const byProject = (data && Array.isArray(data.byProject) ? data.byProject : []).slice().sort((a, b) => (b.mrrCents || 0) - (a.mrrCents || 0) || accountsOf(b) - accountsOf(a));
   const upcoming = (data && Array.isArray(data.upcoming30d) ? data.upcoming30d : []).slice().sort((a, b) => new Date(a.chargeDate) - new Date(b.chargeDate));
   const upcomingTotal = upcoming.reduce((n, u) => n + (Number(u.totalCents) || 0), 0);
   const aging = AGING.map((b) => ({ ...b, ...agingBucket(data && data.aging, b.key) }));
@@ -161,12 +165,14 @@ export default function Revenue() {
   const collectedDelta = pctChange(k.collectedThisMonthCents, k.collectedLastMonthCents);
   const thisMonth = series.length ? series[series.length - 1].month : '';
   const failedPct = ratePct(k.failedRate30d);
-  const projectOptions = projects.map((p) => ({ value: p._id, label: p.name }));
+  // Custom clients have no project: the server groups them in one bucket
+  // (project value 'custom') for the filter, the CSV and the table below.
+  const projectOptions = [...projects.map((p) => ({ value: p._id, label: p.name })), { value: CUSTOM_PROJECT, label: 'Custom clients' }];
   const selectedProjects = project ? project.split(',') : [];
   const unavailable = err && apiUnavailable(err);
   const projectTotals = byProject.reduce(
-    (t, p) => ({ active: t.active + (Number(p.active) || 0), mrr: t.mrr + (Number(p.mrrCents) || 0), collected: t.collected + (Number(p.collectedCents) || 0) }),
-    { active: 0, mrr: 0, collected: 0 }
+    (t, p) => ({ accounts: t.accounts + accountsOf(p), mrr: t.mrr + (Number(p.mrrCents) || 0), collected: t.collected + (Number(p.collectedCents) || 0) }),
+    { accounts: 0, mrr: 0, collected: 0 }
   );
 
   async function exportCsv() {
@@ -228,11 +234,11 @@ export default function Revenue() {
           ))}
         </div>
         <div style={{ minWidth: 220 }}>
-          <MultiSelect value={selectedProjects} onChange={(v) => setParam('project', v.join(','))} options={projectOptions} placeholder="All projects" allLabel="All projects" />
+          <MultiSelect value={selectedProjects} onChange={(v) => setParam('project', v.join(','))} options={projectOptions} placeholder="All projects" allLabel="All projects" label="Projects" showSingle />
         </div>
         <div style={{ flex: 1 }} />
         <div className="muted" style={{ fontSize: 12 }} aria-live="polite">
-          {loading ? 'Updating…' : data && data.generatedAt ? `Generated ${fmtDateTime(data.generatedAt, tz)}` : ''}
+          {loading ? 'Updating…' : data && data.generatedAt ? `Generated ${whenText(data.generatedAt, tz)}` : ''}
         </div>
       </div>
 
@@ -347,7 +353,9 @@ export default function Revenue() {
                     <thead>
                       <tr>
                         <th>Project</th>
-                        <th className="ct-num">Accounts</th>
+                        <th className="ct-num" title="Billing accounts: active, past due and unpaid">
+                          Accounts
+                        </th>
                         <th className="ct-num">MRR</th>
                         <th className="ct-num">Collected</th>
                       </tr>
@@ -356,7 +364,11 @@ export default function Revenue() {
                       {byProject.map((p, i) => (
                         <tr key={p.projectId || p.name || i}>
                           <td>
-                            {p.projectId ? (
+                            {p.projectId === CUSTOM_PROJECT ? (
+                              <Link to="/contracts/clients?clientType=custom" title="Clients without a builder lot">
+                                {p.name || 'Custom clients'}
+                              </Link>
+                            ) : p.projectId ? (
                               <GuardedLink module="appointments" to={`/projects/${p.projectId}`}>
                                 {p.name || 'Unnamed project'}
                               </GuardedLink>
@@ -364,7 +376,7 @@ export default function Revenue() {
                               p.name || <span className="muted">No project</span>
                             )}
                           </td>
-                          <td className="ct-num">{p.active || 0}</td>
+                          <td className="ct-num">{accountsOf(p)}</td>
                           <td className="ct-num">{money(p.mrrCents)}</td>
                           <td className="ct-num">{money(p.collectedCents)}</td>
                         </tr>
@@ -372,7 +384,7 @@ export default function Revenue() {
                       {byProject.length > 1 && (
                         <tr className="ct-total">
                           <td>Total</td>
-                          <td className="ct-num">{projectTotals.active}</td>
+                          <td className="ct-num">{projectTotals.accounts}</td>
                           <td className="ct-num">{money(projectTotals.mrr)}</td>
                           <td className="ct-num">{money(projectTotals.collected)}</td>
                         </tr>

@@ -46,7 +46,7 @@ t('toAddressList: strings with commas, arrays, dedupe, blanks, cap', () => {
 t('formatAddress: nodemailer from → "Name <address>", quoted when the name has specials', () => {
   assert.strictEqual(resend.formatAddress('bare@x.com'), 'bare@x.com');
   assert.strictEqual(resend.formatAddress({ name: 'Apex Surveillance', address: 'no-reply@apex.test' }), 'Apex Surveillance <no-reply@apex.test>');
-  assert.strictEqual(resend.formatAddress({ name: 'Amir, Mariyam', address: 'm@x.com' }), '"Amir, Mariyam" <m@x.com>');
+  assert.strictEqual(resend.formatAddress({ name: 'Example, Office', address: 'm@x.com' }), '"Example, Office" <m@x.com>');
   assert.strictEqual(resend.formatAddress({ name: 'Say "hi"', address: 'm@x.com' }), '"Say \\"hi\\"" <m@x.com>');
   assert.strictEqual(resend.formatAddress({ name: '', address: 'm@x.com' }), 'm@x.com');
   assert.strictEqual(resend.formatAddress({ name: 'X', address: '' }), '');
@@ -206,11 +206,36 @@ t('reports the sender domain status, auth failures and outages without throwing'
   restore();
 });
 
+t('a sending-access key (401 restricted_api_key) passes with restricted: true and says the domain check was skipped', async () => {
+  configureResend();
+  fakeTransport([{ status: 401, data: { statusCode: 401, name: 'restricted_api_key', message: 'This API key is restricted to only send emails' } }]);
+  const r = await resend.verifyResend();
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.restricted, true);
+  assert.match(r.message, /domain check was skipped/);
+  assert.match(r.message, /apex\.test/);
+  assert.ok(!r.message.includes(KEY), 'the key never appears in the message');
+  // Any other 401 (a wrong or revoked key) still fails the check.
+  fakeTransport([{ status: 401, data: { name: 'invalid_api_key', message: 'API key is invalid' } }]);
+  const bad = await resend.verifyResend();
+  assert.strictEqual(bad.ok, false);
+  assert.strictEqual(bad.restricted, undefined);
+  // 403 restricted is not the same answer (Resend uses 401 for this case).
+  assert.strictEqual(resend.isRestrictedKey(403, { name: 'restricted_api_key' }), false);
+  assert.strictEqual(resend.isRestrictedKey(401, null), false);
+  // A restricted key with an unusable RESEND_FROM still fails.
+  configureResend({ from: 'not-an-address' });
+  fakeTransport([{ status: 401, data: { name: 'restricted_api_key' } }]);
+  const noFrom = await resend.verifyResend();
+  assert.strictEqual(noFrom.ok, false);
+  restore();
+});
+
 group('mailer: module routing (pure given env)');
 const { prepareHtml, htmlToText, DEFAULT_FROM_NAME } = require('../emailFormat');
-const SMTP_FROM = 'mariyama@treasurehill.test';
+const SMTP_FROM = 'office@example.test';
 function configureSmtp({ from = SMTP_FROM } = {}) {
-  Object.assign(env.smtp, { host: 'smtp.treasurehill.test', from, configured: Boolean(from) });
+  Object.assign(env.smtp, { host: 'smtp.example.test', from, configured: Boolean(from) });
 }
 function unconfigure(which) {
   if (which === 'smtp') Object.assign(env.smtp, { host: '', from: '', configured: false });
@@ -226,7 +251,7 @@ function fakeSmtp({ fail = null, verifyError = null } = {}) {
     sendMail: async (m) => {
       if (fail) throw fail;
       rec.sent.push(m);
-      return { messageId: `<smtp-${rec.sent.length}@treasurehill.test>` };
+      return { messageId: `<smtp-${rec.sent.length}@example.test>` };
     },
     verify: async () => {
       rec.verified += 1;
@@ -285,7 +310,7 @@ t('statusFor: provider, configured, from, sender name and health per module, fro
   configureResend({ from: 'no-reply@apex.test' });
   const checked = new Date('2026-12-15T10:00:00Z');
   const s = {
-    emailFromName: 'Mariyam Amir - Treasure Hill',
+    emailFromName: 'Office Example',
     email: { provider: 'resend' }, // deprecated: ignored
     smtpHealth: { ok: true, checkedAt: checked, message: 'SMTP connection OK' },
     resendHealth: { ok: false, checkedAt: checked, message: 'apex.test is pending' },
@@ -296,7 +321,7 @@ t('statusFor: provider, configured, from, sender name and health per module, fro
     provider: 'smtp',
     configured: true,
     from: SMTP_FROM,
-    fromName: 'Mariyam Amir - Treasure Hill',
+    fromName: 'Office Example',
     health: { ok: true, checkedAt: checked, message: 'SMTP connection OK' },
   });
   assert.deepStrictEqual(mailer.statusFor('monitoring', s), {
@@ -321,27 +346,27 @@ t('statusFor: provider, configured, from, sender name and health per module, fro
 });
 
 group('mailer.sendEmail routing');
-let setting = { emailFromName: 'Mariyam Amir - Treasure Hill' };
+let setting = { emailFromName: 'Office Example' };
 mailer._deps.getSetting = async () => setting;
 savedMailerDeps.getSetting = mailer._deps.getSetting;
 t('appointments (the default) goes out through SMTP only, built exactly as before the split, and never touches Resend', async () => {
   configureSmtp();
   configureResend();
   // A legacy document that still says "resend": ignored.
-  setting = { email: { provider: 'resend' }, emailFromName: 'Mariyam Amir - Treasure Hill' };
+  setting = { email: { provider: 'resend' }, emailFromName: 'Office Example' };
   const smtp = fakeSmtp();
   const res = watchResend();
   const resendCalls = fakeTransport([]);
   const html = '<p>Hi Jane and John,</p><p>Book here: <a href="https://calendly.com/x">calendly</a></p>';
   const r = await mailer.sendEmail({ to: 'jane@example.com', cc: 'john@example.com', subject: 'Your appointment', html, highImportance: true });
-  assert.deepStrictEqual(r, { messageId: '<smtp-1@treasurehill.test>' });
+  assert.deepStrictEqual(r, { messageId: '<smtp-1@example.test>' });
   assert.strictEqual(smtp.sent.length, 1);
   const sent = smtp.sent[0];
   const token = tailTokenOf(sent.html);
   assert.ok(token && token.length === 12, 'hidden tail token, new on every send');
   // Byte for byte the message the SMTP path has always built.
   assert.deepStrictEqual(sent, {
-    from: { name: 'Mariyam Amir - Treasure Hill', address: SMTP_FROM },
+    from: { name: 'Office Example', address: SMTP_FROM },
     to: 'jane@example.com',
     subject: 'Your appointment',
     html: prepareHtml(html, { tailToken: token }),
@@ -357,9 +382,9 @@ t('appointments (the default) goes out through SMTP only, built exactly as befor
   assert.strictEqual(smtp.sent[1].text, 'own text');
   // Blank Settings name = the name inside SMTP_FROM.
   setting = { emailFromName: '' };
-  configureSmtp({ from: 'Genius <genius@treasurehill.test>' });
+  configureSmtp({ from: 'Genius <owner@example.test>' });
   await mailer.sendEmail({ module: 'appointments', to: 'jane@example.com', subject: 'S', html: '<p>x</p>' });
-  assert.deepStrictEqual(smtp.sent[2].from, { name: 'Genius', address: 'genius@treasurehill.test' });
+  assert.deepStrictEqual(smtp.sent[2].from, { name: 'Genius', address: 'owner@example.test' });
   assert.strictEqual(res.asked, 0, 'the Resend client was never asked for');
   assert.strictEqual(resendCalls.length, 0, 'no Resend request');
   restoreMailer();
@@ -367,7 +392,7 @@ t('appointments (the default) goes out through SMTP only, built exactly as befor
 t('appointments without SMTP fails with a clear error and never falls back to Resend', async () => {
   unconfigure('smtp');
   configureResend();
-  setting = { emailFromName: 'Mariyam Amir - Treasure Hill' };
+  setting = { emailFromName: 'Office Example' };
   const smtp = fakeSmtp();
   const res = watchResend();
   const resendCalls = fakeTransport([]);
@@ -383,7 +408,7 @@ t('appointments without SMTP fails with a clear error and never falls back to Re
 t('monitoring goes out through Resend only: with SMTP configured and Resend not, it fails and SMTP is never touched', async () => {
   configureSmtp();
   unconfigure('resend');
-  setting = { emailFromName: 'Mariyam Amir - Treasure Hill' };
+  setting = { emailFromName: 'Office Example' };
   const smtp = fakeSmtp();
   const res = watchResend();
   await assert.rejects(
@@ -401,7 +426,7 @@ t('monitoring goes out through Resend only: with SMTP configured and Resend not,
 t('monitoring with Resend configured: brand sender name, tail token, text part, priority headers, attachments; SMTP untouched', async () => {
   configureSmtp();
   configureResend({ from: 'no-reply@apex.test' });
-  setting = { emailFromName: 'Mariyam Amir - Treasure Hill', alarm: { brand: { companyName: 'Apex Surveillance', emailFromName: '' } } };
+  setting = { emailFromName: 'Office Example', alarm: { brand: { companyName: 'Apex Surveillance', emailFromName: '' } } };
   const smtp = fakeSmtp();
   const calls = fakeTransport([{ status: 200, data: { id: 'em_route' } }]);
   const r = await mailer.sendEmail({
@@ -435,7 +460,7 @@ t('monitoring with Resend configured: brand sender name, tail token, text part, 
   setting = { ...setting, alarm: { brand: { emailFromName: 'Apex Billing' } } };
   await mailer.sendEmail({ module: 'monitoring', to: 'jane@example.com', subject: 's', html: '<p>x</p>' });
   assert.strictEqual(again[1].data.from, 'Apex Billing <no-reply@apex.test>');
-  assert.ok(!JSON.stringify(again).includes('Mariyam'), 'the appointments sender name never reaches a monitoring email');
+  assert.ok(!JSON.stringify(again).includes('Office Example'), 'the appointments sender name never reaches a monitoring email');
   assert.deepStrictEqual([smtp.asked, smtp.sent.length], [0, 0], 'SMTP never touched');
   restoreMailer();
 });
@@ -460,6 +485,11 @@ t('verifyFor checks the module’s own provider only and never throws', async ()
   assert.strictEqual(smtp.verified, 0, 'the Resend check never opens SMTP');
   assert.deepStrictEqual(await mailer.verifyFor('appointments'), { ok: true, message: 'SMTP connection OK', provider: 'smtp' });
   assert.strictEqual(res.asked, 1, 'the SMTP check never asks Resend');
+  // A sending-access key works: restricted is passed through for Settings.
+  fakeTransport([{ status: 401, data: { statusCode: 401, name: 'restricted_api_key', message: 'This API key is restricted to only send emails' } }]);
+  const restricted = await mailer.verifyFor('monitoring');
+  assert.deepStrictEqual([restricted.ok, restricted.restricted, restricted.provider], [true, true, 'resend']);
+  assert.match(restricted.message, /domain check was skipped/);
   // Not configured → the module sentence, no provider call.
   unconfigure('resend');
   assert.deepStrictEqual(await mailer.verifyFor('monitoring'), { ok: false, message: mailer.NOT_CONFIGURED.monitoring, provider: 'resend' });
@@ -474,7 +504,7 @@ t('verifyFor checks the module’s own provider only and never throws', async ()
   restoreMailer();
 });
 group('RESEND_FROM only: config/env.js reads RESEND_FROM alone, and SMTP_FROM standing in for it (an env built the old way) never counts');
-const APPT_MAILBOX = 'Mariyam Amir - Treasure Hill <mariyama@treasurehill.test>';
+const APPT_MAILBOX = 'Office Example <office@example.test>';
 // SMTP_FROM set, RESEND_FROM blank, and env.resend.from = SMTP_FROM: what
 // config/env.js built from that .env before the modules were split (it now
 // leaves env.resend.from blank: see the fresh-process tests below). Returns a
@@ -496,7 +526,7 @@ t('RESEND_FROM blank (key set or not): monitoring is not configured and never se
   for (const key of [KEY, '']) {
     const restoreProcessEnv = bootWithoutResendFrom({ key });
     try {
-      setting = { emailFromName: 'Mariyam Amir - Treasure Hill' };
+      setting = { emailFromName: 'Office Example' };
       const smtp = fakeSmtp();
       const calls = fakeTransport([]);
       const label = `RESEND_API_KEY ${key ? 'set' : 'unset'}`;
@@ -506,7 +536,7 @@ t('RESEND_FROM blank (key set or not): monitoring is not configured and never se
       assert.strictEqual(mailer.isConfiguredFor('appointments'), true, 'appointments keeps its mailbox');
       const status = mailer.statusFor('monitoring', setting);
       assert.deepStrictEqual(status, { module: 'monitoring', provider: 'resend', configured: false, from: '', fromName: 'Apex Surveillance', health: null }, label);
-      assert.ok(!/mariyam/i.test(JSON.stringify(status)), 'neither the mailbox nor the appointments sender name');
+      assert.ok(!/office/i.test(JSON.stringify(status)), 'neither the mailbox nor the appointments sender name');
       assert.strictEqual(mailer.fromFor('monitoring', setting), undefined, 'no address to send from');
       assert.deepStrictEqual(await mailer.verifyFor('monitoring'), { ok: false, message: mailer.NOT_CONFIGURED.monitoring, provider: 'resend' });
       await assert.rejects(
@@ -518,9 +548,9 @@ t('RESEND_FROM blank (key set or not): monitoring is not configured and never se
       assert.match((await resend.verifyResend()).message, /not configured/);
       assert.strictEqual(calls.length, 0, 'no Resend request');
       assert.deepStrictEqual([smtp.asked, smtp.sent.length], [0, 0], 'and never SMTP in its place');
-      // Genius Appointments mail is untouched: SMTP, as Mariyam.
+      // Genius Appointments mail is untouched: SMTP, as the office mailbox.
       await mailer.sendEmail({ module: 'appointments', to: 'jane@example.com', subject: 'Appointment', html: '<p>x</p>' });
-      assert.deepStrictEqual(smtp.sent[0].from, { name: 'Mariyam Amir - Treasure Hill', address: 'mariyama@treasurehill.test' });
+      assert.deepStrictEqual(smtp.sent[0].from, { name: 'Office Example', address: 'office@example.test' });
     } finally {
       restoreProcessEnv();
       restoreMailer();
@@ -545,13 +575,13 @@ t('the real config/env.js in a fresh process: SMTP_FROM set, RESEND_FROM blank �
   const path = require('path');
   const script = [
     `const mailer = require(${JSON.stringify(path.join(__dirname, '..', 'mailer'))});`,
-    "const s = { emailFromName: 'Mariyam Amir - Treasure Hill' };",
+    "const s = { emailFromName: 'Office Example' };",
     "process.stdout.write(JSON.stringify({ monitoring: mailer.statusFor('monitoring', s), appointments: mailer.statusFor('appointments', s) }));",
   ].join('\n');
   const run = (vars) =>
     JSON.parse(
       execFileSync(process.execPath, ['-e', script], {
-        env: { ...process.env, NODE_ENV: 'test', SMTP_HOST: 'smtp.treasurehill.test', SMTP_FROM: APPT_MAILBOX, ...vars },
+        env: { ...process.env, NODE_ENV: 'test', SMTP_HOST: 'smtp.example.test', SMTP_FROM: APPT_MAILBOX, ...vars },
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
       })
@@ -559,7 +589,7 @@ t('the real config/env.js in a fresh process: SMTP_FROM set, RESEND_FROM blank �
   for (const key of ['re_child_SECRET', '']) {
     const r = run({ RESEND_API_KEY: key, RESEND_FROM: '' });
     assert.deepStrictEqual(r.monitoring, { module: 'monitoring', provider: 'resend', configured: false, from: '', fromName: 'Apex Surveillance', health: null }, `key ${key ? 'set' : 'unset'}`);
-    assert.deepStrictEqual([r.appointments.configured, r.appointments.from, r.appointments.fromName], [true, APPT_MAILBOX, 'Mariyam Amir - Treasure Hill']);
+    assert.deepStrictEqual([r.appointments.configured, r.appointments.from, r.appointments.fromName], [true, APPT_MAILBOX, 'Office Example']);
   }
   const set = run({ RESEND_API_KEY: 're_child_SECRET', RESEND_FROM: 'Apex Surveillance <no-reply@apex.test>' });
   assert.deepStrictEqual([set.monitoring.configured, set.monitoring.from, set.monitoring.fromName], [true, 'Apex Surveillance <no-reply@apex.test>', 'Apex Surveillance']);
@@ -573,7 +603,7 @@ t('config/env.js itself (fresh process) reads RESEND_FROM only: with it blank, e
   ].join('\n');
   // vars: a value of undefined removes that variable from the child's environment.
   const run = (vars) => {
-    const childEnv = { ...process.env, NODE_ENV: 'test', SMTP_HOST: 'smtp.treasurehill.test', SMTP_FROM: APPT_MAILBOX, RESEND_API_KEY: 're_child_SECRET', ...vars };
+    const childEnv = { ...process.env, NODE_ENV: 'test', SMTP_HOST: 'smtp.example.test', SMTP_FROM: APPT_MAILBOX, RESEND_API_KEY: 're_child_SECRET', ...vars };
     for (const [k, v] of Object.entries(vars)) if (v === undefined) delete childEnv[k];
     return JSON.parse(execFileSync(process.execPath, ['-e', script], { env: childEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
   };

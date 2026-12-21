@@ -119,6 +119,11 @@ async function assignAccountNumber(contract, { actor = 'system', actorName = '' 
  *  - installedBy: install.installerName, but only once the system IS installed
  *    (installationStatus 'installed'): a pending install must not print an
  *    installer on the code sheet / welcome packet
+ *  - custom clients (clientType 'custom') get neither system.* nor
+ *    installedBy: we only monitor their own panel, so the builder's install
+ *    defaults would describe equipment they do not have (design v3 §1.4).
+ *    The explicit clientType decides (not "no lot"): a lean read without it is
+ *    a lot client (§1.1), and some callers project only purchasers + alarm.
  * @param {object} contract lean
  * @param {object} setting lean / doc
  * @returns {object}
@@ -142,6 +147,7 @@ function alarmDefaultsFor(contract, setting) {
       .map((p) => ({ name: String(p.name).trim().slice(0, 80), relationship: '', phone: String(p.phone).trim().slice(0, 40) }));
     if (list.length) set['alarm.callList'] = list;
   }
+  if (c.clientType === 'custom') return set;
   const system = alarm.system || {};
   for (const k of SYSTEM_FIELDS) {
     if (blank(system[k]) && !blank(install[k])) set[`alarm.system.${k}`] = String(install[k]).trim().slice(0, 120);
@@ -160,7 +166,8 @@ function alarmDefaultsFor(contract, setting) {
  */
 async function ensureAlarmDefaults(contract, setting) {
   const AlarmContract = deps.AlarmContract();
-  const c = await AlarmContract.findById(idOf(contract)).select('purchasers alarm').lean();
+  // clientType: alarmDefaultsFor skips the install defaults for custom clients.
+  const c = await AlarmContract.findById(idOf(contract)).select('purchasers alarm clientType').lean();
   if (!c) throw contractError('not_found', 'Contract not found');
   const s = setting || (await deps.Setting().getSingleton());
   const set = alarmDefaultsFor(c, s);

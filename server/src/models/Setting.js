@@ -140,16 +140,22 @@ const SettingSchema = new mongoose.Schema(
       ok: { type: Boolean, default: false },
       checkedAt: { type: Date, default: null },
       message: { type: String, default: '' },
+      // The plan catalog's own answer from the last Test connection, so
+      // "Prices match" stays green when only the webhook endpoint failed.
+      // null on records saved before this field: routes/settings.js
+      // lastCatalogOk then reads ok and the message.
+      catalogOk: { type: Boolean, default: null },
     },
     docusignHealth: {
       ok: { type: Boolean, default: false },
       checkedAt: { type: Date, default: null },
       message: { type: String, default: '' },
     },
-    // Alarm monitoring contracts. Prices are fixed in code
-    // (services/contracts/pricing.js) and verified against Stripe, so they are
-    // deliberately not editable here. Secrets (Stripe / DocuSign keys) live in
-    // .env only.
+    // Alarm monitoring contracts. The plan catalog is alarm.packages
+    // (validated by services/contracts/pricing.js); a contract can also be
+    // offered its own plans and prices (AlarmContract.offer), and each
+    // contract keeps the price it was signed at. Secrets (Stripe / DocuSign
+    // keys) live in .env only.
     alarm: {
       // Global switch for the "upcoming payment" and "card expiring" emails.
       // A contract's own reminders.enabled must also be on.
@@ -201,6 +207,19 @@ const SettingSchema = new mongoose.Schema(
         emailFromName: { type: String, default: '' },
         logoAsset: { type: String, default: '' },
         portalTitle: { type: String, default: 'Homeowner portal' },
+        // The monitoring centre's 24/7 line and the office hours, printed on
+        // the agreement, the portal emergency card and the welcome packet
+        // (docs/clients-portal-design.md §5.3, §8.1). Blank until the owner
+        // fills them in: publishing the new agreement requires the phone.
+        monitoringCentrePhone: { type: String, default: '' },
+        monitoringCentrePhoneDigits: { type: String, default: '' },
+        officeHours: { type: String, default: '' },
+        // The centre's listing, completing "The monitoring centre is …" on
+        // the agreement (e.g. "listed by ULC for residential intrusion alarm
+        // monitoring under CAN/ULC-S301"). Blank = the agreement says nothing
+        // about certification (docs/legal/ontario-monitoring-clauses.md §4:
+        // only a true statement may be printed).
+        monitoringCentreCertification: { type: String, default: '' },
       },
       // Monitoring account numbers ("AK84501"): prefix + zero-padded counter.
       // Only ever $inc'd (services/contracts/alarmAccount.js).
@@ -253,6 +272,74 @@ const SettingSchema = new mongoose.Schema(
         sensors: { type: String, default: '' },
         connection: { type: String, default: 'Wi-Fi and cellular' },
         appName: { type: String, default: 'Alarm.com app' },
+      },
+
+      // ---- Clients, plans and portal (docs/clients-portal-design.md) --------
+      // Monitoring setup (§4): who sets the codes of a contract sent from now
+      // on (snapshotted into contract.alarm.codesMode at send).
+      codesSource: { type: String, enum: ['homeowner', 'generated'], default: 'homeowner' },
+      setupRemindersEnabled: { type: Boolean, default: true },
+      // Custom clients are monitoring only: keypad PINs are collected for
+      // them only when this is on.
+      programCustomPanels: { type: Boolean, default: false },
+      // Set once by seedBoot.ensureSetupFeatureStart. Setup reminders only go
+      // to contracts signed on or after it; older ones are 'legacy'.
+      setupFeatureStartedAt: { type: Date, default: null },
+      // Who emails the signing links (§7.1); 'app' falls back to DocuSign
+      // while the monitoring mailer is not configured.
+      signingEmail: { type: String, enum: ['app', 'docusign'], default: 'app' },
+      signRemindersEnabled: { type: Boolean, default: true },
+      // DocuSign delivery email text; blank = the built-in wording.
+      // Placeholders {{company}} and {{property}}.
+      docusignSubject: { type: String, default: '' },
+      docusignBlurb: { type: String, default: '' },
+      // Catalog plan keys pre-ticked in the send dialog (§2.2); empty = every
+      // enabled plan.
+      offerDefaults: { type: [String], default: [] },
+      // How an immediate cancel is settled by default (frozen on each
+      // contract at send as contract.cancelPolicy, §3).
+      cancelRefundPolicy: { type: String, enum: ['end_of_month', 'unused_days'], default: 'end_of_month' },
+      // Printed in the agreement's fees clause (§8.3).
+      falseAlarmFeeText: {
+        type: String,
+        default:
+          'If police or fire services charge a false-alarm fee for your alarm, we pass it on at cost after sending you an invoice. GTA police services currently charge about $130 to $240 plus HST per false alarm.',
+      },
+      // Who answers privacy questions (named in the agreement's privacy clause).
+      privacyContact: { type: String, default: '' },
+      // Contract number prefix ("GA-2026-00042"); new numbers only, see
+      // AlarmContract.formatNumber (letter first, up to 8 letters / digits).
+      numberPrefix: { type: String, default: 'GA', trim: true },
+      // The published agreement (§8.1). Contracts sent after publishing carry
+      // its termsVersion and legalRules = 2.
+      agreementApproval: {
+        termsVersion: { type: String, default: '' },
+        publishedAt: { type: Date, default: null },
+        publishedBy: { type: String, default: '' },
+        lawyerReviewed: { type: Boolean, default: false },
+        reviewedOn: { type: Date, default: null },
+        note: { type: String, default: '' },
+      },
+      // "These details are correct" for the company details the agreement
+      // prints (required before publishing).
+      legalDetailsConfirmedAt: { type: Date, default: null },
+      legalDetailsConfirmedBy: { type: String, default: '' },
+      // Health of the DocuSign status poller (§9), shown in Settings.
+      docusignPoll: {
+        lastRunAt: { type: Date, default: null },
+        lastOkAt: { type: Date, default: null },
+        lastError: { type: String, default: '' },
+        lastErrorAt: { type: Date, default: null },
+        checked: { type: Number, default: 0 },
+        changed: { type: Number, default: 0 },
+      },
+      // The shared Stripe product for custom plans and custom prices (§2.3),
+      // one per Stripe mode (env.stripe.mode). Product ids only, no secrets.
+      stripe: {
+        customProduct: {
+          test: { type: String, default: '' },
+          live: { type: String, default: '' },
+        },
       },
     },
     // DEPRECATED and ignored (docs/users-modules-design.md §1): email routing

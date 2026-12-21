@@ -20,7 +20,8 @@
     "test:reviews": "node src/services/__tests__/reviews.test.js",
     "test:email": "node src/services/__tests__/emailFormat.test.js",
     "test:contracts": "node src/services/__tests__/runContracts.js",
-    "stripe:bootstrap": "node src/scripts/stripeBootstrap.js"
+    "stripe:bootstrap": "node src/scripts/stripeBootstrap.js",
+    "stripe:shared-customers": "node src/scripts/stripeSharedCustomers.js"
   },
   "dependencies": {
     "axios": "^1.7.7",

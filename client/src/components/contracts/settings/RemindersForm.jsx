@@ -309,7 +309,7 @@ export default function RemindersForm({ alarm = {}, onSaved, onReload, onDirty, 
       <Section
         title="Email hours"
         id="rm-hours"
-        hint="Scheduled reminder emails (upcoming payment, card expiring, payment set-up nudges and failed-payment reminders) only go out on the days and between the times below. The reminder worker checks every hour at :23; an email that falls due outside these hours waits for the first check inside them, and an upcoming-payment reminder whose charge comes first is skipped. Emails a person or an event triggers (portal invites, pay links, receipts, welcome packets, staff alerts) are not held by these hours. Signing requests come from DocuSign, not from here."
+        hint="Scheduled reminder emails (upcoming payment, card expiring, payment set-up nudges and failed-payment reminders) only go out on the days and between the times below. The reminder worker checks every hour at :23; an email that falls due outside these hours waits for the first check inside them, and an upcoming-payment reminder whose charge comes first is skipped. Emails a person or an event triggers (portal invites, pay links, receipts, welcome packets, staff alerts) are not held by these hours. Signing emails and their reminders follow the Signing tab."
       >
         <HoursTimezone timezone={timezone} timezoneSource={timezoneSource} />
         {form.sendWindows ? (
@@ -358,7 +358,7 @@ export default function RemindersForm({ alarm = {}, onSaved, onReload, onDirty, 
 
       <Section title="Documents">
         <Switch id="rm-packet" checked={form.sendWelcomePacketOnActivation} onChange={(v) => set('sendWelcomePacketOnActivation', v)} label="Email the welcome packet when the first payment lands" help="Generates the PDF from the Welcome packet template and attaches it. Off = staff send it from the contract page." />
-        <Switch id="rm-codesheet" checked={form.codeSheetInPortal} onChange={(v) => set('codeSheetInPortal', v)} label="Let homeowners download their code sheet in the portal" help="The code sheet carries the panel PINs and the duress phrase. Off (default) = staff hand it over in person or by secure means." />
+        <Switch id="rm-codesheet" checked={form.codeSheetInPortal} onChange={(v) => set('codeSheetInPortal', v)} label="Let homeowners download their code sheet in the portal" help="The code sheet carries the panel PINs and the duress word. Off (default) = staff hand it over in person or by secure means." />
       </Section>
 
       <Section title="Agreements">
@@ -392,7 +392,7 @@ export default function RemindersForm({ alarm = {}, onSaved, onReload, onDirty, 
       </div>
       <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
         When the monitoring side emails homeowners, and how often. Each contract can also turn its own reminders and receipts off; the switches here
-        apply to all of them. Welcome, password, pay-link and cancellation emails always go out. Wording lives under Email templates.
+        apply to all of them. Welcome, password, pay-link and cancellation emails always go out. Wording lives under Emails and documents.
       </p>
 
       {readOnly ? (

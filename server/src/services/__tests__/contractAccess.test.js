@@ -853,6 +853,10 @@ t('index.js loads with stub routers and a database that never connects', () => {
   stubs.set(path.join(SRC, 'routes', 'contractsExtra.js'), extra);
   stubs.set(path.join(SRC, 'routes', 'contractTemplates.js'), templates);
   stubs.set(path.join(SRC, 'routes', 'contracts.js'), mirrorRouter('contracts', require('../../routes/contracts')));
+  // routes/contractSetup.js shares the /api/contracts mount and sits in front
+  // of routes/contracts.js, so its stand-in keeps the real route table too: a
+  // catch-all there would answer every contract path.
+  stubs.set(path.join(SRC, 'routes', 'contractSetup.js'), mirrorRouter('contractSetup', require('../../routes/contractSetup')));
   // The lots router keeps its real route table too, answering with the route
   // it matched: POST /:id/closing is the one lot write Alarm Monitoring staff
   // may make, and index.js decides it at the mount on the path this router
@@ -1150,12 +1154,62 @@ t('the wall: no token 401, inactive 401, pending password change 403 — public 
     assert.deepStrictEqual([must.status, must.json.error], [403, 'password_change_required'], p);
   }
   assert.strictEqual((await callIndex('must', 'GET', '/api/auth/me')).json.router, 'auth', '/api/auth sits before the wall');
-  for (const [p, router] of [['/api/auth/login', 'auth'], ['/api/aria/tools/x', 'aria'], ['/api/portal/me', 'portal'], ['/api/brand/logo', 'brand'], ['/api/webhooks/stripe', 'webhooks']]) {
+  for (const [p, router] of [
+    ['/api/auth/login', 'auth'],
+    ['/api/aria/tools/x', 'aria'],
+    ['/api/portal/me', 'portal'],
+    ['/api/portal/sign/view', 'portalSign'],
+    ['/api/portal//sign', 'portalSign'],
+    ['/api/portal/signup', 'portal'],
+    ['/api/brand/logo', 'brand'],
+    ['/api/webhooks/stripe', 'webhooks'],
+  ]) {
     const r = await callIndex(null, 'GET', p);
     assert.deepStrictEqual([r.status, r.json.router], [200, router], p);
   }
   const health = await callIndex(null, 'GET', '/api/health');
   assert.strictEqual(health.json.ok, true);
+});
+t('the signing pages: their own router, mounted before the portal one, no session needed', async () => {
+  // No token and no portal session: the stand-in answers, so no wall is in front.
+  const r = await callIndex(null, 'POST', '/api/portal/sign/view', jsonBody({ token: 'x' }));
+  assert.deepStrictEqual([r.status, r.json.router, r.json.path], [200, 'portalSign', '/view']);
+  const stack = indexApp._router.stack;
+  const signAt = stack.findIndex((l) => l.regexp.test('/api/portal/sign/view') && !l.regexp.test('/api/portal/me'));
+  const portalAt = stack.findIndex((l) => l.regexp.test('/api/portal/me') && !l.regexp.test('/api/health'));
+  assert.ok(signAt !== -1 && portalAt !== -1 && signAt < portalAt, `the /api/portal/sign mount (${signAt}) comes before /api/portal (${portalAt})`);
+});
+t('security headers on every answer: nosniff, DENY, no x-powered-by; HSTS only while APP_URL is https', async () => {
+  const appUrl = env.appUrl;
+  const headersOf = async (as, p) => {
+    const res = await fetch(indexBase + p, { headers: as ? { authorization: `Bearer ${tokenFor(as)}` } : {} });
+    await res.text();
+    return { status: res.status, h: res.headers };
+  };
+  try {
+    env.appUrl = 'http://localhost:4000';
+    for (const [as, p, status] of [
+      [null, '/api/health', 200],
+      [null, '/api/portal/me', 200],
+      [null, '/api/portal/sign/view', 200],
+      ['admin', '/api/settings', 200],
+      [null, '/api/dashboard', 401],
+      ['appt', '/api/contracts', 403],
+    ]) {
+      const { status: got, h } = await headersOf(as, p);
+      assert.strictEqual(got, status, p);
+      assert.strictEqual(h.get('x-content-type-options'), 'nosniff', p);
+      assert.strictEqual(h.get('x-frame-options'), 'DENY', p);
+      assert.strictEqual(h.get('x-powered-by'), null, p);
+      assert.strictEqual(h.get('strict-transport-security'), null, `${p}: no HSTS on plain http`);
+    }
+    env.appUrl = 'https://app.example.com';
+    for (const p of ['/api/health', '/api/portal/me']) {
+      assert.strictEqual((await headersOf(null, p)).h.get('strict-transport-security'), 'max-age=31536000', p);
+    }
+  } finally {
+    env.appUrl = appUrl;
+  }
 });
 t('the error handler: unexpected errors and 5xx answer a bare server_error; deliberate 4xx keep their message', async () => {
   const error = console.error;

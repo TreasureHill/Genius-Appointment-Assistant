@@ -170,7 +170,8 @@ PATCH  /:id/alarm                      { system, callList, users, installationSt
 POST   /:id/alarm/assign-account       → detail
 POST   /:id/alarm/codes/generate       { regenerate: true } → detail (+ codes revealed once in the answer)
 POST   /:id/alarm/codes/reveal         → { codes } (audited)
-POST   /:id/documents/generate         { kind: 'code_sheet'|'welcome_packet'|'both', store: true } → detail
+POST   /:id/documents/generate         { kind: 'welcome_packet'|'both', store: true } → detail ('both' = the welcome packet;
+                                       'code_sheet' → 400 validation_failed: the code sheet is made on demand, never stored)
 GET    /:id/documents/code-sheet.pdf   (inline, never stored unless ?store=1)
 GET    /:id/documents/welcome-packet.pdf
 POST   /:id/send-welcome-packet        → detail (generates if missing, emails with attachment)
@@ -180,7 +181,10 @@ POST   /:id/send-pay-link              { reveal?: true } → { urls: [{ email, u
                                        Skips map to errors: no_signer_email 400, invalid_state 409, package_missing 409.
 GET    /clients?status&project&q&installation=pending|scheduled|installed&account=with|without&docs=missing&sort&page&limit
                                        (S3 contractsExtra) → { items, total, page, pages, summary: { total, withAccount, installed,
-                                       scheduled, awaitingInstall, awaitingPayment, active, pastDue, documentsMissing } }
+                                       installedRunning, scheduled, awaitingInstall, pendingInstall, scheduledInstall, awaitingPayment,
+                                       active, pastDue, documentsMissing } } (installedRunning, awaitingInstall and its split count
+                                       running agreements only: awaiting payment, active, past due, unpaid; installed and scheduled
+                                       count every status)
                                        rows: contract row + alarm {accountNumber, installationStatus, installedOn, usersCount} +
                                        documents {signed, certificate, codeSheet, welcomePacket: {id, createdAt}|null} + payLink + codesVersion
 GET    /analytics?months=12&project=   (S3) see §4.8
@@ -219,7 +223,7 @@ Public: `GET /api/brand/logo` (S1 `routes/brand.js`, no auth, cache 1 h) streams
 { months: [{ month 'YYYY-MM', mrrCents, activeCount, newActivations, churned, collectedCents, collectedTaxCents, failedCents, refundedCents }],
   kpis: { mrrCents, arrCents, activeCount, newThisMonth, churnedThisMonth, netNewMrrCents, collectedThisMonthCents, collectedLastMonthCents, collectedYtdCents,
           outstandingCents, pastDueCount, refundedYtdCents, failedRate30d, arpaCents, taxCollectedYtdCents, avgMonthsActive },
-  packageMix: [{ key, label, count, mrrCents }], byProject: [{ projectId, name, active, mrrCents, collectedCents }],
+  packageMix: [{ key, label, count, mrrCents }], byProject: [{ projectId, name, accounts, active, mrrCents, collectedCents }],
   upcoming30d: [{ contractId, number, homeowner, chargeDate, totalCents }], aging: { d0_30, d31_60, d61_90, d90p } (cents + counts),
   generatedAt, testMode }
 ```

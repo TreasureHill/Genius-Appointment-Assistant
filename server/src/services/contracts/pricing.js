@@ -77,6 +77,10 @@ const LIMITS = Object.freeze({
   taxLabelMax: 20,
 });
 
+// Catalog keys may not start with this: c_<6 base36> is the key shape of a
+// one-off plan made for a single client (services/contracts/offer.js).
+const RESERVED_KEY_PREFIX = 'c_';
+
 // Live state. PACKAGES / PACKAGE_KEYS are mutated in place by configure().
 const PACKAGES = {};
 const PACKAGE_KEYS = [];
@@ -97,7 +101,8 @@ function validationError(problems) {
 
 /**
  * Clean + validate a package list from the Settings form (pure).
- * Rules: 1..12 rows; key = lowercase slug [a-z][a-z0-9_]{1,23}, unique; label
+ * Rules: 1..12 rows; key = lowercase slug [a-z][a-z0-9_]{1,23}, unique, not
+ * starting with c_ (reserved for custom plans); label
  * required; unitCents integer 100..100000; lookupKey auto
  * 'genius_monitoring_<key>_monthly' when blank, unique; stripePriceId blank or
  * price_…; enabled defaults to true; features ≤ 10 strings; at least one
@@ -124,6 +129,11 @@ function validatePackagesInput(list) {
     const key = str(p.key, 40).toLowerCase();
     if (!LIMITS.keyPattern.test(key)) {
       problems.push({ field: f('key'), message: `Package ${i + 1}: key must be 2–24 lowercase letters, digits or _ and start with a letter` });
+    } else if (key.startsWith(RESERVED_KEY_PREFIX)) {
+      // c_… keys are the one-off plans made for a single client
+      // (offer.CUSTOM_KEY_RE); a catalog plan with such a key would be read
+      // as a custom plan by every offer / analytics helper.
+      problems.push({ field: f('key'), message: `Package ${i + 1}: keys starting with "${RESERVED_KEY_PREFIX}" are reserved for custom plans` });
     } else if (keys.has(key)) {
       problems.push({ field: f('key'), message: `Package key "${key}" is used twice` });
     }
@@ -534,6 +544,7 @@ module.exports = {
   CURRENCY,
   DEFAULT_PACKAGES,
   LIMITS,
+  RESERVED_KEY_PREFIX,
   PACKAGES,
   PACKAGE_KEYS,
   configure,

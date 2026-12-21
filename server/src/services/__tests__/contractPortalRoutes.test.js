@@ -99,6 +99,69 @@ t('publicContract leaks no provider ids, staff notes or co-buyer contacts', () =
   assert.strictEqual(off.welcomePacketSentAt.toISOString(), '2026-12-05T15:00:00.000Z');
   assert.strictEqual(off.companyName, 'Acme Alarms');
 });
+t('cancelServiceFor: the dates offered and the money sentences come from the recorded terms (R1-04, R5-01, R5-02, R5-04, EXTRA-B2)', () => {
+  const D = (x) => new Date(x);
+  const NOW = D('2026-12-17T12:00:00Z');
+  const paidRow = (id, start, end, extra = {}) => ({
+    stripeInvoiceId: id, status: 'paid', amountPaidCents: 3728, amountRefundedCents: 0, billingReason: 'subscription_cycle',
+    stripeSubscriptionId: 'sub_1', periodStart: D(start), periodEnd: D(end), paidAt: D(start), invoiceCreatedAt: D(start), ...extra,
+  });
+  const dec = paidRow('in_dec', '2026-12-02T16:00:00Z', '2027-01-02T16:00:00Z');
+  const base = {
+    _id: mine, number: 'GA-2026-00042', status: 'active', isCurrent: true, signingMode: 'remote', signedAt: D('2026-10-01T15:00:00Z'),
+    legalRules: 2, cancelPolicy: 'end_of_month', monitoringStartedAt: D('2026-10-05T15:00:00Z'), documents: { copySentAt: D('2026-10-01T15:05:00Z') },
+    billing: { status: 'active', subscriptionId: 'sub_1', currentPeriodEnd: D('2027-01-02T16:00:00Z') }, cancelRequest: {},
+  };
+  // The agreement's own rule: both dates, nothing refunded, nothing charged again.
+  let cs = h.cancelServiceFor(base, { payments: [dec], now: NOW });
+  assert.deepStrictEqual([cs.available, cs.options, cs.statutory, cs.openCents], [true, ['period_end', 'today'], null, 0]);
+  assert.deepStrictEqual(cs.terms.today, { refundRule: 'end_of_month', refundCents: 0, refundText: 'The rest of the month you already paid for is not refunded', chargeText: 'You are not charged again.' });
+  assert.strictEqual(cs.terms.period_end.refundText, 'Nothing is refunded: your service continues until the end of the period you paid for');
+  // An enforced cooling-off window open now: today only, every payment back (R1-04).
+  const cooling = { ...base, signingMode: 'paper', signedAt: D('2026-12-01T15:00:00Z'), monitoringStartedAt: D('2026-12-02T15:00:00Z'), documents: { copyReceivedAt: D('2026-12-12T15:00:00Z') } };
+  cs = h.cancelServiceFor(cooling, { payments: [dec], now: NOW });
+  assert.deepStrictEqual(cs.options, ['today']);
+  assert.deepStrictEqual(cs.terms.today, { refundRule: 'statutory', refundCents: 3728, refundText: 'Everything you paid ($37.28) is refunded within 15 days', chargeText: 'You are not charged again.' });
+  assert.strictEqual(cs.statutory.rule, 'direct_cooling_off');
+  // The same window on an agreement sent before the published terms: our team checks, nothing promised (EXTRA-B2).
+  cs = h.cancelServiceFor({ ...cooling, legalRules: 1 }, { payments: [dec], now: NOW });
+  assert.deepStrictEqual([cs.options, cs.statutory, cs.terms.today.refundText], [['period_end', 'today'], null, 'Our team checks your payments and confirms any refund by email']);
+  // A legacy in-person agreement with no copy date, signed before copies were tracked: no window opened by a missing record.
+  const oldPaper = { ...base, legalRules: undefined, signingMode: 'paper', documents: {} };
+  cs = h.cancelServiceFor(oldPaper, { payments: [dec], now: NOW, setting: { alarm: { setupFeatureStartedAt: D('2026-11-01T00:00:00Z') } } });
+  assert.strictEqual(cs.terms.today.refundRule, 'end_of_month');
+  // Past due: an unpaid invoice for service before today stays due; only today (R5-02).
+  const nov = paidRow('in_nov', '2026-11-02T16:00:00Z', '2026-12-02T16:00:00Z');
+  const open = { stripeInvoiceId: 'in_due', status: 'open', amountDueCents: 3728, amountRemainingCents: 3728, billingReason: 'subscription_cycle', stripeSubscriptionId: 'sub_1', periodStart: D('2026-12-02T16:00:00Z'), periodEnd: D('2027-01-02T16:00:00Z'), invoiceCreatedAt: D('2026-12-02T16:00:00Z') };
+  cs = h.cancelServiceFor({ ...base, status: 'past_due', billing: { ...base.billing, status: 'past_due' } }, { payments: [open, nov], now: NOW });
+  assert.deepStrictEqual([cs.options, cs.openCents], [['today'], 3728]);
+  assert.strictEqual(cs.terms.today.chargeText, 'Your overdue payment of $37.28 is still due. Apart from it, you are not charged again.');
+  // Nothing paid yet (R5-04): today, nothing to refund, never monitored.
+  cs = h.cancelServiceFor({ ...base, status: 'awaiting_payment', monitoringStartedAt: null, billing: { status: 'checkout_open' } }, { payments: [], now: NOW });
+  assert.deepStrictEqual([cs.options, cs.terms.today.refundRule, cs.paid, cs.monitored], [['today'], 'nothing_paid', false, false]);
+  assert.strictEqual(cs.terms.today.chargeText, 'You have not paid anything, so nothing is charged or refunded.');
+  // An open request: not offered again; the terms judged at the request.
+  cs = h.cancelServiceFor({ ...cooling, cancelRequest: { requestedAt: D('2026-12-14T12:00:00Z'), effective: 'today', effectiveAt: D('2026-12-14T12:00:00Z') } }, { payments: [dec], now: D('2026-12-30T12:00:00Z') });
+  assert.deepStrictEqual([cs.available, cs.options, cs.request.effective, cs.terms.today.refundRule], [false, [], 'today', 'statutory']);
+});
+t('cancelAlertLines: the staff alert says why a portal cancellation needs staff (R1-04, R1-07, EXTRA-A1, EXTRA-B2)', () => {
+  const FINISH = "Finish it in the Cancel dialog (pre-filled with the client's request).";
+  assert.deepStrictEqual(h.cancelAlertLines({ refundRule: 'end_of_month', openCents: 0 }), [FINISH]);
+  assert.deepStrictEqual(h.cancelAlertLines({ refundRule: 'statutory', openCents: 3728 }), [
+    FINISH,
+    'A statutory cancellation window was open when the client gave notice: the law requires a refund of every payment.',
+    'An overdue payment of $37.28 for service before the notice stays due; it was not voided.',
+  ]);
+  // A window the app does not enforce (an older agreement) …
+  assert.deepStrictEqual(h.cancelAlertLines({ refundRule: 'review', statutory: { open: true, enforced: false } })[1], 'A statutory window may apply that the app does not enforce for this agreement: check the dates before choosing the refund.');
+  // … or a late start nobody can confirm: no window is open, the start date is missing.
+  assert.deepStrictEqual(
+    h.cancelAlertLines({ refundRule: 'review', statutory: { open: false, enforced: true } })[1],
+    'No monitoring start date is recorded: if monitoring did not start within 30 days of signing, the client may cancel with a full refund (CPA s. 23). Record the start date, or refund every payment.'
+  );
+  // An answer without the windows (an older caller) keeps the general line.
+  assert.ok(h.cancelAlertLines({ refundRule: 'review' })[1].startsWith('A statutory window may apply'));
+});
 t('session scope helpers: anything but pay is full; tokens carry the claim only for pay', () => {
   assert.strictEqual(normalizeScope('pay'), 'pay');
   assert.strictEqual(normalizeScope('full'), 'full');
@@ -243,10 +306,29 @@ t('protected responses are private, no-store', async () => {
   const r = await call('GET', `/contracts/${other}`);
   assert.strictEqual(r.headers.get('cache-control'), 'private, no-store');
 });
-t('forgot always answers 200 with the same body', async () => {
-  const a = await call('POST', '/auth/forgot', { body: { email: 'not-an-email' }, auth: false });
-  assert.strictEqual(a.status, 200);
-  assert.strictEqual(a.json.ok, true);
+t('forgot always answers 200 with the same body, naming the company from the brand settings', async () => {
+  const realGet = Setting.getSingleton;
+  const realFindOne = PortalUser.findOne;
+  const lookups = [];
+  Setting.getSingleton = async () => ({ alarm: { brand: { companyName: 'Example Alarms' } }, owner: {} });
+  // No account behind either address: the reply must not tell them apart.
+  PortalUser.findOne = async (q) => {
+    lookups.push(q);
+    return null;
+  };
+  try {
+    const a = await call('POST', '/auth/forgot', { body: { email: 'not-an-email' }, auth: false });
+    const b = await call('POST', '/auth/forgot', { body: { email: 'nobody@example.com' }, auth: false });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.strictEqual(a.status, 200);
+    assert.strictEqual(a.json.ok, true);
+    assert.deepStrictEqual(a.json, b.json);
+    assert.strictEqual(a.json.message, 'If Example Alarms has an account for that email, a reset link is on its way.');
+    assert.deepStrictEqual(lookups, [{ email: 'nobody@example.com' }], 'only a plausible address is looked up, after the reply');
+  } finally {
+    Setting.getSingleton = realGet;
+    PortalUser.findOne = realFindOne;
+  }
 });
 t('login without fields is a 400; token-info with no token is invalid', async () => {
   assert.strictEqual((await call('POST', '/auth/login', { body: {}, auth: false })).status, 400);

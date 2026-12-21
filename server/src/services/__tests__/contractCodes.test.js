@@ -39,6 +39,15 @@ async function withDeps(mod, overrides, fn) {
   }
 }
 
+// Text runs of an uncompressed pdfkit file (as contractTemplates.test.js).
+function pdfText(buf) {
+  const out = [];
+  for (const line of buf.toString('latin1').split('\n')) {
+    if (/\] TJ$/.test(line)) out.push([...line.matchAll(/<([0-9a-f]*)>/g)].map((m) => Buffer.from(m[1], 'hex').toString('latin1')).join(''));
+  }
+  return out.join(' ').replace(/\s+/g, ' ');
+}
+
 const PURCHASERS = [
   { role: 'buyer', name: 'Jordan Rivera', email: 'jordan@example.com', phone: '555-0100', signs: true },
   { role: 'coBuyer', name: 'Sam Rivera', email: 'sam@example.com', phone: '555-0101', signs: true },
@@ -168,6 +177,19 @@ t('many users still get distinct PINs (1000 seeds)', () => {
     assert.ok(pins.every((p) => !codes.isWeakPin(p)), `seed ${seed}`);
   }
 });
+t('pinsRequired false (a custom client whose panel we do not program): the disarm phrase and duress word only, no PIN holders drawn', () => {
+  const g = codes.generateCodes({ purchasers: PURCHASERS, rng: seededRng(7), pinsRequired: false });
+  assert.deepStrictEqual(Object.keys(g).sort(), ['duressPhrase', 'duressPin', 'passcode', 'pins']);
+  assert.deepStrictEqual(g.pins, []);
+  assert.strictEqual(g.duressPin, '');
+  assert.notStrictEqual(g.passcode, g.duressPhrase);
+  for (const ph of [g.passcode, g.duressPhrase]) assert.ok(/^[A-Z][a-z]+ [A-Z][a-z]+$/.test(ph), ph);
+  assert.deepStrictEqual(g, codes.generateCodes({ users: [{ name: 'Nanny' }], rng: seededRng(7), pinsRequired: false }), 'the holders do not matter');
+  assert.doesNotThrow(() => codes.assertCodesShape(g, { pinsRequired: false }));
+  assert.throws(() => codes.assertCodesShape(g), (e) => e.code === 'validation_failed', 'a lot client still needs PINs');
+  // Only an explicit false drops the PINs.
+  assert.strictEqual(codes.generateCodes({ purchasers: PURCHASERS, rng: seededRng(7), pinsRequired: undefined }).pins.length, 2);
+});
 t('assertCodesShape rejects weak or duplicate PINs and bad shapes', () => {
   const good = codes.generateCodes({ purchasers: PURCHASERS, rng: seededRng(11) });
   assert.doesNotThrow(() => codes.assertCodesShape(good));
@@ -258,14 +280,14 @@ t('first save: version 1, encrypted box, codes_generated with { version, users }
       now: () => new Date('2026-12-14T12:00:00Z'),
     },
     async () => {
-      const r = await codes.saveCodes('c1', gen, { actor: 'user', actorName: 'mariyam' });
+      const r = await codes.saveCodes('c1', gen, { actor: 'user', actorName: 'Jane Example' });
       assert.deepStrictEqual(r, { version: 1 });
       assert.strictEqual(rec.docDeletes.length, 0, 'a first generation withdraws no code sheet');
       assert.strictEqual(rec.secretWrites.length, 1);
       const w = rec.secretWrites[0];
       assert.deepStrictEqual(w.filter, { contract: 'c1' });
       assert.strictEqual(w.update.$set.version, 1);
-      assert.strictEqual(w.update.$set.createdBy, 'mariyam');
+      assert.strictEqual(w.update.$set.createdBy, 'Jane Example');
       assert.ok(w.update.$set.box.startsWith('v1:'));
       assert.deepStrictEqual(JSON.parse(codes.secretBox.decrypt(w.update.$set.box)).pins.map((p) => p.pin), gen.pins.map((p) => p.pin));
       noSecretsIn(w.update.$set.box, gen);
@@ -293,7 +315,7 @@ t('second save needs regenerate:true, logs codes_regenerated version 2 and withd
       codesVersion: 1,
       codesGeneratedAt: new Date('2026-12-01T00:00:00Z'),
       codesViewedAt: new Date('2026-12-02T00:00:00Z'),
-      codesViewedBy: 'mariyam',
+      codesViewedBy: 'Jane Example',
       documents: { codeSheet: 'doc-cs', codeSheetGeneratedAt: new Date('2026-12-03T00:00:00Z') },
     },
   };
@@ -393,6 +415,7 @@ t('a failed box write rolls back every field it changed (version, generatedAt, v
         'alarm.codesGeneratedAt': null,
         'alarm.codesViewedAt': null,
         'alarm.codesViewedBy': '',
+        'alarm.codesSource': '',
       });
       assert.strictEqual(rec.events.length, 0);
     }
@@ -405,7 +428,14 @@ t('a failed box write rolls back every field it changed (version, generatedAt, v
   const sheetAt = new Date('2026-12-03T00:00:00Z');
   const contract2 = {
     _id: 'c1',
-    alarm: { codesVersion: 1, codesGeneratedAt: generatedAt, codesViewedAt: viewedAt, codesViewedBy: 'mariyam', documents: { codeSheet: 'doc-cs', codeSheetGeneratedAt: sheetAt } },
+    alarm: {
+      codesVersion: 1,
+      codesGeneratedAt: generatedAt,
+      codesViewedAt: viewedAt,
+      codesViewedBy: 'Jane Example',
+      codesSource: 'staff',
+      documents: { codeSheet: 'doc-cs', codeSheetGeneratedAt: sheetAt },
+    },
   };
   await withDeps(
     codes,
@@ -417,7 +447,8 @@ t('a failed box write rolls back every field it changed (version, generatedAt, v
         'alarm.codesVersion': 1,
         'alarm.codesGeneratedAt': generatedAt,
         'alarm.codesViewedAt': viewedAt,
-        'alarm.codesViewedBy': 'mariyam',
+        'alarm.codesViewedBy': 'Jane Example',
+        'alarm.codesSource': 'staff',
         'alarm.documents.codeSheet': 'doc-cs',
         'alarm.documents.codeSheetGeneratedAt': sheetAt,
       });
@@ -425,7 +456,8 @@ t('a failed box write rolls back every field it changed (version, generatedAt, v
         codesVersion: 1,
         codesGeneratedAt: generatedAt,
         codesViewedAt: viewedAt,
-        codesViewedBy: 'mariyam',
+        codesViewedBy: 'Jane Example',
+        codesSource: 'staff',
         documents: { codeSheet: 'doc-cs', codeSheetGeneratedAt: sheetAt },
       });
       assert.strictEqual(rec2.docDeletes.length, 0, 'the old sheet is still valid: not deleted');
@@ -447,8 +479,8 @@ t('reveal decrypts, audits codes_viewed { version } and stamps the viewer; audit
       now: () => new Date('2026-12-14T12:00:00Z'),
     },
     async () => {
-      await codes.saveCodes('c1', gen, { actor: 'user', actorName: 'mariyam' });
-      const r = await codes.revealCodes('c1', { actor: 'user', actorName: 'mariyam' });
+      await codes.saveCodes('c1', gen, { actor: 'user', actorName: 'Jane Example' });
+      const r = await codes.revealCodes('c1', { actor: 'user', actorName: 'Jane Example' });
       assert.strictEqual(r.passcode, gen.passcode);
       assert.strictEqual(r.duressPhrase, gen.duressPhrase);
       assert.strictEqual(r.duressPin, gen.duressPin);
@@ -458,9 +490,9 @@ t('reveal decrypts, audits codes_viewed { version } and stamps the viewer; audit
       const viewed = rec.events.find((e) => e.type === 'codes_viewed');
       assert.ok(viewed);
       assert.deepStrictEqual(viewed.meta, { version: 1 });
-      assert.strictEqual(viewed.actorName, 'mariyam');
+      assert.strictEqual(viewed.actorName, 'Jane Example');
       noSecretsIn(rec.events, gen);
-      const stamp = rec.updates.find((u) => u.update.$set && u.update.$set['alarm.codesViewedBy'] === 'mariyam');
+      const stamp = rec.updates.find((u) => u.update.$set && u.update.$set['alarm.codesViewedBy'] === 'Jane Example');
       assert.ok(stamp && stamp.update.$set['alarm.codesViewedAt'] instanceof Date);
 
       const before = rec.events.length;
@@ -468,7 +500,7 @@ t('reveal decrypts, audits codes_viewed { version } and stamps the viewer; audit
       assert.strictEqual(rec.events.length, before, 'audit:false logs nothing');
 
       // `via` names how the values were shown (meta.via + a message suffix).
-      await codes.revealCodes('c1', { actor: 'user', actorName: 'mariyam', via: 'code_sheet' });
+      await codes.revealCodes('c1', { actor: 'user', actorName: 'Jane Example', via: 'code_sheet' });
       const viaEv = rec.events.at(-1);
       assert.strictEqual(viaEv.type, 'codes_viewed');
       assert.deepStrictEqual(viaEv.meta, { version: 1, via: 'code_sheet' });
@@ -487,9 +519,9 @@ t('auditCodesViewed stamps the viewer and logs codes_viewed { version, via, …m
     codes,
     { AlarmContract: () => fakeContractModel(contract, rec), logContractEvent: async (ev) => rec.events.push(ev), now: () => new Date('2026-12-14T12:00:00Z') },
     async () => {
-      await codes.auditCodesViewed(contract, { actor: 'user', actorName: 'mariyam', via: 'download', version: 3, meta: { documentId: 'doc-cs' } });
+      await codes.auditCodesViewed(contract, { actor: 'user', actorName: 'Jane Example', via: 'download', version: 3, meta: { documentId: 'doc-cs' } });
       assert.deepStrictEqual(rec.updates[0].filter, { _id: 'c1' });
-      assert.deepStrictEqual(rec.updates[0].update.$set, { 'alarm.codesViewedAt': new Date('2026-12-14T12:00:00Z'), 'alarm.codesViewedBy': 'mariyam' });
+      assert.deepStrictEqual(rec.updates[0].update.$set, { 'alarm.codesViewedAt': new Date('2026-12-14T12:00:00Z'), 'alarm.codesViewedBy': 'Jane Example' });
       assert.strictEqual(rec.events.length, 1);
       assert.strictEqual(rec.events[0].type, 'codes_viewed');
       assert.strictEqual(rec.events[0].contract, contract);
@@ -521,7 +553,7 @@ t('first generation: draws for the purchasers, saves version 1, keeps the derive
       logContractEvent: async (ev) => rec.events.push(ev),
     },
     async () => {
-      const r = await codes.generateAndSave('c1', { actor: 'user', actorName: 'mariyam', rng: seededRng(7) });
+      const r = await codes.generateAndSave('c1', { actor: 'user', actorName: 'Jane Example', rng: seededRng(7) });
       assert.strictEqual(r.version, 1);
       assert.deepStrictEqual(r.codes, codes.generateCodes({ purchasers: PURCHASERS, rng: seededRng(7) }));
       const usersWrite = rec.updates.find((u) => u.update.$set && 'alarm.users' in u.update.$set);
@@ -542,6 +574,8 @@ t('existing codes need regenerate:true (nothing written otherwise); regenerate d
   const store = {};
   const contract = {
     _id: 'c1',
+    clientType: 'lot',
+    lot: 'l1',
     purchasers: PURCHASERS,
     alarm: { codesVersion: 1, users: [{ name: 'Nanny', type: 'user', purchaserIndex: null }, { name: 'Jordan Rivera', type: 'main', purchaserIndex: 0 }], documents: {} },
   };
@@ -568,6 +602,156 @@ t('existing codes need regenerate:true (nothing written otherwise); regenerate d
     await assert.rejects(codes.generateAndSave('nope', {}), (e) => e.code === 'not_found');
   });
 });
+// A custom (monitoring-only) client, like contract #8 of the harness.
+const customContract = (alarm = {}) => ({
+  _id: 'c8',
+  number: 'GA-2026-00008',
+  clientType: 'custom',
+  lot: null,
+  project: null,
+  purchasers: [{ role: 'buyer', name: 'Jane Example', email: 'jane@example.com', phone: '416-555-0100', signs: true }],
+  property: { address: '14 King Street West', city: 'Toronto' },
+  alarm: { codesVersion: 0, users: [], callList: [], documents: {}, ...alarm },
+});
+const phrasesOnly = (r) => {
+  assert.deepStrictEqual(r.codes.pins, [], 'no keypad PINs');
+  assert.strictEqual(r.codes.duressPin, '', 'no duress PIN');
+  assert.ok(r.codes.passcode && r.codes.duressPhrase && r.codes.passcode !== r.codes.duressPhrase);
+};
+t('V-01: a custom client whose panel we do not program gets the disarm phrase and duress word only; no PINs or PIN holders are saved', async () => {
+  const rec = makeRec();
+  const store = {};
+  const contract = customContract();
+  let settingReads = 0;
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel(store, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      getSetting: async () => {
+        settingReads += 1;
+        return { alarm: { programCustomPanels: false } };
+      },
+      logContractEvent: async (ev) => rec.events.push(ev),
+      now: () => new Date('2026-12-14T12:00:00Z'),
+    },
+    async () => {
+      const r = await codes.generateAndSave('c8', { actor: 'user', actorName: 'Sam Example', rng: seededRng(7) });
+      assert.strictEqual(settingReads, 1, 'a custom client reads the Setting');
+      assert.strictEqual(r.pinsRequired, false);
+      assert.strictEqual(r.version, 1);
+      phrasesOnly(r);
+      assert.deepStrictEqual(r.codes, codes.generateCodes({ rng: seededRng(7), pinsRequired: false }));
+      // The box holds the two phrases and nothing else.
+      const box = JSON.parse(codes.secretBox.decrypt(store.doc.box));
+      assert.deepStrictEqual(box, { passcode: r.codes.passcode, duressPhrase: r.codes.duressPhrase, duressPin: '', pins: [] });
+      assert.ok(!rec.updates.some((u) => u.update.$set && 'alarm.users' in u.update.$set), 'no PIN holders written');
+      assert.deepStrictEqual(contract.alarm.users, []);
+      const ev = rec.events.at(-1);
+      assert.strictEqual(ev.type, 'codes_generated');
+      assert.deepStrictEqual(ev.meta, { version: 1, users: 0 });
+      assert.match(ev.message, /no keypad PINs/);
+      const logged = JSON.stringify([rec.events, rec.updates]);
+      for (const v of [r.codes.passcode, r.codes.duressPhrase]) assert.ok(!logged.includes(v), `"${v}" leaked`);
+      // The code sheet made from these codes has no keypad section.
+      const templates = require('../contracts/templates');
+      const setting = { ...templates.sampleSetting(), alarm: { ...templates.sampleSetting().alarm, programCustomPanels: false } };
+      assert.strictEqual(templates.buildContext({ contract, setting, codes: box }).codes.pinsRequired, '');
+      const tpl = require('../contracts/templateDefaults').defaultTemplate('code_sheet');
+      const text = pdfText(await templates.renderDocumentTemplate(tpl, { contract, setting, codes: box, logo: null, meta: { compress: false } }));
+      assert.ok(text.includes(r.codes.passcode) && text.includes(r.codes.duressPhrase), 'the two phrases are printed');
+      for (const no of ['Keypad codes', 'Duress PIN', 'duress PIN']) assert.ok(!text.includes(no), `the custom code sheet prints "${no}"`);
+    }
+  );
+});
+t('V-01: regenerating a custom client without PINs keeps PIN holders already on file and stores the phrases only; with programCustomPanels on it draws PINs', async () => {
+  const rec = makeRec();
+  const store = {};
+  const holders = [{ name: 'Jane Example', type: 'main', purchaserIndex: 0 }];
+  const contract = customContract({ codesVersion: 1, users: holders.map((h) => ({ ...h })) });
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel(store, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      getSetting: async () => ({ alarm: {} }),
+      logContractEvent: async (ev) => rec.events.push(ev),
+    },
+    async () => {
+      const r = await codes.generateAndSave('c8', { actor: 'user', regenerate: true, rng: seededRng(3) });
+      assert.strictEqual(r.version, 2);
+      phrasesOnly(r);
+      assert.deepStrictEqual(contract.alarm.users, holders, 'stored PIN holders are not deleted');
+      assert.strictEqual(rec.events.at(-1).type, 'codes_regenerated');
+      assert.match(rec.events.at(-1).message, /^Panel codes regenerated \(disarm phrase and duress word only, no keypad PINs\)/);
+    }
+  );
+  // We program this client's panel: PINs like a lot client, holders from the purchasers.
+  const rec2 = makeRec();
+  const programmed = customContract();
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(programmed, rec2),
+      AlarmSecret: () => fakeSecretModel({}, rec2),
+      ContractDocument: () => fakeDocumentModel(rec2),
+      logContractEvent: async (ev) => rec2.events.push(ev),
+    },
+    async () => {
+      // The caller's setting is used as given (no second read).
+      const r = await codes.generateAndSave('c8', { actor: 'user', rng: seededRng(5), setting: { alarm: { programCustomPanels: true } } });
+      assert.strictEqual(r.pinsRequired, true);
+      assert.strictEqual(r.codes.pins.length, 1);
+      assert.ok(/^\d{4}$/.test(r.codes.duressPin));
+      assert.deepStrictEqual(programmed.alarm.users, [{ name: 'Jane Example', type: 'main', purchaserIndex: 0 }]);
+    }
+  );
+});
+t('V-01: a lot client always gets PINs and never reads the Setting', async () => {
+  const rec = makeRec();
+  const contract = { _id: 'c1', number: 'GA-2026-00001', clientType: 'lot', lot: 'l1', project: 'p1', purchasers: PURCHASERS, alarm: { codesVersion: 0, users: [] } };
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel({}, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      getSetting: async () => {
+        throw new Error('a lot client must not read the Setting');
+      },
+      logContractEvent: async (ev) => rec.events.push(ev),
+    },
+    async () => {
+      const r = await codes.generateAndSave('c1', { actor: 'user', rng: seededRng(9) });
+      assert.strictEqual(r.pinsRequired, true);
+      assert.strictEqual(r.codes.pins.length, 2);
+      assert.match(rec.events.at(-1).message, /\(2 user PINs \+ duress\)/);
+    }
+  );
+});
+t('saveCodes({pinsRequired: false}) accepts the two phrases; without it phrases-only codes are refused before anything is written', async () => {
+  const rec = makeRec();
+  const contract = customContract();
+  const phrases = codes.generateCodes({ rng: seededRng(4), pinsRequired: false });
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel({}, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      logContractEvent: async (ev) => rec.events.push(ev),
+    },
+    async () => {
+      await assert.rejects(codes.saveCodes('c8', phrases, { actor: 'user' }), (e) => e.code === 'validation_failed' && e.field === 'duressPin');
+      assert.strictEqual(rec.updates.length + rec.secretWrites.length, 0);
+      const withPins = codes.generateCodes({ purchasers: PURCHASERS, rng: seededRng(4) });
+      await assert.rejects(codes.saveCodes('c8', withPins, { actor: 'user', pinsRequired: false }), (e) => e.field === 'pins');
+      assert.deepStrictEqual(await codes.saveCodes('c8', phrases, { actor: 'user', pinsRequired: false }), { version: 1 });
+    }
+  );
+});
 t('reveal without codes → not_found; an unreadable box → invalid_state', async () => {
   await withDeps(codes, { AlarmSecret: () => ({ findOne: () => q(null) }) }, async () => {
     await assert.rejects(codes.revealCodes('c1'), (e) => e.code === 'not_found');
@@ -577,6 +761,238 @@ t('reveal without codes → not_found; an unreadable box → invalid_state', asy
     { AlarmSecret: () => ({ findOne: () => q({ box: codes.secretBox.encrypt('{}', 'another-key'), version: 1 }) }), AlarmContract: () => ({ updateOne: async () => ({}) }) },
     async () => {
       await assert.rejects(codes.revealCodes('c1', { audit: false }), (e) => e.code === 'invalid_state' && /APP_ENCRYPTION_KEY/.test(e.message));
+    }
+  );
+});
+
+// ===========================================================================
+group('monitoring setup: replaceCodes / codesFlags / exclude (S4, §4.2-§4.6)');
+
+const TYPED_CODES = () => ({
+  passcode: 'Maple Harbour',
+  duressPhrase: 'Blue Lantern',
+  duressPin: '2580',
+  pins: [
+    { name: 'Jordan Rivera', type: 'main', pin: '7391', purchaserIndex: 0 },
+    { name: 'Sam Rivera', type: 'user', pin: '4826', purchaserIndex: 1 },
+  ],
+});
+
+t('assertCodesShape pinsRequired:false accepts code words only and refuses PINs', () => {
+  const words = { passcode: 'Maple Harbour', duressPhrase: 'Blue Lantern', duressPin: '', pins: [] };
+  assert.doesNotThrow(() => codes.assertCodesShape(words, { pinsRequired: false }));
+  assert.doesNotThrow(() => codes.assertCodesShape({ passcode: 'Maple Harbour', duressPhrase: 'Blue Lantern' }, { pinsRequired: false }));
+  assert.throws(() => codes.assertCodesShape({ ...words, pins: [{ name: 'A', type: 'main', pin: '7391' }] }, { pinsRequired: false }), (e) => e.field === 'pins');
+  assert.throws(() => codes.assertCodesShape({ ...words, duressPin: '2580' }, { pinsRequired: false }), (e) => e.field === 'duressPin');
+  // The default still requires PINs.
+  assert.throws(() => codes.assertCodesShape(words), (e) => e.field === 'duressPin' || e.field === 'pins');
+});
+
+t('saveCodes records codesSource generated (and restores the previous source on failure, see above)', async () => {
+  const rec = makeRec();
+  const store = {};
+  const contract = { _id: 'c1', alarm: { codesVersion: 0 } };
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel(store, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      logContractEvent: async (ev) => rec.events.push(ev),
+    },
+    async () => {
+      await codes.saveCodes('c1', SAMPLE_CODES(), { actor: 'system' });
+      assert.strictEqual(contract.alarm.codesSource, 'generated');
+    }
+  );
+});
+
+t('replaceCodes (homeowner, first time): version 1, source, setup.codesUpdatedAt, PIN holders kept, sheet withdrawn, setup_codes_saved without values', async () => {
+  const rec = makeRec();
+  const store = {};
+  const contract = { _id: 'c1', number: 'GA-2026-00001', alarm: { codesVersion: 0, users: [], documents: {} } };
+  const typed = TYPED_CODES();
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel(store, rec),
+      ContractDocument: () => fakeDocumentModel(rec, { deletedCount: 0 }),
+      logContractEvent: async (ev) => rec.events.push(ev),
+      now: () => new Date('2026-12-14T12:00:00Z'),
+    },
+    async () => {
+      const r = await codes.replaceCodes('c1', typed, { actor: 'homeowner', actorName: 'jane@example.com', source: 'homeowner', meta: { ip: '203.0.113.7' } });
+      assert.deepStrictEqual(r, { version: 1, codeSheetWithdrawn: false });
+      assert.strictEqual(contract.alarm.codesVersion, 1);
+      assert.strictEqual(contract.alarm.codesSource, 'homeowner');
+      assert.strictEqual(contract.alarm.setup.codesUpdatedAt.toISOString(), '2026-12-14T12:00:00.000Z');
+      assert.deepStrictEqual(contract.alarm.users, [
+        { name: 'Jordan Rivera', type: 'main', purchaserIndex: 0 },
+        { name: 'Sam Rivera', type: 'user', purchaserIndex: 1 },
+      ]);
+      // The stored legacy sheet is always looked for and deleted.
+      assert.deepStrictEqual(rec.docDeletes, [{ contract: 'c1', kind: 'code_sheet' }]);
+      const box = JSON.parse(codes.secretBox.decrypt(store.doc.box));
+      assert.strictEqual(box.passcode, 'Maple Harbour');
+      assert.strictEqual(store.doc.version, 1);
+      const ev = rec.events.at(-1);
+      assert.strictEqual(ev.type, 'setup_codes_saved');
+      assert.strictEqual(ev.actor, 'homeowner');
+      assert.deepStrictEqual(ev.meta, { ip: '203.0.113.7', version: 1, source: 'homeowner', users: 2, replaced: false });
+      noSecretsIn(rec.events, typed);
+      noSecretsIn(rec.updates, typed);
+    }
+  );
+});
+
+t('replaceCodes replaces existing codes without a regenerate flag (version + 1) and withdraws a stored code sheet', async () => {
+  const rec = makeRec();
+  const store = {};
+  const contract = { _id: 'c1', alarm: { codesVersion: 2, codesSource: 'generated', users: [{ name: 'Old', type: 'main', purchaserIndex: null }], documents: { codeSheet: 'doc-cs' } } };
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel(store, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      logContractEvent: async (ev) => rec.events.push(ev),
+    },
+    async () => {
+      const r = await codes.replaceCodes('c1', TYPED_CODES(), { actor: 'user', actorName: 'Jane Example', source: 'staff' });
+      assert.deepStrictEqual(r, { version: 3, codeSheetWithdrawn: true });
+      assert.strictEqual(contract.alarm.codesSource, 'staff');
+      assert.strictEqual(contract.alarm.documents.codeSheet, null);
+      const cas = rec.updates[0].filter;
+      assert.deepStrictEqual(cas.$or, [{ 'alarm.codesVersion': 2 }]);
+      assert.ok(/changed by staff/.test(rec.events.at(-1).message));
+      assert.strictEqual(rec.events.at(-1).meta.codeSheetInvalidated, true);
+    }
+  );
+});
+
+t('replaceCodes with pinsRequired:false stores code words only and leaves alarm.users alone; bad source / PINs are refused', async () => {
+  const rec = makeRec();
+  const store = {};
+  const users = [{ name: 'Jordan Rivera', type: 'main', purchaserIndex: 0 }];
+  const contract = { _id: 'c1', alarm: { codesVersion: 0, users, documents: {} } };
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel(store, rec),
+      ContractDocument: () => fakeDocumentModel(rec, { deletedCount: 0 }),
+      logContractEvent: async (ev) => rec.events.push(ev),
+    },
+    async () => {
+      await assert.rejects(codes.replaceCodes('c1', TYPED_CODES(), { source: 'homeowner', pinsRequired: false }), (e) => e.code === 'validation_failed' && e.field === 'pins');
+      await assert.rejects(codes.replaceCodes('c1', TYPED_CODES(), { source: 'generated' }), (e) => e.code === 'validation_failed' && e.field === 'source');
+      assert.strictEqual(rec.updates.length, 0);
+      const words = { passcode: 'Maple Harbour', duressPhrase: 'Blue Lantern', duressPin: '', pins: [] };
+      const r = await codes.replaceCodes('c1', words, { actor: 'homeowner', source: 'homeowner', pinsRequired: false });
+      assert.strictEqual(r.version, 1);
+      assert.strictEqual(contract.alarm.users, users, 'PIN holders untouched');
+      const box = JSON.parse(codes.secretBox.decrypt(store.doc.box));
+      assert.deepStrictEqual(box, { passcode: 'Maple Harbour', duressPhrase: 'Blue Lantern', duressPin: '', pins: [] });
+      assert.ok(/code words only/.test(rec.events.at(-1).message));
+    }
+  );
+});
+
+t('replaceCodes: a failed box write restores every field (incl. source, setup.codesUpdatedAt, users, sheet pointer); a lost race writes nothing', async () => {
+  const rec = makeRec();
+  const updatedAt = new Date('2026-12-01T00:00:00Z');
+  const contract = {
+    _id: 'c1',
+    alarm: { codesVersion: 1, codesSource: 'homeowner', users: [{ name: 'Old', type: 'main', purchaserIndex: null }], setup: { codesUpdatedAt: updatedAt }, documents: { codeSheet: 'doc-cs' } },
+  };
+  const broken = () => ({
+    findOneAndUpdate: async () => {
+      throw new Error('mongo down');
+    },
+  });
+  await withDeps(
+    codes,
+    { AlarmContract: () => fakeContractModel(contract, rec), AlarmSecret: broken, ContractDocument: () => fakeDocumentModel(rec), logContractEvent: async (ev) => rec.events.push(ev) },
+    async () => {
+      await assert.rejects(codes.replaceCodes('c1', TYPED_CODES(), { actor: 'homeowner', source: 'homeowner' }), /mongo down/);
+      const rollback = rec.updates.at(-1);
+      assert.deepStrictEqual(rollback.filter, { _id: 'c1', 'alarm.codesVersion': 2 });
+      assert.strictEqual(rollback.update.$set['alarm.codesVersion'], 1);
+      assert.strictEqual(rollback.update.$set['alarm.codesSource'], 'homeowner');
+      assert.strictEqual(rollback.update.$set['alarm.setup.codesUpdatedAt'], updatedAt);
+      assert.strictEqual(rollback.update.$set['alarm.documents.codeSheet'], 'doc-cs');
+      assert.deepStrictEqual(rollback.update.$set['alarm.users'], [{ name: 'Old', type: 'main', purchaserIndex: null }]);
+      assert.strictEqual(rec.docDeletes.length, 0, 'the stored sheet survives a failed save');
+      assert.strictEqual(rec.events.length, 0);
+    }
+  );
+  const rec2 = makeRec();
+  const raced = {
+    findById: () => q({ _id: 'c1', alarm: { codesVersion: 1 } }),
+    updateOne: async (filter, update) => {
+      rec2.updates.push({ filter, update });
+      return { matchedCount: 0, modifiedCount: 0 };
+    },
+  };
+  await withDeps(codes, { AlarmContract: () => raced, AlarmSecret: () => fakeSecretModel({}, rec2), logContractEvent: async (ev) => rec2.events.push(ev) }, async () => {
+    await assert.rejects(codes.replaceCodes('c1', TYPED_CODES(), { source: 'staff' }), (e) => e.code === 'invalid_state');
+    assert.strictEqual(rec2.secretWrites.length, 0);
+  });
+});
+
+t('codesFlags: nothing stored / what is set (names and types only, no values) / an unreadable box', async () => {
+  await withDeps(codes, { AlarmSecret: () => ({ findOne: () => q(null) }) }, async () => {
+    const f = await codes.codesFlags('c1');
+    assert.deepStrictEqual(f, { set: false, version: 0, updatedAt: null, hasPasscode: false, hasDuressPhrase: false, hasDuressPin: false, pins: [], unreadable: false });
+  });
+  const typed = TYPED_CODES();
+  const at = new Date('2026-12-02T00:00:00Z');
+  await withDeps(codes, { AlarmSecret: () => ({ findOne: () => q({ box: codes.secretBox.encrypt(JSON.stringify(typed)), version: 4, updatedAt: at }) }) }, async () => {
+    const f = await codes.codesFlags('c1');
+    assert.deepStrictEqual(f, {
+      set: true,
+      version: 4,
+      updatedAt: at,
+      hasPasscode: true,
+      hasDuressPhrase: true,
+      hasDuressPin: true,
+      pins: [
+        { name: 'Jordan Rivera', type: 'main' },
+        { name: 'Sam Rivera', type: 'user' },
+      ],
+      unreadable: false,
+    });
+    noSecretsIn(f, typed);
+  });
+  await withDeps(codes, { AlarmSecret: () => ({ findOne: () => q({ box: codes.secretBox.encrypt('{}', 'another-key'), version: 1 }) }) }, async () => {
+    const f = await codes.codesFlags('c1');
+    assert.strictEqual(f.set, true);
+    assert.strictEqual(f.unreadable, true);
+    assert.strictEqual(f.hasPasscode, false);
+  });
+});
+
+t('generateAndSave passes the household exclusion set (phone endings, street number) to generateCodes', async () => {
+  // The first PIN this seed would draw becomes a purchaser's phone ending.
+  const plain = codes.generateCodes({ purchasers: PURCHASERS, rng: seededRng(11) });
+  const first = plain.pins[0].pin;
+  const purchasers = [{ ...PURCHASERS[0], phone: `416-555-${first}` }, PURCHASERS[1]];
+  const rec = makeRec();
+  const contract = { _id: 'c1', clientType: 'lot', lot: 'l1', purchasers, property: { address: '12 Example Street' }, alarm: { codesVersion: 0, users: [], callList: [] } };
+  await withDeps(
+    codes,
+    {
+      AlarmContract: () => fakeContractModel(contract, rec),
+      AlarmSecret: () => fakeSecretModel({}, rec),
+      ContractDocument: () => fakeDocumentModel(rec),
+      logContractEvent: async (ev) => rec.events.push(ev),
+    },
+    async () => {
+      const r = await codes.generateAndSave('c1', { actor: 'user', rng: seededRng(11) });
+      const all = [r.codes.duressPin, ...r.codes.pins.map((p) => p.pin)];
+      assert.ok(!all.includes(first), `${first} is a purchaser's phone ending and must be redrawn`);
+      assert.ok(!all.includes('0101'), 'the other purchaser phone ending is excluded too');
     }
   );
 });
@@ -627,7 +1043,7 @@ t('assigns the next number ($inc on the singleton), CAS on an empty field, logs 
       now: () => new Date('2026-12-14T12:00:00Z'),
     },
     async () => {
-      const r = await alarmAccount.assignAccountNumber('c1', { actor: 'user', actorName: 'mariyam' });
+      const r = await alarmAccount.assignAccountNumber('c1', { actor: 'user', actorName: 'Jane Example' });
       assert.deepStrictEqual(r, { accountNumber: 'AK84501', assigned: true });
       assert.deepStrictEqual(rec.settingUpdates[0].filter, { key: 'singleton' });
       assert.deepStrictEqual(rec.settingUpdates[0].update, { $inc: { 'alarm.accountSeq': 1 } });

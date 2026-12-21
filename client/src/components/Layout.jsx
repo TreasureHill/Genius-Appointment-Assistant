@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from '../auth.jsx';
 import { MODULE_HOME, MODULE_LABEL, accessSummary, initialsOf, moduleForPath } from '../access.js';
@@ -74,6 +74,8 @@ function Icon({ name }) {
     ),
     collapse: <path d="M15 6l-6 6 6 6" />,
     expand: <path d="M9 6l6 6-6 6" />,
+    menu: <path d="M4 7h16M4 12h16M4 17h16" />,
+    close: <path d="M18 6L6 18M6 6l12 12" />,
     // Module marks: a calendar with a check (Genius Appointments), a shield
     // with a check (Alarm Monitoring).
     appointments: (
@@ -182,12 +184,89 @@ function readLastModule() {
   }
 }
 
+// Under 900 px the sidebar becomes a drawer behind a top bar (styles.css
+// "Phones and tablets").
+const NARROW_QUERY = '(max-width: 900px)';
+
+function useNarrow() {
+  const get = () => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(NARROW_QUERY).matches;
+  const [narrow, setNarrow] = useState(get);
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return undefined;
+    const mq = window.matchMedia(NARROW_QUERY);
+    const on = () => setNarrow(mq.matches);
+    on();
+    if (mq.addEventListener) mq.addEventListener('change', on);
+    else mq.addListener(on);
+    return () => {
+      if (mq.removeEventListener) mq.removeEventListener('change', on);
+      else mq.removeListener(on);
+    };
+  }, []);
+  return narrow;
+}
+
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export default function Layout() {
   const { user, logout, can, isAdmin, modules } = useAuth();
   const location = useLocation();
   const { pathname } = location;
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('sidebar:collapsed') === '1');
+  const [collapsedPref, setCollapsed] = useState(() => localStorage.getItem('sidebar:collapsed') === '1');
   const [lastModule, setLastModule] = useState(readLastModule);
+  const narrow = useNarrow();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const sidebarRef = useRef(null);
+  const menuBtnRef = useRef(null);
+  const closeBtnRef = useRef(null);
+  // The drawer always shows the full menu; the collapsed rail is a desktop choice.
+  const collapsed = collapsedPref && !narrow;
+
+  // Close the drawer when the page changes or the screen gets wide again.
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [pathname]);
+  useEffect(() => {
+    if (!narrow) setDrawerOpen(false);
+  }, [narrow]);
+
+  // Open drawer: the page behind does not scroll, Tab stays inside the
+  // drawer, Esc closes it, and the focus goes back to the menu button.
+  useEffect(() => {
+    if (!drawerOpen) return undefined;
+    const body = document.body;
+    const prevOverflow = body.style.overflow;
+    body.style.overflow = 'hidden';
+    const focusTimer = setTimeout(() => closeBtnRef.current && closeBtnRef.current.focus(), 0);
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDrawerOpen(false);
+        return;
+      }
+      if (e.key !== 'Tab' || !sidebarRef.current) return;
+      const items = [...sidebarRef.current.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === document.activeElement);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !sidebarRef.current.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !sidebarRef.current.contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      clearTimeout(focusTimer);
+      document.removeEventListener('keydown', onKey);
+      body.style.overflow = prevOverflow;
+      if (menuBtnRef.current && sidebarRef.current && (sidebarRef.current.contains(document.activeElement) || document.activeElement === document.body)) {
+        menuBtnRef.current.focus();
+      }
+    };
+  }, [drawerOpen]);
 
   // The active module follows the route (/contracts* is Alarm Monitoring);
   // pages that belong to neither (Account, Users, a 404) keep the module the
@@ -225,20 +304,63 @@ export default function Layout() {
   const displayName = (user && (user.name || user.username)) || '';
   const roleText = user ? (user.admin ? 'Admin' : 'Member') : '';
 
+  const activeItem = items.find((it) => (it.end ? pathname === it.to : pathname === it.to || pathname.startsWith(`${it.to}/`)) && !(it.contracts && !onContractPage));
+  const where = activeItem ? activeItem.label : '';
+
   return (
-    <div className={`app${collapsed ? ' collapsed' : ''}`}>
-      <aside className={`sidebar${collapsed ? ' collapsed' : ''}`}>
+    <div className={`app${collapsed ? ' collapsed' : ''}${drawerOpen ? ' drawer-open' : ''}`}>
+      {/* Phones and tablets: a top bar with the menu button (CSS shows it under 900 px). */}
+      <header className="topbar">
+        <button
+          ref={menuBtnRef}
+          type="button"
+          className="topbar-menu"
+          onClick={() => setDrawerOpen(true)}
+          aria-label="Open menu"
+          aria-expanded={drawerOpen}
+          aria-controls="app-sidebar"
+        >
+          <Icon name="menu" />
+        </button>
+        <span className="brand-mark" aria-hidden="true">
+          G
+        </span>
+        <span className="topbar-title">
+          <span className="topbar-app">Genius</span>
+          {active && <span className="topbar-module">{MODULE_SHORT[active]}</span>}
+          {where && <span className="topbar-page">{where}</span>}
+        </span>
+        <span className="avatar topbar-avatar" title={`Signed in as ${user?.username || ''}`} aria-hidden="true">
+          {initialsOf(user)}
+        </span>
+      </header>
+      {narrow && drawerOpen && <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} aria-hidden="true" />}
+      <aside
+        id="app-sidebar"
+        ref={sidebarRef}
+        className={`sidebar${collapsed ? ' collapsed' : ''}${drawerOpen ? ' open' : ''}`}
+        role={narrow ? 'dialog' : undefined}
+        aria-modal={narrow && drawerOpen ? 'true' : undefined}
+        aria-label={narrow ? 'Menu' : undefined}
+        aria-hidden={narrow && !drawerOpen ? 'true' : undefined}
+      >
         <div className="brand">
           <span className="brand-mark">G</span>
           {!collapsed && <span className="brand-name">Genius</span>}
-          <button
-            className="sidebar-toggle"
-            onClick={toggle}
-            title={collapsed ? 'Expand menu' : 'Collapse menu'}
-            aria-label={collapsed ? 'Expand menu' : 'Collapse menu'}
-          >
-            <Icon name={collapsed ? 'expand' : 'collapse'} />
-          </button>
+          {narrow ? (
+            <button ref={closeBtnRef} type="button" className="sidebar-toggle drawer-close" onClick={() => setDrawerOpen(false)} aria-label="Close menu" title="Close menu">
+              <Icon name="close" />
+            </button>
+          ) : (
+            <button
+              className="sidebar-toggle"
+              onClick={toggle}
+              title={collapsed ? 'Expand menu' : 'Collapse menu'}
+              aria-label={collapsed ? 'Expand menu' : 'Collapse menu'}
+            >
+              <Icon name={collapsed ? 'expand' : 'collapse'} />
+            </button>
+          )}
         </div>
 
         {/* Module switcher: only with access to both modules. */}

@@ -4,9 +4,11 @@ const ContractPayment = require('../../models/ContractPayment');
 const WebhookEvent = require('../../models/WebhookEvent');
 const Project = require('../../models/Project');
 const env = require('../../config/env');
-const { CONTRACT_STATUSES, ACTION_GUARDS } = require('./status');
+const { CONTRACT_STATUSES, ACTION_GUARDS, TERMINAL_ENVELOPE_STATUSES } = require('./status');
 const { monthsBetween, cardExpiresBefore } = require('./schedule');
-const { labelsFor } = require('./pricing');
+const { getPackages } = require('./pricing');
+const { labelsFor } = require('./offer');
+const clientLabel = require('./clientLabel');
 
 // Contracts dashboard numbers (GET /api/contracts/summary, the paged table,
 // the CSV export and the Dashboard "Monitoring" tiles).
@@ -29,6 +31,11 @@ const { labelsFor } = require('./pricing');
 // The heavy lifting is split into pure helpers (computeSummary, buildChart,
 // toRow, rowsToCsv, buildListFilter …) so the numbers can be tested without a
 // database; the async functions only fetch.
+//
+// Custom clients (no builder lot, docs/clients-portal-design.md §1) have
+// project and lot null: every helper reads them defensively, and the project
+// filters / per-project numbers gain a "Custom clients" bucket whose id is
+// CUSTOM_PROJECT ('custom').
 
 const MS_DAY = 24 * 60 * 60 * 1000;
 // Statuses that bill every month (MRR, package mix of paying customers).
@@ -40,13 +47,22 @@ const COMPLETION_STUCK_MS = 60 * 60 * 1000;
 const CARD_EXPIRY_WINDOW_DAYS = 30;
 const MAX_LIMIT = 200;
 const ALERT_LIMIT = 50;
+// DocuSign allows one status check per envelope every 15 minutes (§9); the
+// poller asks about an envelope only once this has passed since its last check.
+const ENVELOPE_CHECK_MS = 15 * 60 * 1000;
+// The project-filter bucket for custom clients (they have no project).
+const CUSTOM_PROJECT = 'custom';
+const CUSTOM_PROJECT_NAME = 'Custom clients';
 
 // The lean projection every pure helper below needs (no PDFs, no events).
+// clientType/project/lot/property: propertyLabel + the custom bucket;
+// priceTable/offer: plan labels of custom plans (offer.labelsFor);
+// envelope.lastSyncedAt/lastConnectAt: the DocuSign check times (§9).
 const ROW_FIELDS =
   'number status needsAttention signingMode purchasers.name purchasers.email purchasers.role purchasers.signs ' +
-  'purchasers.signStatus project lot property package pricing signedAt envelope.status envelope.sentAt ' +
-  'envelope.completedAt envelope.completionDoneAt envelope.completionClaimedAt billing reminders.enabled ' +
-  'invoiceEmails.enabled isCurrent createdAt updatedAt';
+  'purchasers.signStatus clientType project lot property package pricing priceTable offer signedAt envelope.status ' +
+  'envelope.sentAt envelope.completedAt envelope.completionDoneAt envelope.completionClaimedAt envelope.lastSyncedAt ' +
+  'envelope.lastConnectAt alarm.setup.status billing reminders.enabled invoiceEmails.enabled isCurrent createdAt updatedAt';
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -150,6 +166,40 @@ function primaryPurchaser(c) {
 }
 
 /**
+ * When DocuSign was last asked about this envelope and when the next check
+ * may happen (pure, §9). The last check is the later of our last status sync
+ * and the last Connect push. A final envelope (completed / declined / voided)
+ * is never checked again, and an envelope never sent has nothing to check:
+ * both have nextCheckAt null. A sent envelope never checked yet is due now.
+ * @param {object} c contract (envelope.*)
+ * @param {Date} [now]
+ * @returns {{lastCheckedAt: Date|null, nextCheckAt: Date|null}}
+ */
+function envelopeCheckTimes(c, now = new Date()) {
+  const e = (c && c.envelope) || {};
+  const times = [toDate(e.lastSyncedAt), toDate(e.lastConnectAt)].filter(Boolean);
+  const last = times.length ? new Date(Math.max(...times.map((d) => d.getTime()))) : null;
+  if (!e.status || e.status === 'created' || TERMINAL_ENVELOPE_STATUSES.includes(e.status)) {
+    return { lastCheckedAt: last, nextCheckAt: null };
+  }
+  if (!last) return { lastCheckedAt: null, nextCheckAt: new Date(now.getTime()) };
+  return { lastCheckedAt: last, nextCheckAt: new Date(last.getTime() + ENVELOPE_CHECK_MS) };
+}
+
+/**
+ * Signers who have signed / signers in total (pure): purchasers who sign.
+ * A purchaser counts as signed once DocuSign (or the app) reports signed or
+ * completed for them, or the whole envelope completed.
+ * @returns {{signersSigned: number, signersTotal: number}}
+ */
+function signerCounts(c) {
+  const signers = ((c && c.purchasers) || []).filter((p) => p && p.signs !== false && (p.name || p.email));
+  const done = (c && c.envelope && c.envelope.status) === 'completed';
+  const signed = signers.filter((p) => done || p.signStatus === 'signed' || p.signStatus === 'completed').length;
+  return { signersSigned: signed, signersTotal: signers.length };
+}
+
+/**
  * One table row (pure). `c` is a lean contract with `project` / `lot`
  * optionally populated ({_id, name} / {_id, lotNumber}).
  */
@@ -168,9 +218,14 @@ function toRow(c, now = new Date()) {
     purchasers: (c.purchasers || []).filter((p) => p && (p.name || p.email)).map((p) => ({ name: p.name || '', email: p.email || '' })),
     project: { _id: project._id, name: project.name || (c.property && c.property.projectName) || '' },
     lot: { _id: lot._id, lotNumber: lot.lotNumber || (c.property && c.property.lotNumber) || '' },
+    // 'lot' | 'custom' and the short "where" ("Lot 12, Maple Grove" /
+    // "14 King St W, Toronto"), §1.3.
+    clientType: clientLabel.clientTypeOf(c),
+    propertyLabel: clientLabel.propertyLabel(c),
     package: c.package || null,
     // Words from the pricing snapshot (what the homeowner signed), so a renamed
     // package or tax keeps its old name on old rows; blank package → ''.
+    // Custom plans also carry isCustom / groupKey 'custom' / groupLabel.
     ...labelsFor(c),
     unitCents: pricing.unitCents == null ? null : pricing.unitCents,
     totalCents: pricing.totalCents == null ? null : pricing.totalCents,
@@ -186,14 +241,63 @@ function toRow(c, now = new Date()) {
     cancelAtPeriodEnd: Boolean(b.cancelAtPeriodEnd),
     remindersEnabled: !(c.reminders && c.reminders.enabled === false),
     invoiceEmailsEnabled: !(c.invoiceEmails && c.invoiceEmails.enabled === false),
+    // Signing progress and DocuSign check times (§9) and the monitoring
+    // setup state (§4; '' = unknown, e.g. not signed yet).
+    envelopeStatus: (c.envelope && c.envelope.status) || null,
+    sentAt: (c.envelope && c.envelope.sentAt) || null,
+    ...envelopeCheckTimes(c, now),
+    ...signerCounts(c),
+    setupStatus: (c.alarm && c.alarm.setup && c.alarm.setup.status) || '',
     createdAt: c.createdAt || null,
   };
 }
 
 /**
+ * Project filter values (pure): project ids plus CUSTOM_PROJECT for the
+ * "Custom clients" bucket; anything else is dropped.
+ * @param {string|string[]} v "a,b" | ['a','b']
+ * @returns {string[]}
+ */
+function projectFilterValues(v) {
+  return toList(v).filter((p) => p === CUSTOM_PROJECT || mongoose.isValidObjectId(p));
+}
+
+/**
+ * Mongo clause for project filter values (pure); null = no scoping. Project
+ * ids as given (strings) unless `cast` (aggregations need ObjectIds); one id
+ * matches directly. The custom bucket is {clientType: 'custom'}; both kinds
+ * together are an $or (callers put it in $and so it never clashes with the
+ * search $or).
+ * @param {string|string[]} values
+ * @param {{cast?: boolean}} [o]
+ * @returns {object|null}
+ */
+function projectClause(values, { cast = false } = {}) {
+  const list = projectFilterValues(values);
+  const custom = list.includes(CUSTOM_PROJECT);
+  const ids = list.filter((p) => p !== CUSTOM_PROJECT).map((p) => (cast ? new mongoose.Types.ObjectId(p) : p));
+  let byProject = null;
+  if (ids.length === 1 && !cast) byProject = { project: ids[0] };
+  else if (ids.length) byProject = { project: { $in: ids } };
+  const customClause = clientLabel.clientTypeFilter('custom');
+  if (byProject && custom) return { $or: [byProject, customClause] };
+  return byProject || (custom ? customClause : null);
+}
+
+// Merge `clause` into a Mongo filter without overwriting: a key already
+// present (or an $or) goes into $and instead.
+function addClause(filter, clause) {
+  if (!clause) return filter;
+  if (clause.$or || Object.keys(clause).some((k) => k in filter)) filter.$and = [...(filter.$and || []), clause];
+  else Object.assign(filter, clause);
+  return filter;
+}
+
+/**
  * Mongo filter for the table / CSV (pure).
- * @param {{status?, project?, q?, due?: '7d', reminders?: 'on'|'off', needsAttention?: '1',
- *   missed?: '1', current?: '0'|'1'}} f
+ * @param {{status?, project?, clientType?: 'lot'|'custom', q?, due?: '7d', reminders?: 'on'|'off',
+ *   needsAttention?: '1', missed?: '1', current?: '0'|'1'}} f
+ *   project: ids and/or 'custom' (the Custom clients bucket)
  */
 function buildListFilter(f = {}, now = new Date()) {
   const filter = {};
@@ -204,9 +308,9 @@ function buildListFilter(f = {}, now = new Date()) {
   if (f.due === '7d') statuses = statuses.length ? statuses.filter((s) => CHARGING.includes(s)) : CHARGING;
   if (statuses.length === 1) filter.status = statuses[0];
   else if (statuses.length > 1 || f.due === '7d') filter.status = { $in: statuses };
-  const projects = toList(f.project || f.projects).filter((p) => mongoose.isValidObjectId(p));
-  if (projects.length === 1) filter.project = projects[0];
-  else if (projects.length > 1) filter.project = { $in: projects };
+  addClause(filter, projectClause(f.project || f.projects));
+  const type = String(f.clientType || '');
+  if (clientLabel.CLIENT_TYPES.includes(type)) addClause(filter, clientLabel.clientTypeFilter(type));
   if (f.due === '7d') {
     filter['billing.cancelAtPeriodEnd'] = { $ne: true };
     filter['billing.currentPeriodEnd'] = { $gte: now, $lte: new Date(now.getTime() + 7 * MS_DAY) };
@@ -225,6 +329,8 @@ function buildListFilter(f = {}, now = new Date()) {
       { 'purchasers.phone': r },
       { 'property.lotNumber': r },
       { 'property.address': r },
+      { 'property.city': r },
+      { 'property.postalCode': r },
       { 'property.projectName': r },
     ];
   }
@@ -298,6 +404,10 @@ const CSV_COLUMNS = [
   ['Reminders', (r) => (r.remindersEnabled ? 'on' : 'off')],
   ['Invoice emails', (r) => (r.invoiceEmailsEnabled ? 'on' : 'off')],
   ['Created', (r) => r.createdAt],
+  // Appended (existing spreadsheets keep their column positions).
+  ['Client type', (r) => r.clientType || 'lot'],
+  ['Property', (r) => r.propertyLabel || ''],
+  ['Plan', (r) => r.packageLabel || ''],
 ];
 
 /** Rows → CSV text with a header row (pure). CRLF line ends for Excel. */
@@ -323,7 +433,9 @@ function computeSummary(contracts = [], { now = new Date(), projectNames = new M
   let oldestSentAt = null;
   const awaitingPayment = { count: 0, staleCount: 0 };
   const upcoming7d = { count: 0, cents: 0 };
-  const packageMix = { basic: 0, smart: 0 };
+  // Every catalog plan starts at 0 (a plan nobody pays for still shows);
+  // custom plans (c_ keys) count together under 'custom'.
+  const packageMix = Object.fromEntries(getPackages({ includeDisabled: false }).map((p) => [p.key, 0]));
   const byProject = new Map();
   const in7d = now.getTime() + 7 * MS_DAY;
   const staleBefore = now.getTime() - STALE_AWAITING_PAYMENT_DAYS * MS_DAY;
@@ -338,7 +450,10 @@ function computeSummary(contracts = [], { now = new Date(), projectNames = new M
     if (live) {
       mrrCents += p.unitCents || 0;
       mrrInclTaxCents += p.totalCents || 0;
-      if (c.package && packageMix[c.package] != null) packageMix[c.package] += 1;
+      if (c.package) {
+        const group = labelsFor(c).groupKey || c.package;
+        packageMix[group] = (packageMix[group] || 0) + 1;
+      }
     }
     if (c.billing && c.billing.startedAt) {
       monthsSum += monthsActiveFor(c, now);
@@ -358,11 +473,15 @@ function computeSummary(contracts = [], { now = new Date(), projectNames = new M
       upcoming7d.count += 1;
       upcoming7d.cents += p.totalCents || 0;
     }
-    const pid = idStr(c.project);
+    // Custom clients have no project: one "Custom clients" bucket.
+    const custom = clientLabel.isCustomClient(c);
+    const pid = custom ? CUSTOM_PROJECT : idStr(c.project);
     if (pid) {
       const row = byProject.get(pid) || {
         projectId: pid,
-        name: projectNames.get(pid) || (c.project && c.project.name) || (c.property && c.property.projectName) || '',
+        name: custom
+          ? CUSTOM_PROJECT_NAME
+          : projectNames.get(pid) || (c.project && c.project.name) || (c.property && c.property.projectName) || '',
         active: 0,
         total: 0,
         mrrCents: 0,
@@ -466,10 +585,15 @@ function contractSummary(c, { documents = [], events = [], openPayment = null, n
       recipientId: p.recipientId || '',
       signStatus: p.signStatus || '',
       signedAt: p.signedAt || null,
-      inPerson: Boolean(p.clientUserId),
+      // In person = the agreement's signing mode. Never clientUserId: app
+      // delivery embeds remote signers too (§7.2).
+      inPerson: c.signingMode === 'in_person',
     })),
     envelope: {
       status: (c.envelope && c.envelope.status) || null,
+      // Who emails the signing links (§7.1): 'app', or '' = DocuSign. The lot
+      // card words the signers and Resend from it, like the contract page.
+      delivery: (c.envelope && c.envelope.delivery) || '',
       sentAt: (c.envelope && c.envelope.sentAt) || null,
       completedAt: (c.envelope && c.envelope.completedAt) || null,
       declinedReason: (c.envelope && c.envelope.declinedReason) || '',
@@ -517,17 +641,17 @@ function contractSummary(c, { documents = [], events = [], openPayment = null, n
 // Fetching
 // ---------------------------------------------------------------------------
 
+// Mongo match for the summary's project scope ({} = everything), incl. the
+// Custom clients bucket.
 function projectMatch(projectIds) {
-  const ids = toList(projectIds).filter((p) => mongoose.isValidObjectId(p));
-  if (!ids.length) return {};
-  return { project: { $in: ids.map((p) => new mongoose.Types.ObjectId(p)) } };
+  return projectClause(projectIds, { cast: true }) || {};
 }
 
 // Contract ids for payment queries scoped to projects (payments carry no
 // project of their own). null = no scoping.
 async function contractIdsFor(projectIds) {
   const m = projectMatch(projectIds);
-  if (!m.project) return null;
+  if (!Object.keys(m).length) return null;
   const rows = await AlarmContract.find(m).select('_id').lean();
   return rows.map((r) => r._id);
 }
@@ -543,8 +667,8 @@ async function contractIdsFor(projectIds) {
  *   awaitingSignature: {count: number, oldestDays: number},
  *   awaitingPayment: {count: number, staleCount: number},   // stale = signed > 7 days ago
  *   upcoming7d: {count: number, cents: number},
- *   packageMix: {basic: number, smart: number},
- *   byProject: Array<{projectId, name, active: number, total: number, mrrCents: number}>,
+ *   packageMix: {[planKey: string]: number},   // enabled catalog plans (0 when unused) + 'custom' for custom plans
+ *   byProject: Array<{projectId, name, active: number, total: number, mrrCents: number}>,  // projectId 'custom' = Custom clients
  *   chart: Array<{month: 'YYYY-MM', paidCents: number, paidCount: number, failedCents: number, failedCount: number}>, // 12 months
  *   alerts: Array<{kind: 'package_missing'|'amount_mismatch'|'card_expiring'|'completion_stuck'|'webhook_failed', contractId?, number?, message: string}>,
  *   testMode: boolean
@@ -647,6 +771,8 @@ async function summary(f = {}) {
         number: c.number || '',
         lotNumber: (c.property && c.property.lotNumber) || '',
         projectName: projectNames.get(idStr(c.project)) || (c.property && c.property.projectName) || '',
+        clientType: clientLabel.clientTypeOf(c),
+        propertyLabel: clientLabel.propertyLabel(c),
         missedCount: r.count,
         consecutiveMissed: b.consecutiveMissed || 0,
         missedOpenCents: r.cents || 0,
@@ -703,9 +829,13 @@ async function summary(f = {}) {
  *
  * ContractRow = { _id, number, status, needsAttention, signingMode,
  *   purchasers: [{name, email}], project: {_id, name}, lot: {_id, lotNumber},
- *   package, unitCents, totalCents, signedAt, startedAt, monthsActive,
+ *   clientType: 'lot'|'custom', propertyLabel,
+ *   package, packageLabel, taxLabel, isCustom, groupKey, groupLabel,
+ *   unitCents, totalCents, signedAt, startedAt, monthsActive,
  *   paidCount, totalPaidCents, missedCount, missedOpenCents, consecutiveMissed,
- *   nextChargeAt, remindersEnabled, invoiceEmailsEnabled, createdAt }
+ *   nextChargeAt, remindersEnabled, invoiceEmailsEnabled,
+ *   envelopeStatus, sentAt, lastCheckedAt, nextCheckAt, signersSigned, signersTotal,
+ *   setupStatus, createdAt }
  *   (+ isCurrent, cancelAtPeriodEnd)
  */
 async function listRows(f = {}) {
@@ -778,7 +908,11 @@ module.exports = {
   monthsActiveFor,
   nextChargeFor,
   primaryPurchaser,
+  envelopeCheckTimes,
+  signerCounts,
   toRow,
+  projectFilterValues,
+  projectClause,
   buildListFilter,
   sortSpec,
   pageParams,
@@ -788,4 +922,7 @@ module.exports = {
   contractAlerts,
   contractSummary,
   ROW_FIELDS,
+  ENVELOPE_CHECK_MS,
+  CUSTOM_PROJECT,
+  CUSTOM_PROJECT_NAME,
 };

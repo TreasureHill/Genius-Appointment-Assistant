@@ -12,6 +12,11 @@ const paymentReminders = require('./paymentReminderWorker');
 const stripeReconciler = require('./stripeReconciler');
 // Needs neither integration: retries welcome emails and paper completion tails.
 const contractTail = require('./contractTailWorker');
+// Signing reminders for app-delivered agreements, and the daily deletion of
+// codes and contacts once an agreement has ended
+// (docs/clients-portal-design.md §7.2, §4.7).
+const signReminders = require('./signReminderWorker');
+const retention = require('./retentionWorker');
 
 function startWorkers() {
   sender.start();
@@ -25,6 +30,8 @@ function startWorkers() {
   paymentReminders.start();
   stripeReconciler.start();
   contractTail.start();
+  signReminders.start();
+  retention.start();
 }
 
 module.exports = { startWorkers };

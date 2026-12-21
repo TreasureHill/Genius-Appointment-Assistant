@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const env = require('../config/env');
 
@@ -7,8 +8,9 @@ const env = require('../config/env');
 //     session can authenticate
 //   - its own secret (env.portal.jwtSecret, never equal to JWT_SECRET)
 //   - aud 'portal' + role 'homeowner', which requireAuth refuses outright
-//   - `pv` = PortalUser.tokenVersion, bumped on every password set/reset so
-//     old sessions die with the old password
+//   - `pv` = PortalUser.tokenVersion, bumped on every password set/reset/
+//     change and by "sign out of all devices", so old sessions die with the
+//     old password (a password change re-issues the caller's own cookie)
 //   - `scope`: 'full' (password login, set-password, reset) or 'pay' — a
 //     session started from the emailed "set up your payment" link
 //     (routes/portal POST /auth/paylink). A pay-scoped session is exactly
@@ -36,7 +38,13 @@ function normalizeScope(scope) {
 function signPortalToken(user, { scope = 'full' } = {}) {
   const payload = { sub: String(user._id), pv: Number(user.tokenVersion) || 0, role: 'homeowner' };
   if (normalizeScope(scope) === 'pay') payload.scope = 'pay';
-  return jwt.sign(payload, env.portal.jwtSecret, { algorithm: 'HS256', audience: 'portal', issuer: 'genius', expiresIn: SESSION_TTL_SEC });
+  return jwt.sign(payload, env.portal.jwtSecret, {
+    algorithm: 'HS256',
+    audience: 'portal',
+    issuer: 'genius',
+    expiresIn: SESSION_TTL_SEC,
+    jwtid: crypto.randomBytes(16).toString('hex'),
+  });
 }
 
 // Throws (jsonwebtoken errors) when the token is bad, expired, or not a
@@ -52,11 +60,27 @@ function verifyPortalToken(token) {
   return claims;
 }
 
+/**
+ * Should the portal cookie be Secure? (pure given the environment) An
+ * explicit COOKIE_SECURE decides (env.cookieSecure); without one, an https
+ * APP_URL means yes.
+ * @param {{cookieSecureSet?: boolean, cookieSecure?: boolean, appUrl?: string}} [o] test seam
+ * @returns {boolean}
+ */
+function portalCookieSecure({
+  cookieSecureSet = String(process.env.COOKIE_SECURE == null ? '' : process.env.COOKIE_SECURE).trim() !== '',
+  cookieSecure = env.cookieSecure,
+  appUrl = env.appUrl,
+} = {}) {
+  if (cookieSecureSet) return Boolean(cookieSecure);
+  return /^https:\/\//i.test(String(appUrl || ''));
+}
+
 function cookieOptions() {
   return {
     httpOnly: true,
     sameSite: 'lax',
-    secure: env.cookieSecure,
+    secure: portalCookieSecure(),
     path: PORTAL_COOKIE_PATH,
   };
 }
@@ -97,9 +121,47 @@ function readPortalToken(req) {
   return (req.cookies && req.cookies[PORTAL_COOKIE]) || null;
 }
 
+// The revocation list (models/PortalRevokedToken), swappable through _deps
+// for tests. Without a live database connection the check is skipped: the
+// user lookup that follows fails then anyway (no session gets through), and
+// a test process without MongoDB is not held up by mongoose's buffering.
+const dbReady = () => require('mongoose').connection.readyState === 1;
+const deps = {
+  isRevoked: async (jti) => {
+    if (!jti || !dbReady()) return false;
+    return Boolean(await require('../models/PortalRevokedToken').exists({ jti: String(jti) }));
+  },
+  revoke: async (jti, expiresAt) => {
+    // No database, nothing to store (the cookie is still cleared).
+    if (!dbReady()) return false;
+    // Upsert: logging out twice with the same cookie is not an error.
+    await require('../models/PortalRevokedToken').updateOne(
+      { jti: String(jti) },
+      { $setOnInsert: { jti: String(jti), expiresAt } },
+      { upsert: true }
+    );
+    return true;
+  },
+};
+
+/**
+ * Revoke one session token until it would have expired (logout). Tokens
+ * without a jti (issued before the claim existed) cannot be listed; their
+ * cookie is still cleared by the caller.
+ * @param {{jti?: string, exp?: number}} claims verified portal claims
+ * @returns {Promise<boolean>} true when a revocation was stored
+ */
+async function revokePortalToken(claims) {
+  const jti = claims && claims.jti;
+  if (!jti) return false;
+  const exp = Number(claims.exp) > 0 ? new Date(Number(claims.exp) * 1000) : new Date(Date.now() + SESSION_TTL_SEC * 1000);
+  return Boolean(await deps.revoke(jti, exp));
+}
+
 // Builds the middleware around a user loader so tests can run it without a
-// database. loadUser(id) → PortalUser doc (or null).
-function createRequirePortalAuth(loadUser) {
+// database. loadUser(id) → PortalUser doc (or null). isRevoked(jti) →
+// boolean (default: the PortalRevokedToken list, see deps).
+function createRequirePortalAuth(loadUser, { isRevoked = (jti) => deps.isRevoked(jti) } = {}) {
   return async function requirePortalAuth(req, res, next) {
     const token = readPortalToken(req);
     if (!token) return res.status(401).json({ error: 'unauthenticated' });
@@ -107,6 +169,18 @@ function createRequirePortalAuth(loadUser) {
     try {
       claims = verifyPortalToken(token);
     } catch {
+      clearPortalCookie(res);
+      return res.status(401).json({ error: 'invalid_token' });
+    }
+    // A logged-out token. A lookup failure is not a pass: the request is
+    // refused like any other session problem.
+    let revoked;
+    try {
+      revoked = await isRevoked(claims.jti);
+    } catch {
+      revoked = true;
+    }
+    if (revoked) {
       clearPortalCookie(res);
       return res.status(401).json({ error: 'invalid_token' });
     }
@@ -138,17 +212,21 @@ const requirePortalAuth = createRequirePortalAuth((id) => require('../models/Por
 module.exports = {
   PORTAL_COOKIE,
   PORTAL_COOKIE_PATH,
+  SESSION_TTL_SEC,
   SCOPES,
   PASSWORD_REQUIRED,
   normalizeScope,
   signPortalToken,
   verifyPortalToken,
+  portalCookieSecure,
   setPortalCookie,
   clearPortalCookie,
   startPortalSession,
   readPortalToken,
+  revokePortalToken,
   createRequirePortalAuth,
   requirePortalAuth,
   hasFullScope,
   requireFullPortalScope,
+  _deps: deps,
 };

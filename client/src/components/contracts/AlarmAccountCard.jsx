@@ -1,12 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../../api';
 import { useAuth } from '../../auth.jsx';
-import { fmtDateTime } from '../../time';
-import { CONTRACT_STATUS_META } from './bits.jsx';
-import { copyText, errText, fmtBytes, fmtDay, openAfter, plural, toDateInput, todayInput } from './fmt.js';
+import { emailProblemText } from './emailProblem.js';
+import { LIMITS as SETUP_LIMITS, MAX_CONTACTS, validateContacts } from '../../lib/setupRules.js';
+import { CONTRACT_STATUS_META, StatusChip } from './bits.jsx';
+import { copyText, fmtBytes, fmtDay, openAfter, plural, sentence, sentences, toDateInput, todayInput, whenText } from './fmt.js';
+import { staffErr } from './detail/errors.js';
 import './ct-admin.css';
 import './ct-account.css';
+import './detail/cd.css';
 
 // "Alarm account" card on the contract page (design §5 Contract detail, API
 // §4.7): the monitoring account number, installation, the installed system,
@@ -20,6 +23,21 @@ import './ct-account.css';
 //   tz          — schedule timezone for timestamps
 //   onUpdated(detail) — every mutating endpoint answers with a fresh detail
 //                 payload; the page replaces its state with it
+//   sections    — which parts to show (default: all): 'account' (header,
+//                 account number), 'install', 'system', 'users' (PIN
+//                 holders), 'callList', 'codes', 'docs', 'paylink'. The
+//                 contract page shows the account, installation and system
+//                 under Monitoring setup (plus the call list before signing,
+//                 when the setup screens cannot be used yet), the documents
+//                 under Documents and the pay link under Billing.
+//
+// The call list follows the setup rules (lib/setupRules.js: a phone with 10
+// to 15 digits, relationship up to 40 characters, an optional email, "has a
+// key"); the server's field errors (callList.<i>.<field>) land on the field.
+// The code sheet is made on demand (GET /:id/setup/code-sheet.pdf) and never
+// stored; an older stored copy can still be downloaded while it matches the
+// current codes. The pay link is only offered while the first payment is
+// outstanding (awaiting payment).
 //
 // The four editable sections (installation, system, PIN holders, call list)
 // each keep their own draft and save on their own (PATCH /:id/alarm with only
@@ -45,7 +63,10 @@ import './ct-account.css';
 // "Send & show magic links" action, which the server records in the history.
 
 const MAX_USERS = 6;
-const MAX_CALL_LIST = 8;
+const MAX_CALL_LIST = MAX_CONTACTS;
+const ALL_SECTIONS = ['account', 'install', 'system', 'users', 'callList', 'codes', 'docs', 'paylink'];
+const SIGNED_LIVE = ['awaiting_payment', 'active', 'past_due', 'unpaid'];
+const EMPTY_CALL = { name: '', relationship: '', phone: '', email: '', hasKeys: false };
 const REVEAL_SECONDS = 60;
 const SYSTEM_FIELDS = [
   ['panelModel', 'Panel model', 'e.g. Qolsys IQ Panel 4'],
@@ -62,14 +83,22 @@ const SECTION_KEYS = {
 };
 
 export const INSTALL_META = {
-  pending: { label: 'Not installed', badge: 'pending' },
-  scheduled: { label: 'Install scheduled', badge: 'contacted' },
-  installed: { label: 'Installed', badge: 'ok' },
+  pending: { label: 'Not installed', badge: 'pending', tone: 'neutral' },
+  scheduled: { label: 'Install scheduled', badge: 'contacted', tone: 'info' },
+  installed: { label: 'Installed', badge: 'ok', tone: 'ok' },
+};
+// A custom client keeps its own system: we connect it to the monitoring
+// centre and test it (R4-09). Same stored statuses, other words.
+export const CONNECT_META = {
+  pending: { label: 'Not connected', badge: 'pending', tone: 'neutral' },
+  scheduled: { label: 'Test scheduled', badge: 'contacted', tone: 'info' },
+  installed: { label: 'Connected', badge: 'ok', tone: 'ok' },
 };
 
-export function InstallBadge({ status }) {
-  const m = INSTALL_META[status] || INSTALL_META.pending;
-  return <span className={`badge ${m.badge}`}>{m.label}</span>;
+export function InstallBadge({ status, custom = false }) {
+  const meta = custom ? CONNECT_META : INSTALL_META;
+  const m = meta[status] || meta.pending;
+  return <StatusChip tone={m.tone}>{m.label}</StatusChip>;
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +294,7 @@ function formFrom(alarm = {}) {
       type: u.type === 'main' ? 'main' : 'user',
       purchaserIndex: Number.isInteger(u.purchaserIndex) ? u.purchaserIndex : null,
     })),
-    callList: (alarm.callList || []).map((e) => ({ name: e.name || '', relationship: e.relationship || '', phone: e.phone || '' })),
+    callList: (alarm.callList || []).map((e) => ({ name: e.name || '', relationship: e.relationship || '', phone: e.phone || '', email: e.email || '', hasKeys: e.hasKeys === true })),
   };
 }
 
@@ -283,7 +312,15 @@ function bodyFor(section, form, base) {
   }
   if (section === 'system') return { system: Object.fromEntries(Object.entries(form.system).map(([k, v]) => [k, String(v).trim()])) };
   if (section === 'users') return { users: form.users.map((u) => ({ name: u.name.trim(), type: u.type, purchaserIndex: u.purchaserIndex })) };
-  return { callList: form.callList.map((e) => ({ name: e.name.trim(), relationship: e.relationship.trim(), phone: e.phone.trim() })) };
+  return {
+    callList: form.callList.map((e) => ({
+      name: e.name.trim(),
+      relationship: e.relationship.trim(),
+      phone: e.phone.trim(),
+      email: e.email.trim().toLowerCase(),
+      hasKeys: Boolean(e.hasKeys),
+    })),
+  };
 }
 
 // Client-side version of the server's rules, so the message is instant.
@@ -293,18 +330,25 @@ function problemFor(section, form) {
     if (form.users.some((u) => !u.name.trim())) return 'Every PIN holder needs a name.';
     if (form.users.length && form.users.filter((u) => u.type === 'main').length !== 1) return 'Choose exactly one main user.';
   }
-  if (section === 'callList') {
-    if (form.callList.length > MAX_CALL_LIST) return `At most ${MAX_CALL_LIST} people on the call list.`;
-    const i = form.callList.findIndex((e) => !e.name.trim() || !e.phone.trim());
-    if (i >= 0) return `Call list entry ${i + 1} needs a name and a phone number.`;
-  }
   return '';
+}
+
+// The call list checked with the setup rules: {'<i>.<field>' | 'list': message}.
+function callListErrors(rows) {
+  const r = validateContacts(rows, { min: 0 });
+  const out = {};
+  for (const [key, message] of Object.entries(r.errors)) {
+    const m = /^contacts\.(\d+)\.(\w+)$/.exec(key);
+    out[m ? `${m[1]}.${m[2]}` : 'list'] = message;
+  }
+  if (rows.length > MAX_CALL_LIST) out.list = `At most ${MAX_CALL_LIST} people on the call list.`;
+  return out;
 }
 
 // A clearer sentence when the server is an older build without the v2 routes
 // (plain 404 with no JSON body, 501, 503 not_available).
 function hint(e) {
-  const base = errText(e);
+  const base = staffErr(e);
   const status = Number(e && e.status);
   const code = String((e && e.data && e.data.error) || (e && e.message) || '');
   const missing = status === 501 || status === 503 || (status === 404 && !(e && e.data)) || ['not_available', 'not_implemented'].includes(code);
@@ -347,8 +391,14 @@ export async function downloadDocument(url, fallbackName) {
 // Codes modal (generate shows the values once; reveal is audited each time)
 // ---------------------------------------------------------------------------
 
-function CodesModal({ title, intro, codes, holders, version, account, number, homeowner, error, onClose, onHidden, onShowAgain, showAgainBusy, onOpenSheet, sheetBusy }) {
+// The names the client sees in the portal setup (R4-09): the disarm phrase
+// (the passcode) and the duress word. pinsRequired false (a monitoring-only
+// custom client whose panel we do not program): no keypad PIN rows, unless
+// PINs were stored anyway.
+export function CodesModal({ title, intro, codes, holders, version, account, number, homeowner, error, onClose, onHidden, onShowAgain, showAgainBusy, onOpenSheet, sheetBusy, pinsRequired = true }) {
   const [left, setLeft] = useState(REVEAL_SECONDS);
+  // A duress PIN seen once keeps its row while the values are hidden.
+  const [hadDuressPin, setHadDuressPin] = useState(false);
   const boxRef = useRef(null);
   const visible = Boolean(codes) && left > 0;
   // Latest callbacks for the effects below, so a parent re-render (a busy
@@ -361,6 +411,7 @@ function CodesModal({ title, intro, codes, holders, version, account, number, ho
   // A new set of codes (Show again / regenerate) restarts the countdown.
   useEffect(() => {
     setLeft(REVEAL_SECONDS);
+    if (codes && codes.duressPin) setHadDuressPin(true);
   }, [codes]);
   useEffect(() => {
     if (!visible) return undefined;
@@ -385,12 +436,14 @@ function CodesModal({ title, intro, codes, holders, version, account, number, ho
 
   const show = (v) => (visible ? v || '—' : '••••');
   const pins = (codes && codes.pins) || holders || [];
+  const duressRow = pinsRequired || hadDuressPin || Boolean(codes && codes.duressPin);
+  const pinTable = pins.length > 0 || duressRow;
   const allText = codes
     ? [
         `${account || number}${homeowner ? ` — ${homeowner}` : ''}`,
-        `Passcode: ${codes.passcode || ''}`,
-        `Duress phrase: ${codes.duressPhrase || ''}`,
-        `Duress PIN: ${codes.duressPin || ''}`,
+        `Disarm phrase: ${codes.passcode || ''}`,
+        `Duress word: ${codes.duressPhrase || ''}`,
+        ...(duressRow ? [`Duress PIN: ${codes.duressPin || ''}`] : []),
         ...pins.map((p, i) => `${p.name || `User ${i + 1}`} (${p.type === 'main' ? 'main' : 'user'}): ${p.pin || ''}`),
       ].join('\n')
     : '';
@@ -419,27 +472,29 @@ function CodesModal({ title, intro, codes, holders, version, account, number, ho
 
         <div className="ct-acct-codes">
           <div className="ct-acct-code">
-            <div className="ct-label">Passcode (verbal)</div>
+            <div className="ct-label">Disarm phrase</div>
             <div className="ct-acct-code-row">
               <div className={`ct-acct-code-value${visible ? '' : ' is-hidden'}`}>{show(codes && codes.passcode)}</div>
               {visible && <CopyButton text={codes.passcode} />}
             </div>
             <div className="muted" style={{ fontSize: 11.5 }}>
-              What the homeowner says to the monitoring centre to confirm a false alarm.
+              Proves it is really the client, so the operator can cancel a false alarm.
             </div>
           </div>
           <div className="ct-acct-code is-duress">
-            <div className="ct-label">Duress phrase</div>
+            <div className="ct-label">Duress word</div>
             <div className="ct-acct-code-row">
               <div className={`ct-acct-code-value${visible ? '' : ' is-hidden'}`}>{show(codes && codes.duressPhrase)}</div>
               {visible && <CopyButton text={codes.duressPhrase} />}
             </div>
             <div className="muted" style={{ fontSize: 11.5 }}>
-              Sounds like a cancel but silently requests police dispatch.
+              Said instead of the disarm phrase if someone is forcing the client. The operator sounds normal and sends help.
             </div>
           </div>
         </div>
 
+        {!pinTable && <div className="muted" style={{ fontSize: 12.5, margin: '10px 0' }}>No keypad PINs: we monitor this system but do not program its keypad.</div>}
+        {pinTable && (
         <table className="compact-table ct-acct-pins">
           <thead>
             <tr>
@@ -454,22 +509,25 @@ function CodesModal({ title, intro, codes, holders, version, account, number, ho
               <tr key={`${p.name || ''}-${i}`}>
                 <td>{p.name || `User ${i + 1}`}</td>
                 <td>
-                  <span className={`badge ${p.type === 'main' ? 'scheduled' : 'pending'}`}>{p.type === 'main' ? 'Main' : 'User'}</span>
+                  <StatusChip tone={p.type === 'main' ? 'info' : 'neutral'}>{p.type === 'main' ? 'Main' : 'User'}</StatusChip>
                 </td>
                 <td className={`num ct-acct-pin${visible ? '' : ' is-hidden'}`}>{show(p.pin)}</td>
                 <td className="num">{visible && <CopyButton text={p.pin} />}</td>
               </tr>
             ))}
-            <tr>
-              <td>Duress PIN</td>
-              <td>
-                <span className="badge err">Duress</span>
-              </td>
-              <td className={`num ct-acct-pin${visible ? '' : ' is-hidden'}`}>{show(codes && codes.duressPin)}</td>
-              <td className="num">{visible && <CopyButton text={codes.duressPin} />}</td>
-            </tr>
+            {duressRow && (
+              <tr>
+                <td>Duress PIN</td>
+                <td>
+                  <StatusChip tone="err">Duress</StatusChip>
+                </td>
+                <td className={`num ct-acct-pin${visible ? '' : ' is-hidden'}`}>{show(codes && codes.duressPin)}</td>
+                <td className="num">{visible && <CopyButton text={codes.duressPin} />}</td>
+              </tr>
+            )}
           </tbody>
         </table>
+        )}
 
         <div className={`ct-acct-countdown${visible && left <= 10 ? ' is-low' : ''}`} aria-hidden="true">
           <span style={{ width: `${visible ? (100 * left) / REVEAL_SECONDS : 0}%` }} />
@@ -503,11 +561,35 @@ function CodesModal({ title, intro, codes, holders, version, account, number, ho
   );
 }
 
+// The account number, or why there is none, in the same words as the page
+// header: a replaced agreement's number moved to the new agreement, an ended
+// one has none, anything else has none yet.
+const ENDED_STATUSES = new Set(['declined', 'voided', 'canceled']);
+
+function AccountNumber({ detail }) {
+  const c = detail.contract;
+  const alarm = c.alarm || {};
+  if (alarm.accountNumber) return <div className="ct-acct-number">{alarm.accountNumber}</div>;
+  const nextId = c.replacedBy ? String(c.replacedBy._id || c.replacedBy) : '';
+  if (nextId && alarm.previousAccountNumber) {
+    const next = (detail.history || []).find((h) => String(h._id) === nextId);
+    return (
+      <div className="ct-acct-number is-empty">
+        <span className="cd-mono">{alarm.previousAccountNumber}</span> moved to{' '}
+        <Link to={`/contracts/${nextId}`}>{next && next.number ? next.number : 'the new agreement'}</Link>
+      </div>
+    );
+  }
+  return <div className="ct-acct-number is-empty">{ENDED_STATUSES.has(c.status) ? 'No account number' : 'No account number yet'}</div>;
+}
+
 // ---------------------------------------------------------------------------
 // The card
 // ---------------------------------------------------------------------------
 
-export default function AlarmAccountCard({ detail, tz, onUpdated }) {
+export default function AlarmAccountCard({ detail, tz, onUpdated, sections = ALL_SECTIONS }) {
+  const show = new Set(sections);
+  const uid = useId();
   const c = detail.contract;
   const id = c._id;
   const alarm = c.alarm || {};
@@ -523,6 +605,11 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
   const paylinkMissing = modules.paylink === false;
   const codesStale = detail.codesStale === true;
   const codeSheetStale = detail.codeSheetStale === true;
+  // A custom client's own system is connected and tested, not installed,
+  // and has keypad PINs only when we program its panel (R4-09).
+  const custom = (detail.client && detail.client.type === 'custom') || c.clientType === 'custom';
+  const pinsRequired = !custom || Boolean(g.programCustomPanels);
+  const installMeta = custom ? CONNECT_META : INSTALL_META;
 
   // Server guards (§4.7): false → the route answers 409 invalid_state, so the
   // button is disabled and says why. Older servers omit them: the buttons
@@ -564,11 +651,20 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
   const [confirmRegen, setConfirmRegen] = useState(false);
   const [confirmReveal, setConfirmReveal] = useState(false);
   const [sentLinks, setSentLinks] = useState(null); // { urls: [{ email, url }], revealed, sent, count } shown once
-  // A pay link email that did not go out: Email (Resend) is in Alarm
-  // Monitoring settings, a managers' page, so staff are told to ask one.
-  const resendCheck = useAuth().can('monitoring', 'manager')
-    ? 'The email did not go out (Alarm Monitoring emails go through Resend: check Email (Resend) in Alarm Monitoring settings). '
-    : 'The email did not go out (Alarm Monitoring emails go through Resend: ask an Alarm Monitoring manager to check Email (Resend) in Alarm Monitoring settings). ';
+  // Call list field errors: {'<i>.<field>' | 'list': message} (setup rules, then the server's).
+  const [callErrors, setCallErrors] = useState({});
+  // A pay link email that did not go out, in words from the server's reason
+  // code (R4-05). Email (Resend) is in Alarm Monitoring settings, a managers'
+  // page, so other staff are told to ask one.
+  const canManage = useAuth().can('monitoring', 'manager');
+  // The line above the links: what was emailed, what was not and why.
+  function linksText(sl) {
+    if (!sl.urls.length) return 'No portal account could be linked. Does each client have an email address?';
+    const missed = sl.sent > 0 && !sl.emailReason ? '' : `${emailProblemText(sl.emailReason, { canManage, what: sl.sent > 0 ? 'One of the emails' : 'The email' })} `;
+    const emailed = sl.sent > 0 ? (missed ? `Emailed to ${plural(sl.sent, 'person', 'people')}. ` : sl.revealed ? 'Emailed. ' : 'Emailed: each person got their own link. ') : '';
+    if (sl.revealed) return `${emailed}${missed}The personal links are shown here for phone support. This is recorded in the history.`;
+    return `${emailed}${missed}${sl.sent > 0 ? 'Below are the payment pages without the personal part, safe to read out: the client signs in first.' : 'Below are the payment pages; the client signs in first.'}`;
+  }
 
   const say = (place, text) => setMsgs((m) => (m[place] === text ? m : { ...m, [place]: text }));
   // An edit updates the draft; "Saved." goes away as soon as the section is
@@ -589,9 +685,10 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
   const discard = (section) => {
     setForm((f) => ({ ...f, ...pick(base, SECTION_KEYS[section]) }));
     say(section, '');
+    if (section === 'callList') setCallErrors({});
   };
 
-  async function run(kind, fn, okMsg, place = 'card') {
+  async function run(kind, fn, okMsg, place = 'card', onError = null) {
     setBusy(kind);
     say(place, '');
     try {
@@ -601,7 +698,8 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
       if (text) say(place, text);
       return r || {};
     } catch (e) {
-      say(place, `Error: ${hint(e)}`);
+      const handled = onError ? onError(e) : '';
+      say(place, `Error: ${handled || hint(e)}`);
       return null;
     } finally {
       setBusy('');
@@ -620,9 +718,32 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
 
   // --- sections ------------------------------------------------------------
   async function saveSection(section) {
+    if (section === 'callList') {
+      const errs = callListErrors(form.callList);
+      setCallErrors(errs);
+      if (Object.keys(errs).length) {
+        say('callList', 'Error: Nothing was saved. Check the fields marked below.');
+        const first = Object.keys(errs).find((k) => k !== 'list');
+        const el = first && document.getElementById(`${uid}-call-${first.replace('.', '-')}`);
+        if (el) el.focus();
+        return null;
+      }
+    }
     const problem = problemFor(section, form);
     if (problem) return say(section, `Error: ${problem}`);
-    const r = await run(`save-${section}`, () => api.patch(`/api/contracts/${id}/alarm`, bodyFor(section, form, base)), 'Saved.', section);
+    // The server names the call list field it refused (callList.<i>.<field>).
+    const onError =
+      section === 'callList'
+        ? (e) => {
+            const data = (e && e.data) || {};
+            const m = /^callList\.(\d+)\.(\w+)$/.exec(String(data.field || ''));
+            if (!m) return '';
+            setCallErrors({ [`${m[1]}.${m[2]}`]: sentence(String(data.message || '').replace(/^Call list entry \d+: /, '')) });
+            return 'Nothing was saved. Check the field marked below.';
+          }
+        : null;
+    const r = await run(`save-${section}`, () => api.patch(`/api/contracts/${id}/alarm`, bodyFor(section, form, base)), 'Saved.', section, onError);
+    if (r && section === 'callList') setCallErrors({});
     // The answer is the truth for this section now (see the header comment):
     // reset its draft from it, whatever the base-refresh effect decides for
     // the sections still being edited. Server-filled fields (installedBy from
@@ -660,13 +781,21 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
   }
   function setCall(i, p) {
     patch({ callList: form.callList.map((e, j) => (j === i ? { ...e, ...p } : e)) });
+    setCallErrors((errs) => {
+      const keys = Object.keys(p).map((f) => `${i}.${f}`);
+      if (!keys.some((k) => errs[k])) return errs;
+      const next = { ...errs };
+      for (const k of keys) delete next[k];
+      return next;
+    });
   }
   function addCall() {
     if (form.callList.length >= MAX_CALL_LIST) return;
-    patch({ callList: [...form.callList, { name: '', relationship: '', phone: '' }] });
+    patch({ callList: [...form.callList, { ...EMPTY_CALL }] });
   }
   function removeCall(i) {
     patch({ callList: form.callList.filter((_, j) => j !== i) });
+    setCallErrors({});
   }
   function moveCall(i, dir) {
     const j = i + dir;
@@ -674,13 +803,15 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
     const next = [...form.callList];
     [next[i], next[j]] = [next[j], next[i]];
     patch({ callList: next });
+    setCallErrors({});
   }
   function callListFromPurchasers() {
     const list = (c.purchasers || [])
       .filter((p) => p && p.name && p.phone)
       .slice(0, MAX_CALL_LIST)
-      .map((p) => ({ name: p.name, relationship: '', phone: p.phone }));
+      .map((p) => ({ ...EMPTY_CALL, name: p.name, relationship: 'Client', phone: p.phone, email: p.email || '' }));
     patch({ callList: list });
+    setCallErrors({});
   }
 
   // --- account + codes -----------------------------------------------------
@@ -709,6 +840,9 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
         codes: r.codes,
         holders: holdersOf(r.codes),
         version: r.version,
+        // The server's answer for this client (no keypad PINs for a custom
+        // client whose panel we do not program).
+        ...(typeof r.pinsRequired === 'boolean' ? { pinsRequired: r.pinsRequired } : {}),
       });
     }
   }
@@ -724,7 +858,9 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
   }
 
   // --- documents -----------------------------------------------------------
-  const pdfPath = (kind) => `/api/contracts/${id}/documents/${kind === 'code_sheet' ? 'code-sheet' : 'welcome-packet'}.pdf`;
+  // The code sheet is the staff on-demand route (never stored, audited); the
+  // welcome packet preview renders without storing.
+  const pdfPath = (kind) => (kind === 'code_sheet' ? `/api/contracts/${id}/setup/code-sheet.pdf` : `/api/contracts/${id}/documents/welcome-packet.pdf`);
   async function previewPdf(kind, place = 'docs') {
     setBusy(`preview-${kind}`);
     say(place, '');
@@ -778,10 +914,20 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
     const urls = all.filter((u) => u && u.url);
     // Magic links carry their token in the fragment; the server says so too.
     const revealed = r.revealed === true || urls.some((u) => /#t=/.test(String(u.url)));
-    setSentLinks({ urls, revealed, sent: Number(r.sent) || 0, count: all.length });
+    setSentLinks({ urls, revealed, sent: Number(r.sent) || 0, count: all.length, emailReason: r.emailReason || '' });
   }
 
   // --- render --------------------------------------------------------------
+  const hasAccountNumber = Boolean(alarm.accountNumber);
+  const running = SIGNED_LIVE.includes(c.status) && !replaced;
+  const sheetBlocked =
+    codesVersion === 0
+      ? 'Add the codes first (Monitoring setup)'
+      : !hasAccountNumber
+        ? 'Assign an account number first'
+        : (alarm.setup && alarm.setup.purgedAt)
+          ? 'The codes were deleted after the agreement ended'
+          : '';
   const docRows = [
     {
       kind: 'code_sheet',
@@ -790,9 +936,9 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
       stored: gen.codeSheet,
       stale: codeSheetStale,
       audited: true,
-      generatedAt: docs.codeSheetGeneratedAt,
-      desc: 'Account number, passcodes and PINs for the homeowner to keep somewhere safe.',
-      blocked: codesVersion === 0 ? 'Generate the panel codes first' : '',
+      onDemand: true,
+      desc: 'The account number, code words and PINs, for the client to keep somewhere safe. Made from the current codes each time and never stored.',
+      blocked: sheetBlocked,
     },
     {
       kind: 'welcome_packet',
@@ -801,500 +947,566 @@ export default function AlarmAccountCard({ detail, tz, onUpdated }) {
       stored: gen.welcomePacket,
       stale: false,
       audited: false,
-      generatedAt: docs.welcomePacketGeneratedAt,
+      onDemand: false,
       desc: 'What is installed, how monitoring works and who to call. Contains no codes.',
       blocked: '',
     },
   ];
-
-  return (
-    <div className="card ct-acct-card">
-      <div className="ct-head">
-        <h2>
-          <Icon name="hash" size={18} /> Alarm account
-        </h2>
-        <InstallBadge status={alarm.installationStatus} />
-        {codesVersion > 0 ? <span className="badge scheduled">codes v{codesVersion}</span> : <span className="badge pending">no codes</span>}
-        <div style={{ flex: 1 }} />
-        <Link to="/contracts/clients" className="btn-link" title="Every homeowner account in one place">
-          All clients
-        </Link>
-      </div>
-
-      <div className="ct-acct-hero">
-        <div style={{ minWidth: 0 }}>
-          <div className="ct-label">Monitoring account</div>
-          {alarm.accountNumber ? <div className="ct-acct-number">{alarm.accountNumber}</div> : <div className="ct-acct-number is-empty">No account number yet</div>}
-          <div className="ct-acct-hero-meta">
-            {alarm.accountAssignedAt && <span>assigned {fmtDateTime(alarm.accountAssignedAt, tz)}</span>}
-            {alarm.installedOn && <span>installed {fmtDay(alarm.installedOn)}</span>}
-            {homeownerNames(c) && <span>{homeownerNames(c)}</span>}
+  const awaitingPayment = c.status === 'awaiting_payment';
+  const callField = (i, f, label, input = {}) => {
+    const key = `${i}.${f}`;
+    const fid = `${uid}-call-${i}-${f}`;
+    const err = callErrors[key];
+    return (
+      <div className={input.wide ? 'is-wide' : ''}>
+        <label htmlFor={fid}>{label}</label>
+        <input
+          id={fid}
+          value={form.callList[i][f]}
+          onChange={(ev) => setCall(i, { [f]: ev.target.value })}
+          aria-invalid={err ? 'true' : undefined}
+          aria-describedby={err ? `${fid}-err` : undefined}
+          disabled={!!busy}
+          autoComplete="off"
+          type={input.type || 'text'}
+          maxLength={input.maxLength}
+          placeholder={input.placeholder}
+        />
+        {err && (
+          <div id={`${fid}-err`} className="cd-field-error">
+            {err}
           </div>
-        </div>
-        <div style={{ flex: 1 }} />
-        {!alarm.accountNumber && (
-          <button
-            type="button"
-            className="ct-acct-ib"
-            onClick={assignAccount}
-            disabled={!!busy || !can('assign_account')}
-            title={whyNot('assign_account') || 'Takes the next number from the counter in Monitoring settings'}
-          >
-            <Icon name="hash" size={14} /> {busy === 'assign' ? 'Assigning…' : 'Assign account number'}
-          </button>
         )}
       </div>
-      {!alarm.accountNumber && live && (
-        <div className="muted" style={{ fontSize: 12 }}>
-          Numbers come from the counter in Monitoring settings (prefix + sequence, e.g. AK84501) and are assigned automatically when an agreement completes.
-        </div>
-      )}
-      {!live && (
-        <div className="ct-acct-note" role="note">
-          {replaced ? 'This agreement was replaced by a newer one' : `This agreement is ${statusLabel}`}: no account number or new codes are issued for it
-          {can('send_welcome_packet') ? '' : ', and the welcome packet is not sent'}. The details below stay on record and can still be edited or revealed.
-        </div>
-      )}
-      {msgs.card && (
-        <div style={{ marginTop: 8 }}>
-          <Note text={msgs.card} />
-        </div>
-      )}
+    );
+  };
 
-      {/* Installation */}
-      <Section icon="tool" title="Installation" dirty={dirty.install} busy={busy === 'save-install'} message={msgs.install} onSave={() => saveSection('install')} onDiscard={() => discard('install')}>
-        <div className="ct-acct-grid">
-          <div>
-            <label htmlFor="ct-acct-install-status">Status</label>
-            <select id="ct-acct-install-status" value={form.installationStatus} onChange={(e) => setInstallStatus(e.target.value)} disabled={!!busy}>
-              {Object.entries(INSTALL_META).map(([k, m]) => (
-                <option key={k} value={k}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
+  const body = (
+    <>
+      {show.has('account') && (
+        <>
+          <div className="ct-head">
+            <h2>
+              <Icon name="hash" size={18} /> Alarm account
+            </h2>
+            <InstallBadge status={alarm.installationStatus} custom={custom} />
           </div>
-          <div>
-            <label htmlFor="ct-acct-installed-on">Installed on</label>
-            <input id="ct-acct-installed-on" type="date" value={form.installedOn} onChange={(e) => patch({ installedOn: e.target.value })} disabled={!!busy} />
-          </div>
-          <div>
-            <label htmlFor="ct-acct-installed-by">Installed by</label>
-            <input id="ct-acct-installed-by" value={form.installedBy} placeholder="Installer / technician" maxLength={80} onChange={(e) => patch({ installedBy: e.target.value })} disabled={!!busy} />
-          </div>
-          <div className="span-all">
-            <label htmlFor="ct-acct-install-notes">Installation notes</label>
-            <textarea
-              id="ct-acct-install-notes"
-              rows={2}
-              value={form.installNotes}
-              maxLength={2000}
-              placeholder="Access notes, panel location, follow-ups… (internal)"
-              onChange={(e) => patch({ installNotes: e.target.value })}
-              disabled={!!busy}
-            />
-          </div>
-        </div>
-      </Section>
 
-      {/* System */}
-      <Section icon="cpu" title="System" sub="Printed in the welcome packet" dirty={dirty.system} busy={busy === 'save-system'} message={msgs.system} onSave={() => saveSection('system')} onDiscard={() => discard('system')}>
-        <div className="ct-acct-grid">
-          {SYSTEM_FIELDS.map(([k, label, placeholder]) => (
-            <div key={k}>
-              <label htmlFor={`ct-acct-sys-${k}`}>{label}</label>
-              <input id={`ct-acct-sys-${k}`} value={form.system[k]} placeholder={placeholder} maxLength={120} onChange={(e) => patch({ system: { ...form.system, [k]: e.target.value } })} disabled={!!busy} />
-            </div>
-          ))}
-          <div className="span-all">
-            <label htmlFor="ct-acct-sys-notes">System notes</label>
-            <textarea id="ct-acct-sys-notes" rows={2} value={form.system.notes} maxLength={2000} placeholder="Zones, special instructions for the homeowner…" onChange={(e) => patch({ system: { ...form.system, notes: e.target.value } })} disabled={!!busy} />
-          </div>
-        </div>
-      </Section>
-
-      {/* PIN holders */}
-      <Section
-        icon="users"
-        title="PIN holders"
-        sub={`Up to ${MAX_USERS}, exactly one main user`}
-        dirty={dirty.users}
-        busy={busy === 'save-users'}
-        message={msgs.users}
-        onSave={() => saveSection('users')}
-        onDiscard={() => discard('users')}
-      >
-        {form.users.length === 0 ? (
-          <div className="ct-acct-empty">
-            No PIN holders yet. The purchasers are added automatically when the agreement completes
-            {(c.purchasers || []).some((p) => p.name) ? (
-              <>
-                , or{' '}
-                <button type="button" className="btn-link" style={{ padding: '2px 8px' }} onClick={usersFromPurchasers} disabled={!!busy}>
-                  use the purchasers
-                </button>
-              </>
-            ) : null}
-            .
-          </div>
-        ) : (
-          <div className="ct-acct-rows">
-            {form.users.map((u, i) => (
-              <div key={i} className="ct-acct-row is-users">
-                <span className="ct-acct-n c-n">{i + 1}</span>
-                <input className="c-name" aria-label={`PIN holder ${i + 1} name`} value={u.name} placeholder="Name" maxLength={80} onChange={(e) => setUser(i, { name: e.target.value })} disabled={!!busy} />
-                <label className="ct-acct-main-toggle c-main">
-                  <input type="radio" name={`ct-acct-main-${id}`} checked={u.type === 'main'} onChange={() => setMain(i)} disabled={!!busy} /> Main user
-                </label>
-                <div className="ct-acct-row-actions c-actions">
-                  <button type="button" className="ct-acct-iconbtn is-danger" title="Remove" aria-label={`Remove PIN holder ${i + 1}`} onClick={() => removeUser(i)} disabled={!!busy}>
-                    <Icon name="x" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-        <div className="ct-actions" style={{ marginTop: 8 }}>
-          {form.users.length < MAX_USERS && (
-            <button type="button" className="secondary small ct-acct-ib" onClick={addUser} disabled={!!busy}>
-              <Icon name="plus" size={13} /> Add PIN holder
-            </button>
-          )}
-          <span className="muted" style={{ fontSize: 12 }}>
-            Each PIN holder gets a 4-digit panel PIN when the codes are generated.
-            {codesStale ? ' The list changed after the current codes were drawn: regenerate them below.' : ' After adding or removing people, regenerate the codes so the code sheet matches.'}
-          </span>
-        </div>
-      </Section>
-
-      {/* Emergency call list */}
-      <Section
-        icon="phone"
-        title="Emergency call list"
-        sub={`Who the monitoring centre calls, in order (up to ${MAX_CALL_LIST})`}
-        dirty={dirty.callList}
-        busy={busy === 'save-callList'}
-        message={msgs.callList}
-        onSave={() => saveSection('callList')}
-        onDiscard={() => discard('callList')}
-      >
-        {form.callList.length === 0 ? (
-          <div className="ct-acct-empty">
-            Nobody on the call list yet
-            {(c.purchasers || []).some((p) => p.name && p.phone) ? (
-              <>
-                :{' '}
-                <button type="button" className="btn-link" style={{ padding: '2px 8px' }} onClick={callListFromPurchasers} disabled={!!busy}>
-                  start with the purchasers who have a phone
-                </button>
-              </>
-            ) : null}
-            .
-          </div>
-        ) : (
-          <div className="ct-acct-rows">
-            {form.callList.map((e, i) => (
-              <div key={i} className="ct-acct-row">
-                <span className="ct-acct-n c-n">{i + 1}</span>
-                <input className="c-name" aria-label={`Call list ${i + 1}: name`} value={e.name} placeholder="Name" maxLength={80} onChange={(ev) => setCall(i, { name: ev.target.value })} disabled={!!busy} />
-                <input className="c-rel" aria-label={`Call list ${i + 1}: relationship`} value={e.relationship} placeholder="Relationship (e.g. homeowner, neighbour)" maxLength={80} onChange={(ev) => setCall(i, { relationship: ev.target.value })} disabled={!!busy} />
-                <input className="c-phone" aria-label={`Call list ${i + 1}: phone`} type="tel" value={e.phone} placeholder="Phone" maxLength={40} onChange={(ev) => setCall(i, { phone: ev.target.value })} disabled={!!busy} />
-                <div className="ct-acct-row-actions c-actions">
-                  <button type="button" className="ct-acct-iconbtn" title="Move up" aria-label={`Move entry ${i + 1} up`} onClick={() => moveCall(i, -1)} disabled={!!busy || i === 0}>
-                    <Icon name="up" />
-                  </button>
-                  <button type="button" className="ct-acct-iconbtn" title="Move down" aria-label={`Move entry ${i + 1} down`} onClick={() => moveCall(i, 1)} disabled={!!busy || i === form.callList.length - 1}>
-                    <Icon name="down" />
-                  </button>
-                  <button type="button" className="ct-acct-iconbtn is-danger" title="Remove" aria-label={`Remove entry ${i + 1}`} onClick={() => removeCall(i)} disabled={!!busy}>
-                    <Icon name="x" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-        {form.callList.length < MAX_CALL_LIST && (
-          <div className="ct-actions" style={{ marginTop: 8 }}>
-            <button type="button" className="secondary small ct-acct-ib" onClick={addCall} disabled={!!busy}>
-              <Icon name="plus" size={13} /> Add person
-            </button>
-          </div>
-        )}
-      </Section>
-
-      {/* Codes */}
-      <Section icon="key" title="Panel codes" sub="Stored encrypted; every reveal is recorded" message={msgs.codes}>
-        <div className="ct-acct-line">
-          <div className="ct-acct-line-main">
-            <div className="ct-acct-line-title">
-              {codesVersion > 0 ? (
-                <>
-                  Codes v{codesVersion}
-                  <span className="ct-acct-mask" aria-hidden="true">
-                    •••• •••• ••••
+          <div className="ct-acct-hero">
+            <div style={{ minWidth: 0 }}>
+              <div className="ct-label">Monitoring account</div>
+              <AccountNumber detail={detail} />
+              <div className="ct-acct-hero-meta">
+                {alarm.accountAssignedAt && <span>Assigned {whenText(alarm.accountAssignedAt, tz)}</span>}
+                {alarm.installedOn && (
+                  <span>
+                    {custom ? 'Connected' : 'Installed'} {fmtDay(alarm.installedOn)}
                   </span>
-                </>
-              ) : (
-                'No codes generated yet'
-              )}
+                )}
+                {alarm.previousAccountNumber && <span>Previously {alarm.previousAccountNumber}</span>}
+              </div>
             </div>
-            <div className="ct-acct-line-meta">
-              {codesVersion > 0 ? (
-                <>
-                  Generated {fmtDateTime(alarm.codesGeneratedAt, tz)}
-                  {alarm.codesViewedAt ? ` · last viewed ${alarm.codesViewedBy ? `by ${alarm.codesViewedBy} ` : ''}${fmtDateTime(alarm.codesViewedAt, tz)}` : ' · never viewed'}
-                </>
-              ) : (
-                'A passcode phrase, a duress phrase, one 4-digit PIN per holder and a duress PIN, drawn at random. Generated automatically when the agreement completes.'
-              )}
-            </div>
-          </div>
-          <div className="ct-acct-line-actions">
-            {codesVersion === 0 ? (
+            <div style={{ flex: 1 }} />
+            {!alarm.accountNumber && (
               <button
                 type="button"
-                className="small ct-acct-ib"
-                onClick={() => generateCodes(false)}
-                disabled={!!busy || !can('generate_codes')}
-                title={whyNot('generate_codes') || 'Draw the passcode, duress phrase and PINs now'}
+                className="ct-acct-ib"
+                onClick={assignAccount}
+                disabled={!!busy || !can('assign_account')}
+                aria-describedby={!can('assign_account') ? `${uid}-assign-why` : undefined}
               >
-                <Icon name="key" size={13} /> {busy === 'codes' ? 'Generating…' : 'Generate codes'}
+                <Icon name="hash" size={14} /> {busy === 'assign' ? 'Assigning…' : 'Assign account number'}
               </button>
-            ) : (
-              <>
-                <button type="button" className="secondary small ct-acct-ib" onClick={() => reveal(false)} disabled={!!busy} title="Shows the values for 60 seconds; recorded in the history">
-                  <Icon name="eye" size={13} /> {busy === 'reveal' ? 'Decrypting…' : 'Reveal'}
-                </button>
-                <button
-                  type="button"
-                  className={`${codesStale ? '' : 'secondary '}small ct-acct-ib`}
-                  onClick={() => setConfirmRegen((v) => !v)}
-                  disabled={!!busy || !can('generate_codes')}
-                  aria-expanded={confirmRegen}
-                  title={whyNot('generate_codes') || 'Replace every code with a new set'}
-                >
-                  <Icon name="refresh" size={13} /> Regenerate…
-                </button>
-              </>
             )}
           </div>
-        </div>
-        {codesStale && (
-          <div className="ct-strip warn" role="note">
-            The PIN holders changed after codes v{codesVersion} were drawn, so the PINs no longer match the people
-            {can('generate_codes') ? ': regenerate the codes, then store and hand out a new code sheet.' : '.'}
-          </div>
-        )}
-        {confirmRegen && (
-          <div className="ct-acct-confirm" role="group" aria-label="Confirm regenerating the codes">
-            <strong>Replace the panel codes?</strong>
-            <ul>
-              <li>The current passcode, duress phrase and every PIN stop being valid; the homeowner and the monitoring centre need the new set.</li>
-              <li>The stored code sheet becomes out of date: generate and hand out a new one afterwards.</li>
-              <li>Recorded in the history as codes v{codesVersion + 1}.</li>
-            </ul>
-            <div className="ct-actions" style={{ marginTop: 6 }}>
-              <button type="button" className="danger small" onClick={() => generateCodes(true)} disabled={!!busy}>
-                {busy === 'codes' ? 'Regenerating…' : 'Yes, regenerate the codes'}
-              </button>
-              <button type="button" className="secondary small" onClick={() => setConfirmRegen(false)} disabled={!!busy}>
-                Keep the current codes
-              </button>
+          {!alarm.accountNumber && live && (
+            <div className="ct-acct-meta-note">
+              Numbers come from the counter in Monitoring settings and are assigned automatically when an agreement is signed.
+            </div>
+          )}
+          {!alarm.accountNumber && !can('assign_account') && (
+            <div id={`${uid}-assign-why`} className="ct-acct-meta-note">
+              {whyNot('assign_account')}.
+            </div>
+          )}
+          {!live && (
+            <div className="ct-acct-note" role="note">
+              {replaced ? 'This agreement was replaced by a newer one' : `This agreement is ${statusLabel}`}: no account number or new codes are issued for it
+              {can('send_welcome_packet') ? '' : ', and the welcome packet is not sent'}. The details below stay on record.
+            </div>
+          )}
+          {msgs.card && (
+            <div style={{ marginTop: 8 }}>
+              <Note text={msgs.card} />
+            </div>
+          )}
+        </>
+      )}
+
+      {show.has('install') && (
+        <Section icon="tool" title={custom ? 'Connect & test' : 'Installation'} dirty={dirty.install} busy={busy === 'save-install'} message={msgs.install} onSave={() => saveSection('install')} onDiscard={() => discard('install')}>
+          <div className="ct-acct-grid">
+            <div>
+              <label htmlFor={`${uid}-install-status`}>Status</label>
+              <select id={`${uid}-install-status`} value={form.installationStatus} onChange={(e) => setInstallStatus(e.target.value)} disabled={!!busy}>
+                {Object.entries(installMeta).map(([k, m]) => (
+                  <option key={k} value={k}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor={`${uid}-installed-on`}>{custom ? 'Connected on' : 'Installed on'}</label>
+              <input id={`${uid}-installed-on`} type="date" value={form.installedOn} onChange={(e) => patch({ installedOn: e.target.value })} disabled={!!busy} />
+            </div>
+            <div>
+              <label htmlFor={`${uid}-installed-by`}>{custom ? 'Connected by' : 'Installed by'}</label>
+              <input id={`${uid}-installed-by`} value={form.installedBy} placeholder={custom ? 'Technician' : 'Installer or technician'} maxLength={80} onChange={(e) => patch({ installedBy: e.target.value })} disabled={!!busy} />
+            </div>
+            <div className="span-all">
+              <label htmlFor={`${uid}-install-notes`}>{custom ? 'Connection notes (staff only)' : 'Installation notes (staff only)'}</label>
+              <textarea
+                id={`${uid}-install-notes`}
+                rows={2}
+                value={form.installNotes}
+                maxLength={2000}
+                placeholder={custom ? 'Panel make, test results, follow-ups' : 'Access notes, panel location, follow-ups'}
+                onChange={(e) => patch({ installNotes: e.target.value })}
+                disabled={!!busy}
+              />
             </div>
           </div>
-        )}
-      </Section>
+        </Section>
+      )}
 
-      {/* Documents */}
-      <Section icon="file" title="Homeowner documents" sub="Generated from the document templates in Monitoring settings" message={msgs.docs}>
-        {templatesMissing && (
-          <div className="ct-strip warn">
-            Document templates are not installed on this server yet, so previews, generation and the welcome packet email answer “not available” until the server is updated.
+      {show.has('system') && (
+        <Section icon="cpu" title="System" sub="Printed in the welcome packet" dirty={dirty.system} busy={busy === 'save-system'} message={msgs.system} onSave={() => saveSection('system')} onDiscard={() => discard('system')}>
+          <div className="ct-acct-grid">
+            {SYSTEM_FIELDS.map(([k, label, placeholder]) => (
+              <div key={k}>
+                <label htmlFor={`${uid}-sys-${k}`}>{label}</label>
+                <input id={`${uid}-sys-${k}`} value={form.system[k]} placeholder={placeholder} maxLength={120} onChange={(e) => patch({ system: { ...form.system, [k]: e.target.value } })} disabled={!!busy} />
+              </div>
+            ))}
+            <div className="span-all">
+              <label htmlFor={`${uid}-sys-notes`}>System notes</label>
+              <textarea id={`${uid}-sys-notes`} rows={2} value={form.system.notes} maxLength={2000} placeholder="Zones, special instructions for the client" onChange={(e) => patch({ system: { ...form.system, notes: e.target.value } })} disabled={!!busy} />
+            </div>
           </div>
-        )}
-        {docRows.map((row) => (
-          <div key={row.kind} className="ct-acct-line">
+        </Section>
+      )}
+
+      {show.has('users') && (
+        <Section
+          icon="users"
+          title="PIN holders"
+          sub={`Up to ${MAX_USERS}, exactly one main user`}
+          dirty={dirty.users}
+          busy={busy === 'save-users'}
+          message={msgs.users}
+          onSave={() => saveSection('users')}
+          onDiscard={() => discard('users')}
+        >
+          {form.users.length === 0 ? (
+            <div className="ct-acct-empty">
+              No PIN holders yet. The clients are added when the agreement is signed
+              {(c.purchasers || []).some((p) => p.name) ? (
+                <>
+                  , or{' '}
+                  <button type="button" className="btn-link" style={{ padding: '2px 8px' }} onClick={usersFromPurchasers} disabled={!!busy}>
+                    use the clients
+                  </button>
+                </>
+              ) : null}
+              .
+            </div>
+          ) : (
+            <div className="ct-acct-rows">
+              {form.users.map((u, i) => (
+                <div key={i} className="ct-acct-row is-users">
+                  <span className="ct-acct-n c-n">{i + 1}</span>
+                  <input className="c-name" aria-label={`PIN holder ${i + 1} name`} value={u.name} placeholder="Name" maxLength={80} onChange={(e) => setUser(i, { name: e.target.value })} disabled={!!busy} />
+                  <label className="ct-acct-main-toggle c-main">
+                    <input type="radio" name={`${uid}-main`} checked={u.type === 'main'} onChange={() => setMain(i)} disabled={!!busy} /> Main user
+                  </label>
+                  <div className="ct-acct-row-actions c-actions">
+                    <button type="button" className="ct-acct-iconbtn is-danger" title="Remove" aria-label={`Remove PIN holder ${i + 1}`} onClick={() => removeUser(i)} disabled={!!busy}>
+                      <Icon name="x" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="ct-actions" style={{ marginTop: 8 }}>
+            {form.users.length < MAX_USERS && (
+              <button type="button" className="secondary small ct-acct-ib" onClick={addUser} disabled={!!busy}>
+                <Icon name="plus" size={13} /> Add PIN holder
+              </button>
+            )}
+            <span className="muted" style={{ fontSize: 12 }}>
+              Each PIN holder gets a 4-digit panel PIN when the codes are generated.
+              {codesStale ? ' The list changed after the current codes were drawn: generate new codes.' : ''}
+            </span>
+          </div>
+        </Section>
+      )}
+
+      {show.has('callList') && (
+        <Section
+          icon="phone"
+          title="Emergency contacts"
+          sub={`Who the monitoring centre calls, in order (up to ${MAX_CALL_LIST})`}
+          dirty={dirty.callList}
+          busy={busy === 'save-callList'}
+          message={msgs.callList}
+          onSave={() => saveSection('callList')}
+          onDiscard={() => discard('callList')}
+        >
+          {form.callList.length === 0 ? (
+            <div className="ct-acct-empty">
+              Nobody on the list yet. After signing, the client adds their contacts in the portal
+              {(c.purchasers || []).some((p) => p.name && p.phone) ? (
+                <>
+                  , or you can{' '}
+                  <button type="button" className="btn-link" style={{ padding: '2px 8px' }} onClick={callListFromPurchasers} disabled={!!busy}>
+                    start with the clients
+                  </button>
+                </>
+              ) : null}
+              .
+            </div>
+          ) : (
+            <div className="cd-edit-list">
+              {form.callList.map((e, i) => (
+                <div key={i} className="cd-edit-row" role="group" aria-labelledby={`${uid}-call-${i}-title`}>
+                  <div className="cd-edit-row-head">
+                    <span id={`${uid}-call-${i}-title`} className="cd-edit-row-title">
+                      Contact {i + 1}
+                      {e.name ? `: ${e.name}` : ''}
+                    </span>
+                    <button type="button" className="ct-acct-iconbtn" title="Move up" aria-label={`Move contact ${i + 1} up`} onClick={() => moveCall(i, -1)} disabled={!!busy || i === 0}>
+                      <Icon name="up" />
+                    </button>
+                    <button type="button" className="ct-acct-iconbtn" title="Move down" aria-label={`Move contact ${i + 1} down`} onClick={() => moveCall(i, 1)} disabled={!!busy || i === form.callList.length - 1}>
+                      <Icon name="down" />
+                    </button>
+                    <button type="button" className="ct-acct-iconbtn is-danger" title="Remove" aria-label={`Remove contact ${i + 1}`} onClick={() => removeCall(i)} disabled={!!busy}>
+                      <Icon name="x" />
+                    </button>
+                  </div>
+                  <div className="cd-edit-fields">
+                    {callField(i, 'name', 'Name', { maxLength: SETUP_LIMITS.nameMax })}
+                    {callField(i, 'relationship', 'Relationship (optional)', { maxLength: SETUP_LIMITS.relationshipMax, placeholder: 'e.g. Neighbour' })}
+                    {callField(i, 'phone', 'Phone', { type: 'tel', maxLength: SETUP_LIMITS.phoneMax, placeholder: '416-555-0100' })}
+                    {callField(i, 'email', 'Email (optional)', { type: 'email', maxLength: SETUP_LIMITS.emailMax, placeholder: 'name@example.com' })}
+                    <div className="is-wide">
+                      <label className="cd-check" style={{ marginTop: 4 }}>
+                        <input type="checkbox" checked={Boolean(e.hasKeys)} onChange={(ev) => setCall(i, { hasKeys: ev.target.checked })} disabled={!!busy} />
+                        <span className="cd-check-text">Has a key and can let responders in</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {callErrors.list && <div className="cd-field-error">{callErrors.list}</div>}
+          <div className="ct-actions" style={{ marginTop: 8 }}>
+            {form.callList.length < MAX_CALL_LIST ? (
+              <button type="button" className="secondary small ct-acct-ib" onClick={addCall} disabled={!!busy}>
+                <Icon name="plus" size={13} /> Add contact
+              </button>
+            ) : (
+              <span className="muted" style={{ fontSize: 12 }}>
+                At most {MAX_CALL_LIST} contacts.
+              </span>
+            )}
+            <span className="muted" style={{ fontSize: 12 }}>
+              A phone number needs 10 to 15 digits.
+            </span>
+          </div>
+        </Section>
+      )}
+
+      {show.has('codes') && (
+        <Section icon="key" title="Panel codes" sub="Stored encrypted; every reveal is recorded" message={msgs.codes}>
+          <div className="ct-acct-line">
             <div className="ct-acct-line-main">
               <div className="ct-acct-line-title">
-                <Icon name={row.icon} /> {row.label}
-                {row.stored ? (
-                  row.stale ? (
-                    <span className="badge err" title="The stored copy was made before the current codes">
-                      out of date
+                {codesVersion > 0 ? (
+                  <>
+                    Codes version {codesVersion}
+                    <span className="ct-acct-mask" aria-hidden="true">
+                      •••• •••• ••••
                     </span>
-                  ) : (
-                    <span className="badge ok">stored</span>
-                  )
+                  </>
                 ) : (
-                  <span className="badge pending">not stored</span>
+                  'No codes yet'
                 )}
-                {row.kind === 'welcome_packet' && docs.welcomePacketSentAt && <span className="badge scheduled">sent</span>}
               </div>
               <div className="ct-acct-line-meta">
-                {row.desc}
-                {row.stored ? ` Stored copy ${fmtDateTime(row.stored.createdAt, tz)}${row.stored.size ? ` · ${fmtBytes(row.stored.size)}` : ''}.` : ''}
-                {row.stale ? ` It predates codes v${codesVersion}: regenerate it before handing anything out (the old copy cannot be downloaded).` : ''}
-                {row.audited ? ' Opening or downloading it shows the codes and is recorded in the history.' : ''}
-                {row.kind === 'welcome_packet'
-                  ? docs.welcomePacketSentAt
-                    ? ` Emailed to the homeowner ${fmtDateTime(docs.welcomePacketSentAt, tz)}.`
-                    : g.sendWelcomePacketOnActivation !== false
-                      ? ' Emailed automatically when the first payment lands.'
-                      : ' Not emailed yet.'
-                  : ''}
+                {codesVersion > 0 ? (
+                  <>
+                    {sentences(
+                      `Generated ${whenText(alarm.codesGeneratedAt, tz)}`,
+                      alarm.codesViewedAt ? `Last viewed ${alarm.codesViewedBy ? `by ${alarm.codesViewedBy} ` : ''}${whenText(alarm.codesViewedAt, tz)}` : 'Never viewed'
+                    )}
+                  </>
+                ) : pinsRequired ? (
+                  'A disarm phrase, a duress word, one 4-digit PIN per holder and a duress PIN.'
+                ) : (
+                  'A disarm phrase and a duress word. No keypad PINs: we monitor this system but do not program its keypad.'
+                )}
               </div>
             </div>
             <div className="ct-acct-line-actions">
-              <button
-                type="button"
-                className="secondary small ct-acct-ib"
-                onClick={() => previewPdf(row.kind)}
-                disabled={!!busy || Boolean(row.blocked)}
-                title={row.blocked || `Opens a fresh PDF in a new tab (nothing is stored)${row.audited ? '. Contains the panel codes; recorded in the history' : ''}`}
-              >
-                <Icon name="external" size={13} /> {busy === `preview-${row.kind}` ? 'Opening…' : 'Preview'}
-              </button>
-              <button
-                type="button"
-                className={`${row.stale ? '' : 'secondary '}small ct-acct-ib`}
-                onClick={() => generateDoc(row.kind, row.label)}
-                disabled={!!busy || Boolean(row.blocked)}
-                title={row.blocked || (row.stale ? 'Render a fresh PDF with the current codes and replace the stored copy' : 'Render the PDF and keep a copy on the contract')}
-              >
-                <Icon name="refresh" size={13} /> {busy === `gen-${row.kind}` ? 'Generating…' : row.stored ? 'Regenerate & store' : 'Generate & store'}
-              </button>
-              {row.stored && (
-                <button
-                  type="button"
-                  className="secondary small ct-acct-ib"
-                  onClick={() => downloadStored(row.kind, row.stored)}
-                  disabled={!!busy || row.stale}
-                  title={
-                    row.stale
-                      ? 'The stored code sheet predates the current panel codes; use Regenerate & store'
-                      : row.audited
-                        ? 'Contains the panel codes; the download is recorded in the history'
-                        : 'Download the stored PDF'
-                  }
-                >
-                  <Icon name="download" size={13} /> {busy === `dl-${row.kind}` ? 'Downloading…' : 'Download stored copy'}
+              {codesVersion === 0 ? (
+                <button type="button" className="small ct-acct-ib" onClick={() => generateCodes(false)} disabled={!!busy || !can('generate_codes')} title={whyNot('generate_codes') || 'Draw random codes now'}>
+                  <Icon name="key" size={13} /> {busy === 'codes' ? 'Generating…' : 'Generate codes'}
                 </button>
+              ) : (
+                <>
+                  <button type="button" className="secondary small ct-acct-ib" onClick={() => reveal(false)} disabled={!!busy} title="Shows the values for 60 seconds; recorded in the history">
+                    <Icon name="eye" size={13} /> {busy === 'reveal' ? 'Opening…' : 'Reveal'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`${codesStale ? '' : 'secondary '}small ct-acct-ib`}
+                    onClick={() => setConfirmRegen((v) => !v)}
+                    disabled={!!busy || !can('generate_codes')}
+                    aria-expanded={confirmRegen}
+                    title={whyNot('generate_codes') || 'Replace every code with a new set'}
+                  >
+                    <Icon name="refresh" size={13} /> New codes…
+                  </button>
+                </>
               )}
-              {row.kind === 'welcome_packet' && (
+            </div>
+          </div>
+          {codesStale && (
+            <div className="ct-strip warn" role="note">
+              The PIN holders changed after codes version {codesVersion} were drawn, so the PINs no longer match the people
+              {can('generate_codes') ? ': generate new codes, then hand out a new code sheet.' : '.'}
+            </div>
+          )}
+          {confirmRegen && (
+            <div className="ct-acct-confirm" role="group" aria-label="Confirm new codes">
+              <strong>Replace the codes?</strong>
+              <ul>
+                <li>
+                  {pinsRequired
+                    ? 'The current disarm phrase, duress word and every PIN stop being valid. The client and the monitoring centre need the new set.'
+                    : 'The current disarm phrase and duress word stop being valid. The new set has no keypad PINs. The client and the monitoring centre need the new set.'}
+                </li>
+                <li>Recorded in the history as codes version {codesVersion + 1}.</li>
+              </ul>
+              <div className="ct-actions" style={{ marginTop: 6 }}>
+                <button type="button" className="danger small" onClick={() => generateCodes(true)} disabled={!!busy}>
+                  {busy === 'codes' ? 'Generating…' : 'Replace the codes'}
+                </button>
+                <button type="button" className="secondary small" onClick={() => setConfirmRegen(false)} disabled={!!busy}>
+                  Keep the current codes
+                </button>
+              </div>
+            </div>
+          )}
+        </Section>
+      )}
+
+      {show.has('docs') && (
+        <Section icon="file" title="Documents for the client" sub="Made from the document templates in Settings" message={msgs.docs}>
+          {templatesMissing && (
+            <div className="ct-strip warn">
+              Document templates are not installed on this server yet, so the previews and the welcome packet answer “not available” until the server is updated.
+            </div>
+          )}
+          {docRows.map((row) => {
+            const whyId = `${uid}-${row.kind}-why`;
+            return (
+              <div key={row.kind} className="ct-acct-line">
+                <div className="ct-acct-line-main">
+                  <div className="ct-acct-line-title">
+                    <Icon name={row.icon} /> {row.label}
+                    {row.onDemand ? (
+                      <StatusChip tone="neutral">Made on demand</StatusChip>
+                    ) : row.stored ? (
+                      <StatusChip tone="ok">Stored</StatusChip>
+                    ) : (
+                      <StatusChip tone="neutral">Not stored</StatusChip>
+                    )}
+                    {row.kind === 'welcome_packet' && docs.welcomePacketSentAt && <StatusChip tone="info">Sent</StatusChip>}
+                  </div>
+                  <div className="ct-acct-line-meta">
+                    {row.desc}
+                    {row.audited ? ' Opening it shows the codes and is recorded in the history.' : ''}
+                    {!row.onDemand && row.stored ? ` ${sentence(`Stored copy ${whenText(row.stored.createdAt, tz)}${row.stored.size ? `, ${fmtBytes(row.stored.size)}` : ''}`)}` : ''}
+                    {row.onDemand && row.stored && !row.stale ? ` An older stored copy from ${whenText(row.stored.createdAt, tz)} matches the current codes.` : ''}
+                    {row.onDemand && row.stored && row.stale ? ' An older stored copy no longer matches the codes and cannot be downloaded.' : ''}
+                    {row.kind === 'welcome_packet'
+                      ? docs.welcomePacketSentAt
+                        ? ` ${sentence(`Emailed to the client ${whenText(docs.welcomePacketSentAt, tz)}`)}`
+                        : g.sendWelcomePacketOnActivation !== false
+                          ? ' Emailed automatically when the first payment arrives.'
+                          : ' Not emailed yet.'
+                      : ''}
+                    {row.blocked && (
+                      <span id={whyId} className="ct-acct-why">
+                        {' '}
+                        {row.blocked}.
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="ct-acct-line-actions">
+                  <button
+                    type="button"
+                    className="secondary small ct-acct-ib"
+                    onClick={() => previewPdf(row.kind)}
+                    disabled={!!busy || Boolean(row.blocked)}
+                    aria-describedby={row.blocked ? whyId : undefined}
+                    title={row.onDemand ? 'Opens a fresh PDF in a new tab. Recorded in the history.' : 'Opens a fresh PDF in a new tab (nothing is stored)'}
+                  >
+                    <Icon name="external" size={13} /> {busy === `preview-${row.kind}` ? 'Opening…' : row.onDemand ? 'Open code sheet' : 'Preview'}
+                  </button>
+                  {!row.onDemand && (
+                    <button
+                      type="button"
+                      className="secondary small ct-acct-ib"
+                      onClick={() => generateDoc(row.kind, row.label)}
+                      disabled={!!busy || Boolean(row.blocked)}
+                      title="Make the PDF and keep a copy on the agreement"
+                    >
+                      <Icon name="refresh" size={13} /> {busy === `gen-${row.kind}` ? 'Making…' : row.stored ? 'Make a new copy' : 'Make and store'}
+                    </button>
+                  )}
+                  {row.stored && !row.stale && (
+                    <button
+                      type="button"
+                      className="secondary small ct-acct-ib"
+                      onClick={() => downloadStored(row.kind, row.stored)}
+                      disabled={!!busy}
+                      title={row.audited ? 'Contains the codes; the download is recorded in the history' : 'Download the stored PDF'}
+                    >
+                      <Icon name="download" size={13} /> {busy === `dl-${row.kind}` ? 'Downloading…' : row.onDemand ? 'Download older copy' : 'Download'}
+                    </button>
+                  )}
+                  {row.kind === 'welcome_packet' && (
+                    <button
+                      type="button"
+                      className="small ct-acct-ib"
+                      onClick={sendPacket}
+                      disabled={!!busy || !hasEmail || !can('send_welcome_packet')}
+                      aria-describedby={!hasEmail || !can('send_welcome_packet') ? `${uid}-packet-why` : undefined}
+                    >
+                      <Icon name="send" size={13} /> {busy === 'packet' ? 'Sending…' : docs.welcomePacketSentAt ? 'Send again' : 'Email to the client'}
+                    </button>
+                  )}
+                  {row.kind === 'welcome_packet' && (!hasEmail || !can('send_welcome_packet')) && (
+                    <span id={`${uid}-packet-why`} className="ct-acct-why">
+                      {!can('send_welcome_packet') ? `${whyNot('send_welcome_packet')}.` : 'No client has an email address.'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </Section>
+      )}
+
+      {show.has('paylink') && (
+        <Section icon="link" title="Payment set-up link" sub="Opens the payment page without a password" message={msgs.paylink}>
+          {paylinkMissing && <div className="ct-strip warn">Pay links are not available on this server yet. Update the server to use them.</div>}
+          <div className="ct-acct-line">
+            <div className="ct-acct-line-main">
+              <div className="ct-acct-line-title">{payLink.sentCount ? `Sent ${plural(payLink.sentCount, 'time')}` : 'Not sent yet'}</div>
+              <div className="ct-acct-line-meta">
+                {payLink.lastSentAt ? `${sentence(`Last sent ${whenText(payLink.lastSentAt, tz)}`)} ` : ''}
+                {awaitingPayment
+                  ? `${g.payLinkOnSign !== false ? 'The welcome email already included it. ' : ''}Each client gets a personal link by email that opens the payment page directly.`
+                  : 'Only used while the first payment is outstanding.'}
+              </div>
+            </div>
+            {awaitingPayment && (
+              <div className="ct-acct-line-actions">
                 <button
                   type="button"
                   className="small ct-acct-ib"
-                  onClick={sendPacket}
-                  disabled={!!busy || !hasEmail || !can('send_welcome_packet')}
-                  title={whyNot('send_welcome_packet') || (hasEmail ? 'Emails the stored packet (generated first when missing)' : 'No purchaser has an email address')}
+                  onClick={() => sendPayLink(false)}
+                  disabled={!!busy || !a.payment_link || paylinkMissing}
+                  title={a.payment_link ? 'Email each client their personal link' : 'Available once the plan is set'}
                 >
-                  <Icon name="send" size={13} /> {busy === 'packet' ? 'Sending…' : docs.welcomePacketSentAt ? 'Send again' : 'Send to homeowner'}
+                  <Icon name="send" size={13} /> {busy === 'paylink' ? 'Sending…' : payLink.sentCount ? 'Send it again' : 'Send pay link'}
                 </button>
-              )}
-            </div>
-          </div>
-        ))}
-      </Section>
-
-      {/* Pay link */}
-      <Section icon="link" title="Payment set-up link" sub="One click to Stripe Checkout, no password needed" message={msgs.paylink}>
-        {paylinkMissing && <div className="ct-strip warn">Pay links are not available on this server yet (the paylink module is missing); update the server to use them.</div>}
-        <div className="ct-acct-line">
-          <div className="ct-acct-line-main">
-            <div className="ct-acct-line-title">
-              {payLink.sentCount ? `Sent ${plural(payLink.sentCount, 'time')}` : 'Not sent yet'}
-              {a.payment_link ? <span className="badge contacted">awaiting payment</span> : null}
-            </div>
-            <div className="ct-acct-line-meta">
-              {payLink.lastSentAt ? `Last sent ${fmtDateTime(payLink.lastSentAt, tz)}. ` : ''}
-              {g.payLinkOnSign !== false ? 'Included in the welcome email when the agreement is signed; ' : ''}
-              {a.payment_link
-                ? 'each purchaser is emailed a personal magic link that logs them straight in to the payment page.'
-                : c.status === 'awaiting_payment'
-                  ? 'available once the package is set.'
-                  : 'only needed while the first payment is outstanding.'}
-            </div>
-          </div>
-          <div className="ct-acct-line-actions">
-            <button
-              type="button"
-              className="small ct-acct-ib"
-              onClick={() => sendPayLink(false)}
-              disabled={!!busy || !a.payment_link || paylinkMissing}
-              title={a.payment_link ? 'Email every purchaser their magic link' : 'Available while the contract is awaiting its first payment'}
-            >
-              <Icon name="send" size={13} /> {busy === 'paylink' ? 'Sending…' : payLink.sentCount ? 'Send pay link again' : 'Send pay link'}
-            </button>
-            <button
-              type="button"
-              className="secondary small ct-acct-ib"
-              onClick={() => setConfirmReveal((v) => !v)}
-              disabled={!!busy || !a.payment_link || paylinkMissing}
-              aria-expanded={confirmReveal}
-              title={a.payment_link ? 'Phone support: emails the links and shows them here (recorded in the history)' : 'Available while the contract is awaiting its first payment'}
-            >
-              <Icon name="eye" size={13} /> Send & show magic links…
-            </button>
-          </div>
-        </div>
-        {confirmReveal && (
-          <div className="ct-acct-confirm" role="group" aria-label="Confirm showing the magic links">
-            <strong>Show the magic links here?</strong>
-            <ul>
-              <li>A magic link logs its owner straight in to the payment page, no password asked. Read or paste a link only to the person it belongs to.</li>
-              <li>The purchasers are emailed their links at the same time, exactly as with “Send pay link”.</li>
-              <li>Recorded in the contract history as links shown to staff.</li>
-            </ul>
-            <div className="ct-actions" style={{ marginTop: 6 }}>
-              <button type="button" className="small" onClick={() => sendPayLink(true)} disabled={!!busy}>
-                {busy === 'paylink' ? 'Sending…' : 'Yes, send and show the links'}
-              </button>
-              <button type="button" className="secondary small" onClick={() => setConfirmReveal(false)} disabled={!!busy}>
-                Cancel
-              </button>
-            </div>
-          </div>
-        )}
-        {sentLinks && (
-          <div className={`ct-acct-links${sentLinks.revealed ? ' is-secret' : ''}`}>
-            <div className="muted" style={{ fontSize: 12 }}>
-              {!sentLinks.urls.length
-                ? 'No portal user could be linked (does each purchaser have an email?).'
-                : sentLinks.revealed
-                  ? `${sentLinks.sent > 0 ? 'Emailed. ' : resendCheck}The magic links are shown here for phone support; this is recorded in the history.`
-                  : sentLinks.sent > 0
-                    ? 'Emailed: each person received their own magic link. Below are the password-protected payment pages (no token), safe to read out: the homeowner logs in first.'
-                    : `${resendCheck}Below are the password-protected payment pages; to read a one-click link to a homeowner, use “Send & show magic links”.`}
-            </div>
-            {sentLinks.urls.map((u) => (
-              <div key={u.email || u.url} className="ct-acct-link">
-                <span title={u.email}>{u.email || 'portal user'}</span>
-                <input readOnly value={u.url} onFocus={(e) => e.target.select()} aria-label={`${sentLinks.revealed ? 'Magic payment link' : 'Payment page'} for ${u.email || 'portal user'}`} />
-                <CopyButton text={u.url} />
-              </div>
-            ))}
-            {sentLinks.urls.length > 0 && (
-              <div className="muted" style={{ fontSize: 11.5 }}>
-                {sentLinks.revealed
-                  ? 'Shown once. A magic link logs its owner straight in without a password: share it only with that person, never in a shared note.'
-                  : 'Shown once. These pages ask for the homeowner’s portal password (or “Forgot password”); the one-click magic link is only in their email.'}
+                <button
+                  type="button"
+                  className="secondary small ct-acct-ib"
+                  onClick={() => setConfirmReveal((v) => !v)}
+                  disabled={!!busy || !a.payment_link || paylinkMissing}
+                  aria-expanded={confirmReveal}
+                  title="For phone support: emails the links and shows them here (recorded in the history)"
+                >
+                  <Icon name="eye" size={13} /> Send and show the links…
+                </button>
               </div>
             )}
           </div>
-        )}
-      </Section>
+          {confirmReveal && awaitingPayment && (
+            <div className="ct-acct-confirm" role="group" aria-label="Confirm showing the personal links">
+              <strong>Show the personal links here?</strong>
+              <ul>
+                <li>A personal link opens the payment page without a password. Read or paste a link only to the person it belongs to.</li>
+                <li>The clients are emailed their links at the same time, as with “Send pay link”.</li>
+                <li>Recorded in the history as links shown to staff.</li>
+              </ul>
+              <div className="ct-actions" style={{ marginTop: 6 }}>
+                <button type="button" className="small" onClick={() => sendPayLink(true)} disabled={!!busy}>
+                  {busy === 'paylink' ? 'Sending…' : 'Send and show the links'}
+                </button>
+                <button type="button" className="secondary small" onClick={() => setConfirmReveal(false)} disabled={!!busy}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+          {sentLinks && (
+            <div className={`ct-acct-links${sentLinks.revealed ? ' is-secret' : ''}`}>
+              <div className="muted" style={{ fontSize: 12 }}>
+                {linksText(sentLinks)}
+              </div>
+              {sentLinks.urls.map((u) => (
+                <div key={u.email || u.url} className="ct-acct-link">
+                  <span title={u.email}>{u.email || 'Portal account'}</span>
+                  <input readOnly value={u.url} onFocus={(e) => e.target.select()} aria-label={`${sentLinks.revealed ? 'Personal payment link' : 'Payment page'} for ${u.email || 'the client'}`} />
+                  <CopyButton text={u.url} />
+                </div>
+              ))}
+              {sentLinks.urls.length > 0 && (
+                <div className="muted" style={{ fontSize: 11.5 }}>
+                  {sentLinks.revealed ? 'Shown once. Share a personal link only with its owner, never in a shared note.' : 'Shown once. These pages ask for the client’s portal password.'}
+                </div>
+              )}
+            </div>
+          )}
+        </Section>
+      )}
+    </>
+  );
 
+  return (
+    <div className={`card ct-acct-card${show.has('account') ? '' : ' is-part'}`}>
+      {body}
       {modal && (
         <CodesModal
           {...modal}
+          pinsRequired={typeof modal.pinsRequired === 'boolean' ? modal.pinsRequired : pinsRequired}
           error={msgs.modal}
           onClose={closeModal}
           onHidden={() => setModal((m) => (m ? { ...m, codes: null } : m))}
           onShowAgain={() => reveal(true)}
           showAgainBusy={busy === 'reveal'}
-          onOpenSheet={() => previewPdf('code_sheet', 'modal')}
+          onOpenSheet={sheetBlocked ? undefined : () => previewPdf('code_sheet', 'modal')}
           sheetBusy={busy === 'preview-code_sheet'}
         />
       )}

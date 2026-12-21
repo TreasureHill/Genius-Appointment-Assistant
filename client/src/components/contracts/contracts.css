@@ -9,3 +9,32 @@
   --ct-paid: var(--ok);
   --ct-failed: var(--danger);
 }
+
+/* Monitoring tabs on phones (MonitoringNav keeps the current tab in view):
+   text only under 480 px so all four tabs usually fit; otherwise the row
+   scrolls sideways with a thin bar instead of cutting a tab off. */
+.ct-nav {
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
+}
+@media (max-width: 700px) {
+  .ct-nav-row {
+    margin-bottom: 16px;
+  }
+  .ct-nav {
+    overflow-y: hidden;
+  }
+}
+@media (max-width: 480px) {
+  .ct-nav-tab svg {
+    display: none;
+  }
+  .ct-nav-tab {
+    flex: 1 0 auto;
+    justify-content: center;
+    padding: 8px 10px;
+  }
+  .ct-nav-actions {
+    width: 100%;
+  }
+}
